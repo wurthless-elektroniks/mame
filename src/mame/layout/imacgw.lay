@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<!--
+license:CC0-1.0
+-->
+<!--
+    iMac with Micro Conversions Game Wizard.
+
+    The Rage and the Voodoo2 share the iMac's internal CRT through the
+    Game Wizard's relay.  The Voodoo2 screen is drawn over the Rage and
+    faded in or out by the "gamewizard_3d" output (relay state).
+-->
+<mamelayout version="2">
+	<view name="Internal CRT">
+		<bounds x="0" y="0" width="640" height="480" />
+		<screen tag="pci:12.0:screen">
+			<bounds x="0" y="0" width="640" height="480" />
+		</screen>
+		<screen tag="pci:0d.0:screen" blend="alpha">
+			<animate name="gamewizard_3d" />
+			<bounds x="0" y="0" width="640" height="480" />
+			<color state="0" alpha="0" />
+			<color state="1" alpha="1" />
+		</screen>
+	</view>
+
+	<view name="Rage and Voodoo2 Side-by-Side">
+		<bounds x="0" y="0" width="1300" height="480" />
+		<screen tag="pci:12.0:screen">
+			<bounds x="0" y="0" width="640" height="480" />
+		</screen>
+		<screen tag="pci:0d.0:screen">
+			<bounds x="660" y="0" width="640" height="480" />
+		</screen>
+	</view>
+</mamelayout>

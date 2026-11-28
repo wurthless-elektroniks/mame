@@ -675,6 +675,7 @@ generic_voodoo_device::generic_voodoo_device(const machine_config &mconfig, devi
 	m_tmumem0_in_mb(0),
 	m_tmumem1_in_mb(0),
 	m_status_cycles(0),
+	m_monitor_hfreq(0),
 	m_cpu(*this, finder_base::DUMMY_TAG),
 	m_vblank_cb(*this),
 	m_stall_cb(*this),
@@ -2779,7 +2780,14 @@ void voodoo_1_device::recompute_video_timing(u32 hsyncon, u32 hsyncoff, u32 hvis
 	logerror("Horiz: %d-%d (%d total)  Vert: %d-%d (%d total) -- ", visarea.min_x, visarea.max_x, htotal, visarea.min_y, visarea.max_y, vtotal);
 
 	// configure the screen based on which one matches the closest
-	if (stddiff < meddiff && stddiff < vgadiff)
+	if (m_monitor_hfreq != 0)
+	{
+		// fixed-frequency monitor: the refresh rate follows directly from the line rate
+		attotime const period = attotime::from_ticks(vtotal, m_monitor_hfreq);
+		screen().configure(htotal, vtotal, visarea, period);
+		logerror("Fixed %u Hz line rate, %f Hz\n", m_monitor_hfreq, period.as_hz());
+	}
+	else if (stddiff < meddiff && stddiff < vgadiff)
 	{
 		screen().configure(htotal, vtotal, visarea, stdperiod);
 		logerror("Standard resolution, %f Hz\n", stdperiod.as_hz());

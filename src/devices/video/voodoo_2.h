@@ -188,6 +188,12 @@ public:
 	virtual u32 read(offs_t offset, u32 mem_mask = ~0) override;
 	virtual void write(offs_t offset, u32 data, u32 mem_mask = ~0) override;
 
+	// DAC data pins usable as general-purpose I/O on boards that wire them up
+	// (Micro Conversions Game Wizard uses them as a bit-banged ID bus)
+	auto dac_data17_callback() { return m_dac_data17_cb.bind(); }       // fbiInit5 bit 3
+	auto dac_data22_callback() { return m_dac_data22_cb.bind(); }       // fbiInit6 bits 10:9 (output control)
+	auto dac_data22_in_callback() { return m_dac_data22_in_cb.bind(); } // pin level, read back on fbiInit6 bit 9
+
 protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
@@ -207,6 +213,7 @@ protected:
 	u32 reg_cmdfifoptr_r(u32 chipmask, u32 regnum);
 	u32 reg_cmdfifodepth_r(u32 chipmask, u32 regnum);
 	u32 reg_cmdfifoholes_r(u32 chipmask, u32 regnum);
+	u32 reg_fbiinit6_r(u32 chipmask, u32 regnum);
 
 	// register write accessors
 	u32 reg_intrctrl_w(u32 chipmask, u32 regnum, u32 data);
@@ -242,6 +249,9 @@ protected:
 	u8 m_sverts = 0;                         // number of vertices ready
 	voodoo::setup_vertex m_svert[3];         // 3 setup vertices
 	voodoo::command_fifo m_cmdfifo;          // command FIFO
+	devcb_write_line m_dac_data17_cb;        // DAC data 17 output
+	devcb_write8 m_dac_data22_cb;            // DAC data 22 output control
+	devcb_read_line m_dac_data22_in_cb;      // DAC data 22 input
 
 	// register table
 	static voodoo::static_register_table_entry<voodoo_2_device> const s_register_table[256];

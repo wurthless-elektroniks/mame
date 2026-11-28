@@ -72,7 +72,12 @@ voodoo_1_pci_device::voodoo_1_pci_device(const machine_config &mconfig, const ch
 }
 
 voodoo_2_pci_device::voodoo_2_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
-	: voodoo_pci_device(mconfig, VOODOO_2_PCI, tag, owner, clock), m_voodoo(*this, "voodoo")
+	: voodoo_2_pci_device(mconfig, VOODOO_2_PCI, tag, owner, clock)
+{
+}
+
+voodoo_2_pci_device::voodoo_2_pci_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock)
+	: voodoo_pci_device(mconfig, type, tag, owner, clock), m_voodoo(*this, "voodoo")
 {
 	set_ids(0x121a0002, 0x02, 0x038000, 0x000000); // fb_addr_a[6] selects 0x040000 for multimedia devices
 }

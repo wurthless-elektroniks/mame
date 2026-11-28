@@ -661,7 +661,10 @@ DEFINE_DEVICE_TYPE(VOODOO_2, voodoo_2_device, "voodoo_2", "3dfx Voodoo 2")
 voodoo_2_device::voodoo_2_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock, voodoo_model model) :
 	voodoo_1_device(mconfig, type, tag, owner, clock, model),
 	m_sverts(0),
-	m_cmdfifo(*this)
+	m_cmdfifo(*this),
+	m_dac_data17_cb(*this),
+	m_dac_data22_cb(*this),
+	m_dac_data22_in_cb(*this, 1)
 {
 	for (int index = 0; index < std::size(m_regtable); index++)
 		m_regtable[index].unpack(s_register_table[index], *this);
@@ -1079,6 +1082,24 @@ u32 voodoo_2_device::reg_cmdfifoholes_w(u32 chipmask, u32 regnum, u32 data)
 
 
 //-------------------------------------------------
+//  reg_fbiinit6_r -- fbiInit6 register read
+//-------------------------------------------------
+
+u32 voodoo_2_device::reg_fbiinit6_r(u32 chipmask, u32 regnum)
+{
+	u32 result = m_reg.read(regnum);
+
+	// With the output control set to 1 (released), the Game Wizard's MacGlide
+	// samples its ID bus on bit 9.  Inferred from the driver, not from a
+	// datasheet: return the pin level there instead of the latched value.
+	if (!m_dac_data22_in_cb.isunset() && reg_fbi_init6(result).dac_data_22_output() == 1)
+		result = (result & ~(1U << 9)) | ((m_dac_data22_in_cb() & 1) << 9);
+
+	return result;
+}
+
+
+//-------------------------------------------------
 //  reg_fbiinit5_7_w -- fbiInit5/6/7 register write
 //-------------------------------------------------
 
@@ -1088,6 +1109,12 @@ u32 voodoo_2_device::reg_fbiinit5_7_w(u32 chipmask, u32 regnum, u32 data)
 	{
 		u32 delta = m_reg.read(regnum) ^ data;
 		m_reg.write(regnum, data);
+
+		// DAC data pins used as GPIO
+		if (regnum == voodoo_regs::reg_fbiInit5 && BIT(delta, 3))
+			m_dac_data17_cb(m_reg.fbi_init5().dac_data_17_output());
+		if (regnum == voodoo_regs::reg_fbiInit6 && BIT(delta, 9, 2))
+			m_dac_data22_cb(m_reg.fbi_init6().dac_data_22_output());
 
 		// a few bits affect video memory configuration
 		if ((regnum == voodoo_regs::reg_fbiInit5 && BIT(delta, 9, 2) != 0) ||
@@ -1716,7 +1743,7 @@ static_register_table_entry<voodoo_2_device> const voodoo_2_device::s_register_t
 	//             name             rd handler   wr handler  bits chips     sync?     fifo?
 	REGISTER_ENTRY(hvRetrace,       hvretrace,   invalid,     27, FBI,          NA,     NA)    // 240
 	REGISTER_ENTRY(fbiInit5,        passive,     fbiinit5_7,  32, FBI,      NOSYNC, NOFIFO)    // 244 - cmdFIFO mode
-	REGISTER_ENTRY(fbiInit6,        passive,     fbiinit5_7,  31, FBI,      NOSYNC, NOFIFO)    // 248 - cmdFIFO mode
+	REGISTER_ENTRY(fbiInit6,        fbiinit6,    fbiinit5_7,  31, FBI,      NOSYNC, NOFIFO)    // 248 - cmdFIFO mode
 	REGISTER_ENTRY(fbiInit7,        passive,     fbiinit5_7,  28, FBI,      NOSYNC, NOFIFO)    // 24c - cmdFIFO mode
 	RESERVED_ENTRY                                                                             // 250
 	RESERVED_ENTRY                                                                             // 254

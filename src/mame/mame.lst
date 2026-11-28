@@ -1292,6 +1292,7 @@ apple3
 
 @source:apple/imacg3.cpp
 imac
+imacgw
 
 @source:apple/iphone2g.cpp
 iphone2g

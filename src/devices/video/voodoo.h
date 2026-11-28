@@ -398,6 +398,7 @@ public:
 	void set_fbmem(int value) { m_fbmem_in_mb = value; }
 	void set_tmumem(int value1, int value2) { m_tmumem0_in_mb = value1; m_tmumem1_in_mb = value2; }
 	void set_status_cycles(u32 value) { m_status_cycles = value; }
+	void set_monitor_hfreq(u32 hz) { m_monitor_hfreq = hz; } // fixed monitor line rate (0 = guess between 15/25/31 kHz)
 	template <typename T> void set_cpu(T &&tag) { m_cpu.set_tag(std::forward<T>(tag)); }
 	auto vblank_callback() { return m_vblank_cb.bind(); }
 	auto stall_callback() { return m_stall_cb.bind(); }
@@ -431,6 +432,7 @@ protected:
 	u8 m_tmumem0_in_mb;                      // TMU0 memory, in MB
 	u8 m_tmumem1_in_mb;                      // TMU1 memory, in MB
 	u32 m_status_cycles;                     // number of cycles to eat on status reads (optimization)
+	u32 m_monitor_hfreq;                     // fixed monitor horizontal frequency in Hz, or 0
 	required_device<cpu_device> m_cpu;       // the CPU we interact with
 	devcb_write_line m_vblank_cb;            // VBLANK callback
 	devcb_write_line m_stall_cb;             // stalling callback

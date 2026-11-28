@@ -70,20 +70,26 @@
 
 #include "burgundy.h"
 #include "cuda.h"
+#include "gamewizard.h"
 #include "heathrow.h"
 #include "softlist.h"
 #include "softlist_dev.h"
+
+#include "imacgw.lh"
 
 class imac_state : public driver_device
 {
 public:
 	void imac(machine_config &config);
 
+	void imac_gamewizard(machine_config &config) ATTR_COLD;
+
 	imac_state(const machine_config &mconfig, device_type type, const char *tag);
 
 	required_device<ppc_device> m_maincpu;
 	required_device<pci_root_device> m_pci_root;
 	required_device<mpc106_host_device> m_mpc106;
+	required_device<paddington_device> m_paddington;
 	required_device<cuda_device> m_cuda;
 	required_device<burgundy_device> m_codec;
 	required_device<adb_bus_device> m_adbbus;
@@ -116,7 +122,23 @@ private:
 
 		m_maincpu->set_input_line(INPUT_LINE_HALT, state);
 		m_maincpu->set_input_line(INPUT_LINE_RESET, state); // MODRST_L signal
+		cuda_activity(CUDA_RESET);
 	}
+
+	// Cuda and the PPC poll each other's VIA handshake lines, so they have to
+	// interleave tightly while they're talking: each edge or poll keeps the
+	// scheduler at its finest quantum for this long.
+	static constexpr attotime CUDA_BOOST = attotime::from_msec(10);
+	enum cuda_source : unsigned { CUDA_TREQ_POLL, CUDA_BYTEACK, CUDA_TIP, CUDA_DATA_OUT, CUDA_CLOCK_IN, CUDA_DATA_IN, CUDA_RESET, CUDA_SOURCES };
+	void cuda_activity(cuda_source source);
+
+	// TODO: remove once the boost is tuned.  Logs once per emulated second what
+	// triggered the Cuda boost and how much of the second it was in effect.
+	static constexpr bool CUDA_BOOST_STATS = false;
+	emu_timer *m_boost_stats_timer = nullptr;
+	attotime m_boost_until, m_boost_covered;
+	u32 m_boost_calls[CUDA_SOURCES] = { };
+	TIMER_CALLBACK_MEMBER(boost_stats);
 
 	void irq_w(int state)
 	{
@@ -132,6 +154,7 @@ imac_state::imac_state(const machine_config &mconfig, device_type type, const ch
 	m_maincpu(*this, "maincpu"),
 	m_pci_root(*this, "pci"),
 	m_mpc106(*this, "pci:00.0"),
+	m_paddington(*this, "pci:10.0"),
 	m_cuda(*this, "cuda"),
 	m_codec(*this, "codec"),
 	m_adbbus(*this, "adb"),
@@ -144,6 +167,12 @@ imac_state::imac_state(const machine_config &mconfig, device_type type, const ch
 
 void imac_state::machine_start()
 {
+	if (CUDA_BOOST_STATS)
+	{
+		m_boost_stats_timer = timer_alloc(FUNC(imac_state::boost_stats), this);
+		m_boost_stats_timer->adjust(attotime::from_seconds(1), 0, attotime::from_seconds(1));
+	}
+
 	m_sense = 0;
 
 	m_edid->set_address(0x50<<1);
@@ -183,6 +212,36 @@ void imac_state::machine_reset()
 	m_maincpu->set_input_line(INPUT_LINE_HALT, ASSERT_LINE);
 }
 
+void imac_state::cuda_activity(cuda_source source)
+{
+	if (machine().side_effects_disabled())
+		return;
+	machine().scheduler().perfect_quantum(CUDA_BOOST);
+
+	// let Cuda see the PPC's change now rather than at the end of its timeslice
+	if ((source == CUDA_BYTEACK) || (source == CUDA_TIP) || (source == CUDA_DATA_OUT))
+		m_maincpu->abort_timeslice();
+
+	if (CUDA_BOOST_STATS)
+	{
+		const attotime now = machine().time();
+		const attotime until = now + CUDA_BOOST;
+		m_boost_covered += (now >= m_boost_until) ? CUDA_BOOST : (until - m_boost_until);
+		m_boost_until = until;
+		m_boost_calls[source]++;
+	}
+}
+
+TIMER_CALLBACK_MEMBER(imac_state::boost_stats)
+{
+	logerror("Cuda boost: %3.0f%% of the last second; TREQ polls %u, BYTEACK %u, TIP %u, data out %u, clock in %u, data in %u, reset %u\n",
+			std::min(m_boost_covered.as_double(), 1.0) * 100.0,
+			m_boost_calls[CUDA_TREQ_POLL], m_boost_calls[CUDA_BYTEACK], m_boost_calls[CUDA_TIP], m_boost_calls[CUDA_DATA_OUT],
+			m_boost_calls[CUDA_CLOCK_IN], m_boost_calls[CUDA_DATA_IN], m_boost_calls[CUDA_RESET]);
+	m_boost_covered = attotime::zero;
+	std::fill(std::begin(m_boost_calls), std::end(m_boost_calls), 0);
+}
+
 void imac_state::imac_map(address_map &map)
 {
 	map.unmap_value_high();
@@ -212,7 +271,7 @@ void imac_state::imac(machine_config &config)
 	PPC750(config, m_maincpu, 233'000'000);
 	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_MACOS_CACHE_HACK);
 	m_maincpu->set_bus_frequency(66'820'000);
-	m_maincpu->set_tb_divisor(14);
+	m_maincpu->set_tb_divisor(4);
 	m_maincpu->set_addrmap(AS_PROGRAM, &imac_state::imac_map);
 
 	PCI_ROOT(config, m_pci_root);
@@ -221,7 +280,7 @@ void imac_state::imac(machine_config &config)
 	// TODO: mezzanine slot.
 	// PCI devices 0d,0e,0f, audio signal routing to the Burgundy, etc.
 
-	paddington_device &paddington(PADDINGTON(config, "pci:10.0"));
+	paddington_device &paddington(PADDINGTON(config, m_paddington));
 	paddington.set_maincpu_tag("maincpu");
 	paddington.irq_callback().set(FUNC(imac_state::irq_w));
 
@@ -257,16 +316,17 @@ void imac_state::imac(machine_config &config)
 	m_cuda->set_default_bios_tag("341s0060");
 	m_cuda->reset_callback().set(FUNC(imac_state::cuda_reset_w));
 	m_cuda->linechange_callback().set(m_adbbus, FUNC(adb_bus_device::adb_host_line_w));
-	m_cuda->via_clock_callback().set(paddington, FUNC(heathrow_device::cb1_w));
-	m_cuda->via_data_callback().set(paddington, FUNC(heathrow_device::cb2_w));
+	m_cuda->via_clock_callback().set([this] (int state) { cuda_activity(CUDA_CLOCK_IN); m_paddington->cb1_w(state); });
+	m_cuda->via_data_callback().set([this] (int state) { cuda_activity(CUDA_DATA_IN); m_paddington->cb2_w(state); });
 	m_adbbus->out_adb_callback().set(m_cuda, FUNC(cuda_device::set_adb_line));
 	m_adbbus->out_poweron_callback().set(m_cuda, FUNC(cuda_device::set_adb_power));
-	config.set_perfect_quantum(m_maincpu);
+	// Perfect quantum only while Cuda and the PPC are exchanging data (see
+	// cuda_activity); permanently it costs most of the PPC recompiler's speed.
 
-	paddington.pb3_callback().set(m_cuda, FUNC(cuda_device::get_treq));
-	paddington.pb4_callback().set(m_cuda, FUNC(cuda_device::set_byteack));
-	paddington.pb5_callback().set(m_cuda, FUNC(cuda_device::set_tip));
-	paddington.cb2_callback().set(m_cuda, FUNC(cuda_device::set_via_data));
+	paddington.pb3_callback().set([this] () { cuda_activity(CUDA_TREQ_POLL); return int(m_cuda->get_treq()); });
+	paddington.pb4_callback().set([this] (int state) { m_cuda->set_byteack(state); cuda_activity(CUDA_BYTEACK); });
+	paddington.pb5_callback().set([this] (int state) { m_cuda->set_tip(state); cuda_activity(CUDA_TIP); });
+	paddington.cb2_callback().set([this] (int state) { m_cuda->set_via_data(state); cuda_activity(CUDA_DATA_OUT); });
 
 	// ALL_HIGH logically ANDs all sources, which is what we want for I2C/SMBus
 	input_merger_device &sda_merger(INPUT_MERGER_ALL_HIGH(config, "sda"));
@@ -303,6 +363,16 @@ void imac_state::imac(machine_config &config)
 	SOFTWARE_LIST(config, "cd_list").set_original("mac_cdrom");
 }
 
+void imac_state::imac_gamewizard(machine_config &config)
+{
+	imac(config);
+
+	// first mezzanine address
+	MCI_GAMEWIZARD(config, "pci:0d.0", 0, m_maincpu).set_status_cycles(1000);
+
+	config.set_default_layout(layout_imacgw);
+}
+
 ROM_START(imac)
 	ROM_REGION(0x100000, "bootrom", ROMREGION_64BIT | ROMREGION_BE)
 	ROM_LOAD( "imacboot.u3",  0x000000, 0x100000, CRC(80d3174b) SHA1(e7a0c71822ec1e08435099af87b38bc82d315ed5) )
@@ -311,7 +381,11 @@ ROM_START(imac)
 	ROM_LOAD( "imac_16843009.edid", 0x000000, 0x000080, CRC(ea3051d1) SHA1(a0b0338cdd8f364135e1496b9a33f7509f0bb104) )
 ROM_END
 
+#define rom_imacgw rom_imac
+
+
 static INPUT_PORTS_START(imac)
 INPUT_PORTS_END
 
-COMP(1998, imac, 0, 0, imac, imac, imac_state, empty_init, "Apple Computer", "iMac (Bondi blue)", MACHINE_NOT_WORKING )
+COMP(1998, imac,   0, 0,    imac, imac, imac_state, empty_init, "Apple Computer", "iMac (Bondi blue, rev. A)", MACHINE_NOT_WORKING )
+COMP(1998, imacgw, imac, 0, imac_gamewizard, imac, imac_state, empty_init, "Apple Computer", "iMac (Bondi blue, rev. A, with Game Wizard Voodoo2)", MACHINE_NOT_WORKING )

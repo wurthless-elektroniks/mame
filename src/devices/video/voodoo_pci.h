@@ -31,6 +31,7 @@ public:
 	void set_status_cycles(u32 cycles) { m_status_cycles = cycles; }
 	auto vblank_callback() { return m_generic_voodoo.lookup()->vblank_callback(); }
 	auto stall_callback() { return m_generic_voodoo.lookup()->stall_callback(); }
+	auto vgapass_callback() { return m_generic_voodoo.lookup()->vgapass_callback(); }
 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
 	u32 vga_r(offs_t offset, u32 mem_mask = ~0);
@@ -101,6 +102,8 @@ public:
 	voodoo_2_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
 
 protected:
+	voodoo_2_pci_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock);
+
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
 	required_device<voodoo_2_device> m_voodoo;
