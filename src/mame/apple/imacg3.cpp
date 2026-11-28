@@ -128,7 +128,7 @@ private:
 	// Cuda and the PPC poll each other's VIA handshake lines, so they have to
 	// interleave tightly while they're talking: each edge or poll keeps the
 	// scheduler at its finest quantum for this long.
-	static constexpr attotime CUDA_BOOST = attotime::from_msec(10);
+	static constexpr attotime CUDA_BOOST = attotime::from_msec(2);
 	enum cuda_source : unsigned { CUDA_TREQ_POLL, CUDA_BYTEACK, CUDA_TIP, CUDA_DATA_OUT, CUDA_CLOCK_IN, CUDA_DATA_IN, CUDA_RESET, CUDA_SOURCES };
 	void cuda_activity(cuda_source source);
 
@@ -137,8 +137,7 @@ private:
 	static constexpr bool CUDA_BOOST_STATS = false;
 	emu_timer *m_boost_stats_timer = nullptr;
 	attotime m_boost_until, m_boost_covered;
-	u32 m_boost_calls[CUDA_SOURCES] = { };
-	TIMER_CALLBACK_MEMBER(boost_stats);
+	u32 m_boost_calls[CUDA_SOURCES] = { };	TIMER_CALLBACK_MEMBER(boost_stats);
 
 	void irq_w(int state)
 	{

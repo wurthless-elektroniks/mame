@@ -16,6 +16,12 @@
 #include "video/poly.h"
 #include "video/rgbutil.h"
 
+#include "puml.h"
+
+#include <atomic>
+#include <mutex>
+#include <unordered_set>
+
 
 namespace voodoo
 {
@@ -83,6 +89,9 @@ public:
 		u8 const *table = &m_dither_lookup[(x & 3) << 9];
 		return (table[color.get_r()] << 11) | (table[color.get_g() + 256] << 5) | table[color.get_b()];
 	}
+
+	// the 5-6-5 lookup row pixel() uses (PUML reads it directly)
+	u8 const *lookup() const { return m_dither_lookup; }
 
 	// return the raw 4x4 dither pattern
 	u32 raw_4x4(s32 x) const
@@ -409,6 +418,7 @@ struct poly_data
 {
 	rasterizer_params raster;   // normalized rasterizer parameters, for triangles
 	rasterizer_info *info;      // pointer to rasterizer information
+	puml::compiled const *puml; // PUML block for the pixels, or nullptr (Voodoo 1/2 triangles only)
 	u16 *destbase;              // destination to write
 	u16 *depthbase;             // depth/aux buffer to write
 	rasterizer_texture *tex0;   // texture 0 information
@@ -502,6 +512,7 @@ public:
 
 	// construction
 	voodoo_renderer(running_machine &machine, u16 tmu_config, const rgb_t *rgb565, voodoo_regs &fbi_regs, voodoo_regs *tmu0_regs, voodoo_regs *tmu1_regs);
+	~voodoo_renderer();
 
 	// state saving
 	void register_save(save_proxy &save);
@@ -514,6 +525,9 @@ public:
 
 	// simple setters
 	void set_tmu_config(u16 value) { m_tmu_config = value; }
+
+	// PUML pixel pipeline (Voodoo 1/2); without this call every triangle uses the C++ rasterizers
+	void puml_init(puml::config &&cfg);
 	void set_fogdelta_mask(u8 value) { m_fogdelta_mask = value; }
 	void set_bilinear_mask(u8 value) { m_bilinear_mask = value; }
 
@@ -610,6 +624,24 @@ private:
 	voodoo::rasterizer_info *m_generic_rasterizer[16];
 	std::list<voodoo::rasterizer_info> m_rasterizer_list;
 	std::vector<thread_stats_block> m_thread_stats;
+
+	// PUML pixel pipeline
+	struct puml_scan;
+	struct puml_call;
+	puml::compiled const *puml_block(rasterizer_params const &params);
+	std::string puml_key(rasterizer_params const &params) const;
+	bool puml_generate(rasterizer_params const &params, puml::block &b) const;
+	void rasterizer_puml(s32 y, const extent_t &extent, const poly_data &poly, int threadid);
+	void puml_scanline(s32 y, const extent_t &extent, const poly_data &poly, int threadid);
+	void puml_drain_log();
+	static void puml_texture(const puml::ctx &c, puml::frame &f, u64 param);
+
+	std::unique_ptr<puml::jit> m_puml;              // code generation, or nullptr
+	std::unordered_set<std::string> m_puml_refused; // keys the generator or backends refused
+	render_delegate m_puml_callback;                // rasterizer_puml
+	std::atomic<u32> m_puml_mismatches;             // VOODOO_PUML_VERIFY findings
+	std::mutex m_puml_log_lock;
+	std::vector<std::string> m_puml_log;            // logged on the emulation thread
 };
 
 }

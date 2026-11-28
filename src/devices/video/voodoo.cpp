@@ -118,6 +118,8 @@ TODO:
 #include "emu.h"
 #include "voodoo.h"
 
+#include "emuopts.h"
+
 #include "input.h" // for video debug keys
 
 #include "endianness.h"
@@ -1009,6 +1011,19 @@ void voodoo_1_device::device_start()
 
 	// create the renderer
 	m_renderer = std::make_unique<voodoo_renderer>(machine(), tmu_config, m_shared->rgb565, m_reg, &m_tmu[0].regs(), BIT(m_chipmask, 2) ? &m_tmu[1].regs() : nullptr);
+
+	// PUML pixel pipeline for Voodoo 1/2 triangles; the -drc_* options choose and log the backend
+	if (m_model <= voodoo_model::VOODOO_2)
+	{
+		puml::config cfg;
+		cfg.force_c = machine().options().drc_use_c();
+		cfg.log_ir = machine().options().drc_log_uml();
+		cfg.log_native = machine().options().drc_log_native();
+		cfg.tag = std::string(shortname()) + tag();
+		std::replace(cfg.tag.begin(), cfg.tag.end(), ':', '_');
+		cfg.log = [this] (const std::string &text) { logerror("%s", text); };
+		m_renderer->puml_init(std::move(cfg));
+	}
 
 	// set up the PCI FIFO
 	m_pci_fifo.configure(m_pci_fifo_mem, 64*2);

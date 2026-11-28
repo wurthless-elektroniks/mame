@@ -1351,6 +1351,7 @@ u32 voodoo_renderer::enqueue_fastfill(poly_data &poly)
 	// create a block of 64 identical extents
 	vertex_t v1(poly.clipleft, poly.cliptop);
 	vertex_t v2(poly.clipright, poly.clipbottom);
+	poly.puml = nullptr;
 	return render_tile<0>(global_cliprect, render_delegate(&voodoo_renderer::rasterizer_fastfill, this), v1, v2);
 }
 
@@ -1391,10 +1392,12 @@ u32 voodoo_renderer::enqueue_triangle(poly_data &poly, vertex_t const *vert)
 			info = m_generic_rasterizer[poly.raster.generic()];
 	}
 
-	// set the info and render the triangle
+	// set the info and render the triangle; generic states go through PUML
+	// when there's a block for them, the specialised C++ rasterizers keep theirs
 	info->polys++;
 	poly.info = info;
-	return render_triangle<0>(global_cliprect, poly.info->callback, vert[0], vert[1], vert[2]);
+	poly.puml = info->is_generic ? puml_block(poly.raster) : nullptr;
+	return render_triangle<0>(global_cliprect, poly.puml ? m_puml_callback : poly.info->callback, vert[0], vert[1], vert[2]);
 }
 
 
@@ -2997,5 +3000,1408 @@ static_rasterizer_info s_predef_raster_table[] =
 
 	{ nullptr, rasterizer_params(0xffffffff) }
 };
+
+
+
+/***************************************************************************
+    PUML PIXEL PIPELINE (Voodoo 1/2)
+
+    Triangle scanlines are shaded by PUML blocks, one per normalized
+    rasterizer_params (the same key the C++ rasterizers are chosen by),
+    compiled on the emulation thread when a triangle is queued and run by
+    the render threads over each clipped scanline.  The block does what
+    rasterizer() does, in the same order and with the same integer
+    arithmetic, so the framebuffer, the aux buffer and the statistics are
+    identical byte for byte, bugs included.  The texture units (fetch_texel
+    and combine_texture, exact LOD included) run in C++ over the whole span
+    before the block (puml_texture), and the block reads one texel per
+    pixel.  Only triangles on the generic rasterizers get blocks: states
+    in the predefined table keep their specialised C++ rasterizers.
+    Fastfills, LFB writes (pixel_pipeline) and Banshee/Voodoo 3 stay on
+    the C++ path.
+
+    Execution notes:
+      - the integer iterators are recomputed from k = x - startx on every
+        pixel: start + k * delta wraps exactly like the C++ accumulation
+      - the texture iterators are doubles accumulated as the C++ does; the
+        span pass computes texels for pixels a test later drops too, which
+        costs work but changes nothing (the texture units have no side
+        effects)
+      - the stipple rotation is rotr(stipple, k + 1), as repeated rotr(1)
+      - every pixel of a span either fails exactly one test or is written,
+        so pixels_out is worked out after the block from the fail counts
+      - a chroma test on a colour that is constant along the span (color1,
+        zero, or the texel when nothing is textured) is done once, in C++
+
+    Code generation: every mode bit is a constant while the block is
+    generated, so selects, zero factors and identity scales fold away;
+    colour is computed one channel at a time from combine to the dithered
+    write, values are reference counted and registers reused, and the
+    per-scanline colours arrive unpacked, so a pixel keeps few values live.
+
+    Regions: DEST (the scanline's colour row), SCAN (per-scanline values,
+    constant offsets), DEPTH (the aux row), DITHER (the dither_helper
+    lookup row) first, as the arm64 backend keeps regions 0-3 in host
+    registers; then STATS (this thread's thread_stats_block), RGB565 (the
+    5-6-5 expansion table), FOG (fogblend, then fogdelta at +64) and TEXEL
+    (the span's texels, one rgb_t per pixel).
+
+    GPGPU: not used.  Scanlines are independent, so fill-heavy scenes could
+    in principle go to a compute device, but every pixel updates counters
+    the emulated CPU reads back, LFB reads and the CMDFIFO need the
+    framebuffer on the CPU, and the renderer is synchronised on status
+    reads, so only whole-frame batching could pay off.
+***************************************************************************/
+
+namespace {
+
+// Debugging switches, also settable from the build (-DVOODOO_PUML=0 and so on):
+// VOODOO_PUML=0 draws everything with the C++ rasterizers; VOODOO_PUML_VERIFY=1
+// runs every scanline through both, keeps the C++ result and logs the first
+// mismatches (pixels, aux values or statistics).
+#ifndef VOODOO_PUML
+#define VOODOO_PUML 1
+#endif
+#ifndef VOODOO_PUML_VERIFY
+#define VOODOO_PUML_VERIFY 0
+#endif
+constexpr bool PUML_ENABLE = VOODOO_PUML;
+constexpr bool PUML_VERIFY = VOODOO_PUML_VERIFY;
+constexpr u32 PUML_VERIFY_LOG_LIMIT = 32;
+
+enum : int { PRGN_DEST = 0, PRGN_SCAN, PRGN_DEPTH, PRGN_DITHER, PRGN_STATS, PRGN_RGB565, PRGN_FOG, PRGN_TEXEL };
+
+// the texel buffer: one rgb_t per pixel of the span
+constexpr s32 PUML_TEXEL_SPAN = 2048;
+
+
+
+} // anonymous namespace
+
+
+// per-scanline values the block reads (constant offsets); colours come
+// unpacked into A, R, G, B lanes so the block doesn't unpack them per pixel
+struct voodoo_renderer::puml_scan
+{
+	s64 iterw, dwdx;                        // << 16, as rasterizer() has them
+	double tex[6];                          // starting S, T, W for TMU0 and TMU1
+	double dtex[6];                         // their X deltas
+	s32 iter[4], diter[4];                  // A, R, G, B << 8, and their X deltas
+	s32 iterz, dzdx;
+	s32 lodbase0, lodbase1;
+	u32 stipple, stipple_row;               // poly.stipple, (scry & 3) << 3
+	s32 color0[4], color1[4], fogcolor[4];  // A, R, G, B
+	u32 chromakey24;                        // chromakey & 0xffffff
+	u32 chroma_const;                       // 1: the chroma test fails a colour that's constant along the span
+	s32 key[4], range_hi[4];                // chromakey and chromarange limits per lane (R, G, B used)
+	u32 range_excl[4];                      // chromarange exclusive bits per lane
+	u32 range_union, range_enable;
+	s32 zbias;                              // s16(zacolor)
+	u32 zsource;                            // u16(zacolor)
+	u32 alpharef;
+	u32 fogdelta_mask;
+	u32 dither_raw;                         // raw_4x4(x) for x & 3, one byte each
+	u32 dither_sub;                         // subtract(x) for x & 3, one byte each
+};
+
+// what the texture helper needs besides the frame
+struct voodoo_renderer::puml_call
+{
+	voodoo_renderer *renderer;
+	poly_data const *poly;
+	dither_helper const *dither;
+};
+
+
+voodoo_renderer::~voodoo_renderer()
+{
+	// no block may be running when the code goes away
+	if (m_puml)
+	{
+		wait("PUML shutdown");
+		m_puml->log_statistics();
+		if (PUML_VERIFY && m_puml_mismatches)
+			m_puml->log(util::string_format("PUML verify: %u mismatching scanlines\n", m_puml_mismatches.load()));
+	}
+	m_puml.reset();
+}
+
+
+void voodoo_renderer::puml_init(puml::config &&cfg)
+{
+	if (!PUML_ENABLE)
+		return;
+	// the blocks see the two fog tables as one region
+	if (m_fogdelta != m_fogblend + 64)
+		return;
+	m_puml = std::make_unique<puml::jit>(cfg);
+	m_puml_refused.clear();
+	m_puml_mismatches = 0;
+	m_puml_callback = render_delegate(&voodoo_renderer::rasterizer_puml, this);
+}
+
+
+// The modes the generated code depends on: the normalized rasterizer
+// parameters.  Colours, references, the stipple, chroma range, fog table
+// and dither tables are read at run time.
+std::string voodoo_renderer::puml_key(rasterizer_params const &params) const
+{
+	std::string key;
+	auto put = [&key] (u32 v) { key.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
+	put(params.generic());
+	put(params.fbzcp().raw());
+	put(params.alphamode().raw());
+	put(params.fogmode().raw());
+	put(params.fbzmode().raw());
+	put(params.texmode0().raw());
+	put(params.texmode1().raw());
+	return key;
+}
+
+
+puml::compiled const *voodoo_renderer::puml_block(rasterizer_params const &params)
+{
+	if (!m_puml)
+		return nullptr;
+	puml_drain_log();
+
+	std::string const key = puml_key(params);
+	if (puml::compiled const *code = m_puml->find(key))
+		return code;
+	if (m_puml_refused.count(key))
+		return nullptr;
+
+	// a full cache is flushed once nothing that might use it is rendering
+	if (m_puml->full())
+	{
+		wait("PUML flush");
+		m_puml->flush();
+		m_puml_refused.clear();
+	}
+
+	puml::block b;
+	b.name = util::string_format("voodoo_%u", u32(m_puml->statistics().compiled + m_puml->statistics().refused));
+	puml::compiled const *code = puml_generate(params, b) ? m_puml->add(key, std::move(b)) : nullptr;
+	if (!code)
+		m_puml_refused.insert(key);
+	return code;
+}
+
+
+void voodoo_renderer::puml_drain_log()
+{
+	if (!PUML_VERIFY)
+		return;
+	std::vector<std::string> lines;
+	{
+		std::lock_guard<std::mutex> lock(m_puml_log_lock);
+		lines.swap(m_puml_log);
+	}
+	for (std::string const &line : lines)
+		m_puml->log(line);
+}
+
+
+// texture helper: the texture section of rasterizer() for the whole span,
+// run before the block; writes one texel per pixel to the TEXEL region.
+// The S/T/W iterators accumulate exactly as rasterizer() accumulates them.
+// Texels are computed for every pixel, including those a test drops before
+// the texture units would have run; fetch_texel and combine_texture have no
+// side effects, so this changes only the work done.
+void voodoo_renderer::puml_texture(const puml::ctx &c, puml::frame &f, u64 param)
+{
+	puml_call const &call = *reinterpret_cast<puml_call const *>(c.user);
+	puml_scan const &scan = *reinterpret_cast<puml_scan const *>(c.base[PRGN_SCAN]);
+	u32 *const out = reinterpret_cast<u32 *>(c.base[PRGN_TEXEL]);
+	voodoo_renderer &r = *call.renderer;
+	poly_data const &poly = *call.poly;
+	dither_helper const &dither = *call.dither;
+	u32 const generic = poly.raster.generic();
+	reg_texture_mode const texmode0((generic & rasterizer_params::GENERIC_TEX0) ? poly.raster.texmode0() : reg_texture_mode(0));
+	reg_texture_mode const texmode1((generic & rasterizer_params::GENERIC_TEX1) ? poly.raster.texmode1() : reg_texture_mode(0));
+	double iters0 = scan.tex[0], itert0 = scan.tex[1], iterw0 = scan.tex[2];
+	double iters1 = scan.tex[3], itert1 = scan.tex[4], iterw1 = scan.tex[5];
+
+	for (s32 x = c.x0; x < c.x1; x++)
+	{
+		rgbaint_t texel(0);
+		if (generic & rasterizer_params::GENERIC_TEX1)
+		{
+			s32 lod1 = scan.lodbase1;
+			bool const exact1 = EXACT_PERSPECTIVE_LOD && texmode1.enable_perspective() && iterw1 > 0.0;
+			if (exact1)
+				lod1 = compute_perspective_lod(iters1, itert1, iterw1, poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy, poly.dw1dx, poly.dw1dy);
+			rgbaint_t texel_t1 = poly.tex1->fetch_texel(texmode1, dither, x, iters1, itert1, iterw1, lod1, r.m_bilinear_mask, exact1);
+			if (generic & rasterizer_params::GENERIC_TEX1_IDENTITY)
+				texel = texel_t1;
+			else
+				texel = poly.tex1->combine_texture(texmode1, texel_t1, texel, lod1);
+		}
+		if (generic & rasterizer_params::GENERIC_TEX0)
+		{
+			if (!texmode0.seq_8_downld())
+			{
+				s32 lod0 = scan.lodbase0;
+				bool const exact0 = EXACT_PERSPECTIVE_LOD && texmode0.enable_perspective() && iterw0 > 0.0;
+				if (exact0)
+					lod0 = compute_perspective_lod(iters0, itert0, iterw0, poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy, poly.dw0dx, poly.dw0dy);
+				rgbaint_t texel_t0 = poly.tex0->fetch_texel(texmode0, dither, x, iters0, itert0, iterw0, lod0, r.m_bilinear_mask, exact0);
+				if (generic & rasterizer_params::GENERIC_TEX0_IDENTITY)
+					texel = texel_t0;
+				else
+					texel = poly.tex0->combine_texture(texmode0, texel_t0, texel, lod0);
+			}
+			else
+				texel.set(r.m_tmu_config);
+		}
+
+		// every lane is 0-255 here (texels, clamped combines, the config byte)
+		out[x - c.x0] = (u32(texel.get_a32()) << 24) | (u32(texel.get_r32()) << 16) | (u32(texel.get_g32()) << 8) | u32(texel.get_b32());
+
+		iters0 += scan.dtex[0]; itert0 += scan.dtex[1]; iterw0 += scan.dtex[2];
+		iters1 += scan.dtex[3]; itert1 += scan.dtex[4]; iterw1 += scan.dtex[5];
+	}
+}
+
+
+
+// One scanline through the block: the scanline setup of rasterizer(),
+// unchanged, then the block over the clipped span.
+void voodoo_renderer::puml_scanline(s32 y, const extent_t &extent, const poly_data &poly, int threadid)
+{
+	if ((extent.stopx - extent.startx) > PUML_TEXEL_SPAN)
+	{
+		poly.info->callback(y, extent, poly, threadid);
+		return;
+	}
+
+	thread_stats_block &threadstats = m_thread_stats[threadid];
+	reg_fbz_mode const fbzmode = poly.raster.fbzmode();
+	reg_fog_mode const fogmode = poly.raster.fogmode();
+	u32 const generic = poly.raster.generic();
+
+	// determine the screen Y
+	s32 scry = y;
+	if (fbzmode.y_origin())
+		scry = m_yorigin - y;
+
+	// pre-increment the pixels_in unconditionally
+	s32 startx = extent.startx;
+	s32 stopx = extent.stopx;
+	threadstats.pixels_in += stopx - startx;
+
+	// apply clipping
+	if (fbzmode.enable_clipping())
+	{
+		// Y clipping buys us the whole scanline
+		if (scry < poly.cliptop || scry >= poly.clipbottom)
+		{
+			threadstats.clip_fail += stopx - startx;
+			return;
+		}
+
+		// X clipping
+		s32 tempclip = poly.clipright;
+
+		// check for start outsize of clipping boundary
+		if (startx >= tempclip)
+		{
+			threadstats.clip_fail += stopx - startx;
+			return;
+		}
+
+		// clip the right side
+		if (stopx > tempclip)
+		{
+			threadstats.clip_fail += stopx - tempclip;
+			stopx = tempclip;
+		}
+
+		// clip the left side
+		tempclip = poly.clipleft;
+		if (startx < tempclip)
+		{
+			threadstats.clip_fail += tempclip - startx;
+			startx = tempclip;
+		}
+	}
+
+	// get pointers to the target buffer and depth buffer
+	u16 *dest = poly.destbase + scry * m_rowpixels;
+	u16 *depth = poly.depthbase + scry * m_rowpixels;
+
+	// compute the starting parameters
+	s32 dx = startx - (poly.ax >> 4);
+	s32 dy = y - (poly.ay >> 4);
+	puml_scan scan;
+	scan.iter[0] = (poly.starta + dy * poly.dady + dx * poly.dadx) << 8;
+	scan.iter[1] = (poly.startr + dy * poly.drdy + dx * poly.drdx) << 8;
+	scan.iter[2] = (poly.startg + dy * poly.dgdy + dx * poly.dgdx) << 8;
+	scan.iter[3] = (poly.startb + dy * poly.dbdy + dx * poly.dbdx) << 8;
+	scan.diter[0] = poly.dadx << 8;
+	scan.diter[1] = poly.drdx << 8;
+	scan.diter[2] = poly.dgdx << 8;
+	scan.diter[3] = poly.dbdx << 8;
+	scan.iterz = poly.startz + dy * poly.dzdy + dx * poly.dzdx;
+	scan.dzdx = poly.dzdx;
+	scan.iterw = (poly.startw + dy * poly.dwdy + dx * poly.dwdx) << 16;
+	scan.dwdx = poly.dwdx << 16;
+	scan.lodbase0 = scan.lodbase1 = 0;
+	std::fill(std::begin(scan.tex), std::end(scan.tex), 0.0);
+	std::fill(std::begin(scan.dtex), std::end(scan.dtex), 0.0);
+	if (generic & rasterizer_params::GENERIC_TEX0)
+	{
+		scan.dtex[0] = double(poly.ds0dx);
+		scan.dtex[1] = double(poly.dt0dx);
+		scan.dtex[2] = double(poly.dw0dx);
+		scan.tex[0] = double(poly.starts0 + dy * poly.ds0dy + dx * poly.ds0dx);
+		scan.tex[1] = double(poly.startt0 + dy * poly.dt0dy + dx * poly.dt0dx);
+		scan.tex[2] = double(poly.startw0 + dy * poly.dw0dy + dx * poly.dw0dx);
+		scan.lodbase0 = compute_lodbase(poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy);
+	}
+	if (generic & rasterizer_params::GENERIC_TEX1)
+	{
+		scan.dtex[3] = double(poly.ds1dx);
+		scan.dtex[4] = double(poly.dt1dx);
+		scan.dtex[5] = double(poly.dw1dx);
+		scan.tex[3] = double(poly.starts1 + dy * poly.ds1dy + dx * poly.ds1dx);
+		scan.tex[4] = double(poly.startt1 + dy * poly.dt1dy + dx * poly.dt1dx);
+		scan.tex[5] = double(poly.startw1 + dy * poly.dw1dy + dx * poly.dw1dx);
+		scan.lodbase1 = compute_lodbase(poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy);
+	}
+	poly.info->scanlines++;
+
+	dither_helper dither(scry, fbzmode, fogmode);
+	scan.stipple = poly.stipple;
+	scan.stipple_row = (scry & 3) << 3;
+	auto lanes = [] (s32 *dst, rgb_t c) { dst[0] = c.a(); dst[1] = c.r(); dst[2] = c.g(); dst[3] = c.b(); };
+	lanes(scan.color0, poly.color0);
+	lanes(scan.color1, poly.color1);
+	lanes(scan.fogcolor, poly.fogcolor);
+	reg_chroma_range const range(poly.chromarange);
+	scan.chromakey24 = poly.chromakey & 0xffffff;
+	lanes(scan.key, poly.chromakey);
+	scan.range_hi[0] = 0;
+	scan.range_hi[1] = range.red();
+	scan.range_hi[2] = range.green();
+	scan.range_hi[3] = range.blue();
+	scan.range_excl[0] = 0;
+	scan.range_excl[1] = range.red_exclusive();
+	scan.range_excl[2] = range.green_exclusive();
+	scan.range_excl[3] = range.blue_exclusive();
+	scan.range_union = range.union_mode();
+	scan.range_enable = range.enable();
+	scan.chroma_const = 0;
+	reg_fbz_colorpath const fbzcp = poly.raster.fbzcp();
+	bool const untextured = !(generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1));
+	if (fbzmode.enable_chromakey() && ((fbzcp.cc_rgbselect() >= 2) || ((fbzcp.cc_rgbselect() == 1) && untextured)))
+	{
+		// c_other RGB is color1, or zero (reserved, or the texel when there's
+		// no texturing): one test for the whole span
+		thread_stats_block scratch;
+		rgbaint_t c_other;
+		if (fbzcp.cc_rgbselect() == 2)
+			c_other.set(poly.color1);
+		else
+			c_other.zero();
+		scan.chroma_const = chroma_key_test(scratch, c_other, poly.chromakey, range) ? 0 : 1;
+	}
+	scan.zbias = s16(poly.zacolor);
+	scan.zsource = u16(poly.zacolor);
+	scan.alpharef = poly.alpharef;
+	scan.fogdelta_mask = m_fogdelta_mask;
+	scan.dither_raw = scan.dither_sub = 0;
+	for (int n = 0; n < 4; n++)
+	{
+		scan.dither_raw |= (dither.raw_4x4(n) & 0xff) << (8 * n);
+		scan.dither_sub |= (dither.subtract(n) & 0xff) << (8 * n);
+	}
+
+	puml_call call{ this, &poly, &dither };
+	puml::ctx pc{};
+	pc.base[PRGN_DEST] = reinterpret_cast<u8 *>(dest);
+	pc.mask[PRGN_DEST] = 0x1ffff;
+	pc.base[PRGN_SCAN] = reinterpret_cast<u8 *>(&scan);
+	pc.base[PRGN_DEPTH] = reinterpret_cast<u8 *>(depth);
+	pc.mask[PRGN_DEPTH] = 0x1ffff;
+	pc.base[PRGN_DITHER] = const_cast<u8 *>(dither.lookup());
+	pc.mask[PRGN_DITHER] = 0x7ff;
+	pc.base[PRGN_STATS] = reinterpret_cast<u8 *>(&threadstats);
+	pc.base[PRGN_RGB565] = const_cast<u8 *>(reinterpret_cast<u8 const *>(m_rgb565));
+	pc.mask[PRGN_RGB565] = 0x3ffff;
+	pc.base[PRGN_FOG] = m_fogblend;            // m_fogdelta follows at +64 (checked in puml_init)
+	pc.mask[PRGN_FOG] = 0x7f;
+	pc.user = &call;
+	pc.x0 = startx;
+	pc.x1 = stopx;
+	pc.y = scry;
+	pc.thread = u32(threadid);
+
+	// every pixel of the span either fails one test or is written, so the
+	// block doesn't count pixels_out
+	auto fails = [&threadstats] () { return u32(threadstats.stipple_count) + u32(threadstats.zfunc_fail) + u32(threadstats.chroma_fail) + u32(threadstats.afunc_fail); };
+	u32 const fails0 = fails();
+
+	puml::frame pf;
+	bool const textured = generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1);
+	alignas(16) u32 texels[PUML_TEXEL_SPAN];
+	if (textured)
+	{
+		pc.base[PRGN_TEXEL] = reinterpret_cast<u8 *>(texels);
+		pc.mask[PRGN_TEXEL] = PUML_TEXEL_SPAN * 4 - 1;
+		puml_texture(pc, pf, 0);
+	}
+	poly.puml->run(pc, pf);
+
+	threadstats.pixels_out = s32(u32(threadstats.pixels_out) + u32(std::max(stopx - startx, 0)) - (fails() - fails0));
+}
+
+
+// the render callback for triangles with a PUML block
+void voodoo_renderer::rasterizer_puml(s32 y, const extent_t &extent, const poly_data &poly, int threadid)
+{
+	if (!PUML_VERIFY)
+	{
+		puml_scanline(y, extent, poly, threadid);
+		return;
+	}
+
+	// verification: both paths over the same scanline, keeping the C++ result
+	reg_fbz_mode const fbzmode = poly.raster.fbzmode();
+	s32 const scry = fbzmode.y_origin() ? (m_yorigin - y) : y;
+	s32 const x0 = extent.startx, count = std::max<s32>(extent.stopx - extent.startx, 0);
+	u16 *const dest = poly.destbase + scry * m_rowpixels + x0;
+	u16 *const depth = poly.depthbase + scry * m_rowpixels + x0;
+	thread_stats_block &stats = m_thread_stats[threadid];
+
+	std::vector<u16> dest_before(dest, dest + count), depth_before(depth, depth + count);
+	thread_stats_block const stats_before = stats;
+
+	puml_scanline(y, extent, poly, threadid);
+	std::vector<u16> dest_jit(dest, dest + count), depth_jit(depth, depth + count);
+	thread_stats_block const stats_jit = stats;
+
+	std::copy(depth_before.begin(), depth_before.end(), depth);
+	std::copy(dest_before.begin(), dest_before.end(), dest);
+	stats = stats_before;
+	poly.info->callback(y, extent, poly, threadid);
+
+	bool const stats_ok = (stats.pixels_in == stats_jit.pixels_in) && (stats.pixels_out == stats_jit.pixels_out)
+			&& (stats.chroma_fail == stats_jit.chroma_fail) && (stats.zfunc_fail == stats_jit.zfunc_fail)
+			&& (stats.afunc_fail == stats_jit.afunc_fail) && (stats.clip_fail == stats_jit.clip_fail)
+			&& (stats.stipple_count == stats_jit.stipple_count);
+	for (s32 n = 0; n <= count; n++)
+	{
+		bool const last = n == count;
+		if (!last && (dest[n] == dest_jit[n]) && (depth[n] == depth_jit[n]))
+			continue;
+		if (last && stats_ok)
+			break;
+		u32 const seen = m_puml_mismatches.fetch_add(1, std::memory_order_relaxed);
+		if (seen < PUML_VERIFY_LOG_LIMIT)
+		{
+			std::string text = last
+					? util::string_format("PUML verify: %s statistics mismatch on row %d (in %d/%d out %d/%d chroma %d/%d z %d/%d alpha %d/%d clip %d/%d stipple %d/%d, PUML/C++)\n",
+						poly.puml->backend_name, scry, stats_jit.pixels_in, stats.pixels_in, stats_jit.pixels_out, stats.pixels_out,
+						stats_jit.chroma_fail, stats.chroma_fail, stats_jit.zfunc_fail, stats.zfunc_fail, stats_jit.afunc_fail, stats.afunc_fail,
+						stats_jit.clip_fail, stats.clip_fail, stats_jit.stipple_count, stats.stipple_count)
+					: util::string_format("PUML verify: %s mismatch at %d,%d: colour %04x/%04x aux %04x/%04x (PUML/C++)\n",
+						poly.puml->backend_name, x0 + n, scry, dest_jit[n], dest[n], depth_jit[n], depth[n]);
+			std::lock_guard<std::mutex> lock(m_puml_log_lock);
+			m_puml_log.push_back(std::move(text));
+		}
+		break;
+	}
+}
+
+
+namespace {
+
+// A value the generator tracks: a constant, folded at generation time, or a
+// reference-counted I register.  Operations consume their operands (keep()
+// one to use it again) and reuse an operand's register when nothing else
+// holds it, so few registers are live at once (the arm64 backend keeps 14 I
+// registers in host registers; the rest live in the frame).
+struct pval { bool k = true; s32 c = 0; int r = -1; };
+
+class pemit
+{
+public:
+	pemit(puml::builder &g) : g(g) { }
+
+	puml::builder &g;
+	int refs[puml::REG_I] = { };
+	bool reserved[puml::REG_I] = { };
+	bool pused[puml::REG_P] = { };
+	bool overflow = false;
+
+	static pval k(s32 v) { pval r; r.k = true; r.c = v; return r; }
+	pval keep(pval const &v) { if (!v.k) refs[v.r]++; return v; }
+	void drop(pval const &v) { if (!v.k && refs[v.r] > 0) refs[v.r]--; }
+
+	int alloc()
+	{
+		for (int n = 0; n < puml::REG_I; n++)
+			if (!refs[n] && !reserved[n])
+			{
+				refs[n] = 1;
+				return n;
+			}
+		overflow = true;
+		return puml::REG_I - 1;
+	}
+	pval fresh() { pval v; v.k = false; v.r = alloc(); return v; }
+	pval adopt(int r) { reserved[r] = false; refs[r] = 1; pval v; v.k = false; v.r = r; return v; }
+
+	int pred()
+	{
+		for (int n = 0; n < puml::REG_P; n++)
+			if (!pused[n]) { pused[n] = true; return n; }
+		overflow = true;
+		return puml::REG_P - 1;
+	}
+	void pfree(int p) { pused[p] = false; }
+
+	int reg(pval &v)
+	{
+		if (v.k)
+		{
+			int const r = alloc();
+			g.ldi(r, u32(v.c));
+			v.k = false;
+			v.r = r;
+		}
+		return v.r;
+	}
+	static puml::opnd src(pval const &v) { return v.k ? puml::opnd::imm(u32(v.c)) : puml::opnd::i(v.r); }
+
+	static s32 fold(puml::op o, s32 a, s32 b)
+	{
+		using puml::op;
+		u32 const ua = u32(a), ub = u32(b);
+		switch (o)
+		{
+		case op::ADD: return s32(ua + ub);
+		case op::SUB: return s32(ua - ub);
+		case op::MUL: return s32(ua * ub);
+		case op::AND: return s32(ua & ub);
+		case op::OR:  return s32(ua | ub);
+		case op::XOR: return s32(ua ^ ub);
+		case op::SHL: return s32(ua << (ub & 31));
+		case op::SHR: return s32(ua >> (ub & 31));
+		case op::SAR: return a >> (ub & 31);
+		case op::MINS: return std::min(a, b);
+		case op::MAXS: return std::max(a, b);
+		default: return 0;
+		}
+	}
+
+	pval op2(puml::op o, pval a, pval b)
+	{
+		using puml::op;
+		if (a.k && b.k)
+			return k(fold(o, a.c, b.c));
+		bool const comm = (o == op::ADD) || (o == op::MUL) || (o == op::AND) || (o == op::OR) || (o == op::XOR) || (o == op::MINS) || (o == op::MAXS);
+		if (a.k && comm)
+			std::swap(a, b);
+		if (b.k)
+		{
+			switch (o)
+			{
+			case op::ADD: case op::SUB: case op::OR: case op::XOR:
+				if (b.c == 0) return a;
+				break;
+			case op::SHL: case op::SHR: case op::SAR:
+				if ((b.c & 31) == 0) return a;
+				break;
+			case op::MUL:
+				if (b.c == 1) return a;
+				if (b.c == 0) { drop(a); return k(0); }
+				if ((b.c > 0) && !(b.c & (b.c - 1)))
+					return op2(op::SHL, a, k(std::countr_zero(u32(b.c))));
+				break;
+			case op::AND:
+				if (b.c == -1) return a;
+				if (b.c == 0) { drop(a); return k(0); }
+				break;
+			default:
+				break;
+			}
+		}
+		int const ra = reg(a);
+		int d;
+		if (refs[ra] == 1)
+			d = ra;
+		else if (!b.k && (b.r != ra) && (refs[b.r] == 1))
+			d = b.r;
+		else
+			d = alloc();
+		g.alu(o, d, ra, src(b));
+		if (d != ra) drop(a);
+		if (!b.k && (d != b.r)) drop(b);
+		pval r; r.k = false; r.r = d;
+		return r;
+	}
+	pval add(pval a, pval b) { return op2(puml::op::ADD, a, b); }
+	pval sub(pval a, pval b) { return op2(puml::op::SUB, a, b); }
+	pval mul(pval a, pval b) { return op2(puml::op::MUL, a, b); }
+	pval band(pval a, s32 m) { return op2(puml::op::AND, a, k(m)); }
+	pval bxor(pval a, s32 m) { return op2(puml::op::XOR, a, k(m)); }
+	pval bor(pval a, pval b) { return op2(puml::op::OR, a, b); }
+	pval shl(pval a, int n) { return op2(puml::op::SHL, a, k(n)); }
+	pval shr(pval a, int n) { return op2(puml::op::SHR, a, k(n)); }
+	pval sar(pval a, int n) { return op2(puml::op::SAR, a, k(n)); }
+	pval mins(pval a, pval b) { return op2(puml::op::MINS, a, b); }
+
+	// std::clamp<s32>(v, lo, hi)
+	pval clamp(pval v, s32 lo, s32 hi) { return op2(puml::op::MINS, op2(puml::op::MAXS, v, k(lo)), k(hi)); }
+
+	// (v * f) >> 8 for a colour-sized v (|v| < 2^23, so v * 256 >> 8 is v)
+	pval scale8(pval v, pval f)
+	{
+		if (f.k && (f.c == 256))
+			return v;
+		return sar(mul(v, f), 8);
+	}
+
+	pval sel(int p, pval a, pval b)
+	{
+		if (a.k && b.k && (a.c == b.c))
+			return a;
+		int d;
+		if (!a.k && refs[a.r] == 1) d = a.r;
+		else if (!b.k && refs[b.r] == 1) d = b.r;
+		else d = alloc();
+		g.sel(d, p, src(a), src(b));
+		if (!a.k && d != a.r) drop(a);
+		if (!b.k && d != b.r) drop(b);
+		pval r; r.k = false; r.r = d;
+		return r;
+	}
+
+	// predicate from a comparison (operands consumed)
+	int cmp(puml::cond c, pval a, pval b)
+	{
+		if (a.k && !b.k)
+		{
+			// constant on the right: swap the operands and the condition
+			static puml::cond const swapped[] = { puml::C_EQ, puml::C_NE, puml::C_GTU, puml::C_GEU, puml::C_LTU, puml::C_LEU, puml::C_GT, puml::C_GE, puml::C_LT, puml::C_LE };
+			std::swap(a, b);
+			c = swapped[c];
+		}
+		int const p = pred();
+		int const ra = reg(a);
+		g.cmp(c, p, ra, src(b));
+		drop(a);
+		drop(b);
+		return p;
+	}
+	int tst(pval a, u32 m)
+	{
+		int const p = pred();
+		int const ra = reg(a);
+		g.tst(p, ra, puml::opnd::imm(m));
+		drop(a);
+		return p;
+	}
+
+	pval ld(int region, pval addr, u32 offset, puml::msize sz)
+	{
+		pval r;
+		r.k = false;
+		if (addr.k)
+		{
+			r.r = alloc();
+			g.ld(r.r, region, -1, offset + u32(addr.c), sz);
+		}
+		else
+		{
+			r.r = (refs[addr.r] == 1) ? addr.r : alloc();
+			g.ld(r.r, region, addr.r, offset, sz);
+			if (r.r != addr.r) drop(addr);
+		}
+		return r;
+	}
+	void st(int region, pval addr, u32 offset, pval v, puml::msize sz)
+	{
+		int const rv = reg(v);
+		if (addr.k)
+			g.st(region, -1, offset + u32(addr.c), rv, sz);
+		else
+			g.st(region, addr.r, offset, rv, sz);
+		drop(addr);
+		drop(v);
+	}
+};
+
+} // anonymous namespace
+
+
+// Generates the block for one set of rasterizer parameters.  Every stage
+// mirrors the C++ function named in its comment, and only uses operations
+// whose results are defined exactly, so every backend matches the C++ path.
+// Mode-dependent values are constants at generation time; colour runs one
+// channel at a time through combine, fog, blend and the dithered write.
+bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block &b) const
+{
+	using puml::opnd;
+	using puml::op;
+	using puml::type;
+	puml::builder g(b);
+	pemit e(g);
+
+	u32 const generic = params.generic();
+	reg_fbz_colorpath const fbzcp = params.fbzcp();
+	reg_alpha_mode const alphamode = params.alphamode();
+	reg_fbz_mode const fbzmode = params.fbzmode();
+	reg_fog_mode const fogmode = params.fogmode();
+	bool const tex0 = generic & rasterizer_params::GENERIC_TEX0;
+	bool const tex1 = generic & rasterizer_params::GENERIC_TEX1;
+	bool const textured = tex0 || tex1;
+	bool const clamp = fbzcp.rgbzw_clamp() != 0;
+	bool const fog = fogmode.enable_fog();
+	bool const blend = alphamode.alphablend();
+	bool const rgbwrite = fbzmode.rgb_buffer_mask();
+	bool const auxwrite = fbzmode.aux_buffer_mask();
+	bool const planes = fbzmode.enable_alpha_planes();
+
+	// hot regions first: the arm64 backend keeps regions 0-3 in host registers
+	g.region(PRGN_DEST, "dest", 0x20000, true);
+	g.region(PRGN_SCAN, "scan", sizeof(puml_scan), false);
+	g.region(PRGN_DEPTH, "depth", 0x20000, true);
+	g.region(PRGN_DITHER, "dither", 0x800, true);
+	g.region(PRGN_STATS, "stats", sizeof(thread_stats_block), false);
+	g.region(PRGN_RGB565, "rgb565", 0x40000, true);
+	g.region(PRGN_FOG, "fog", 0x80, true);              // fogblend, then fogdelta at +64
+	g.region(PRGN_TEXEL, "texel", PUML_TEXEL_SPAN * 4, true);
+#define PUML_SYM(f) g.symbol(PRGN_SCAN, offsetof(puml_scan, f), sizeof(puml_scan::f), #f)
+	PUML_SYM(iterw); PUML_SYM(dwdx); PUML_SYM(tex); PUML_SYM(dtex); PUML_SYM(iter); PUML_SYM(diter); PUML_SYM(iterz); PUML_SYM(dzdx);
+	PUML_SYM(stipple); PUML_SYM(stipple_row); PUML_SYM(color0); PUML_SYM(color1); PUML_SYM(fogcolor); PUML_SYM(chromakey24); PUML_SYM(chroma_const);
+	PUML_SYM(key); PUML_SYM(range_hi); PUML_SYM(range_excl); PUML_SYM(range_union); PUML_SYM(range_enable);
+	PUML_SYM(zbias); PUML_SYM(zsource); PUML_SYM(alpharef); PUML_SYM(fogdelta_mask); PUML_SYM(dither_raw); PUML_SYM(dither_sub);
+#undef PUML_SYM
+	g.symbol(PRGN_STATS, offsetof(thread_stats_block, stipple_count), 4, "stipple_count");
+	g.symbol(PRGN_STATS, offsetof(thread_stats_block, zfunc_fail), 4, "zfunc_fail");
+	g.symbol(PRGN_STATS, offsetof(thread_stats_block, chroma_fail), 4, "chroma_fail");
+	g.symbol(PRGN_STATS, offsetof(thread_stats_block, afunc_fail), 4, "afunc_fail");
+
+	auto k = [] (s32 v) { return pemit::k(v); };
+	auto scan = [&e] (size_t off) { return e.ld(PRGN_SCAN, pemit::k(0), u32(off), puml::SZ_U32); };
+#define SCANF(f) offsetof(puml_scan, f)
+
+	// a failing test: count it, then drop the pixel
+	auto fail = [&] (int p, size_t stat) {
+		g.if_(p);
+		pval t = e.ld(PRGN_STATS, k(0), u32(stat), puml::SZ_U32);
+		t = e.add(t, k(1));
+		e.st(PRGN_STATS, k(0), u32(stat), t, puml::SZ_U32);
+		g.endif();
+		g.kill(p);
+		e.pfree(p);
+	};
+
+	// ---- span prologue -----------------------------------------------------
+	pval const K = e.fresh();          // k = x - startx, permanent
+	pval const X = e.fresh();          // x, permanent
+	g.ldi(K.r, 0xffffffff);
+
+	g.pixel();
+
+	// ---- per pixel: what has to advance even for dropped pixels -----------
+	g.alui(op::ADD, K.r, K.r, 1);
+	g.input(X.r, puml::IN_X);
+	g.order();
+
+	// integer iterators at this pixel: start + k * delta (exactly k additions)
+	auto iter32 = [&] (size_t start, size_t delta) { return e.add(scan(start), e.mul(scan(delta), e.keep(K))); };
+	auto iterw = [&] () {
+		pval w = e.ld(PRGN_SCAN, k(0), u32(SCANF(iterw)), puml::SZ_U64);
+		pval d = e.ld(PRGN_SCAN, k(0), u32(SCANF(dwdx)), puml::SZ_U64);
+		g.alu(op::MUL, d.r, d.r, opnd::i(K.r), type::I64);          // K is a non-negative I32, already zero-extended
+		g.alu(op::ADD, w.r, w.r, opnd::i(d.r), type::I64);
+		e.drop(d);
+		return w;
+	};
+	auto iterz = [&] () { return iter32(SCANF(iterz), SCANF(dzdx)); };
+
+	// clamped_z
+	auto clamped_z = [&] (pval z) {
+		if (clamp)
+			return e.clamp(e.sar(z, 12), 0, 0xffff);
+		pval v = e.shr(z, 12);
+		int const p0 = e.cmp(puml::C_EQ, e.keep(v), k(0xfffff));
+		int const p1 = e.cmp(puml::C_EQ, e.keep(v), k(0x10000));
+		v = e.band(v, 0xffff);
+		v = e.sel(p1, k(0xffff), v);
+		v = e.sel(p0, k(0), v);
+		e.pfree(p0); e.pfree(p1);
+		return v;
+	};
+
+	// clamped_w (w holds the I64 iterator)
+	auto clamped_w = [&] (pval w) {
+		int const r = e.reg(w);
+		if (clamp)
+		{
+			g.alui(op::SAR, r, r, 48, type::I64);
+			return e.clamp(w, 0, 0xff);                 // I32 operations see s32(iterw >> 48)
+		}
+		g.alui(op::SHR, r, r, 48, type::I64);
+		int const p0 = e.cmp(puml::C_EQ, e.keep(w), k(0xffff));
+		int const p1 = e.cmp(puml::C_EQ, e.keep(w), k(0x100));
+		pval v = e.band(w, 0xff);
+		v = e.sel(p1, k(0xff), v);
+		v = e.sel(p0, k(0), v);
+		e.pfree(p0); e.pfree(p1);
+		return v;
+	};
+
+	// compute_wfloat (w holds the I64 iterator)
+	auto wfloat = [&] (pval w) {
+		pval ex = e.fresh();
+		g.emit(op::CLZ, type::I64, opnd::i(ex.r), opnd::i(w.r));
+		ex = e.sub(ex, k(16));
+		pval sh = e.sub(k(35), e.keep(ex));
+		g.alu(op::SAR, w.r, w.r, opnd::i(sh.r), type::I64);
+		e.drop(sh);
+		g.alui(op::XOR, w.r, w.r, 0x1fff, type::I64);
+		pval v = e.add(e.bor(w, e.shl(e.keep(ex), 12)), k(1));
+		int const plt = e.cmp(puml::C_LT, e.keep(ex), k(0));
+		int const pge = e.cmp(puml::C_GE, ex, k(16));
+		v = e.sel(pge, k(0xffff), v);
+		v = e.sel(plt, k(0), v);
+		e.pfree(plt); e.pfree(pge);
+		return v;
+	};
+
+	// ---- stipple_test ------------------------------------------------------
+	if (fbzmode.enable_stipple())
+	{
+		g.comment("stipple");
+		pval s = scan(SCANF(stipple));
+		int p;
+		if (fbzmode.stipple_pattern() == 0)
+		{
+			// rotr(stipple, k + 1): one rotate per pixel so far
+			pval n = e.band(e.add(e.keep(K), k(1)), 31);
+			pval left = e.op2(op::SHL, e.keep(s), e.sub(k(32), e.keep(n)));
+			s = e.bor(e.op2(op::SHR, s, n), left);
+			p = e.cmp(puml::C_GE, s, k(0));
+		}
+		else
+		{
+			pval idx = e.bor(e.band(e.bxor(e.keep(X), -1), 7), scan(SCANF(stipple_row)));
+			int const q = e.tst(e.op2(op::SHR, s, idx), 1);
+			p = e.pred();
+			g.pnot(p, q);
+			e.pfree(q);
+		}
+		fail(p, offsetof(thread_stats_block, stipple_count));
+	}
+
+	// ---- compute_wfloat and compute_depthval ---------------------------------
+	bool const need_wfloat = (fbzmode.wbuffer_select() && !fbzmode.depth_float_select()
+				&& ((fbzmode.enable_depthbuf() && (fbzmode.depth_function() != 0) && (fbzmode.depth_function() != 7) && (fbzmode.depth_source_compare() == 0)) || (auxwrite && !planes)))
+			|| (fog && !fogmode.fog_constant() && (fogmode.fog_zalpha() == 0));
+	bool const depth_compares = fbzmode.enable_depthbuf() && (fbzmode.depth_function() != 0) && (fbzmode.depth_function() != 7);
+	bool const need_depthval = (depth_compares && (fbzmode.depth_source_compare() == 0))
+			|| (auxwrite && !planes);
+	pval WF, DV;
+	if (need_wfloat)
+	{
+		g.comment("wfloat");
+		WF = wfloat(iterw());
+	}
+	if (need_depthval)
+	{
+		g.comment("depthval");
+		if (fbzmode.wbuffer_select() && fbzmode.depth_float_select())
+		{
+			// the float path returns without the depth bias
+			pval z = iterz();
+			pval ex = e.fresh();
+			g.emit(op::CLZ, type::I32, opnd::i(ex.r), opnd::i(z.r));
+			ex = e.sub(ex, k(4));
+			pval v = e.op2(op::SAR, e.keep(z), e.sub(k(15), e.keep(ex)));
+			v = e.add(e.bor(e.bxor(v, 0x1fff), e.shl(ex, 12)), k(1));
+			int const p0 = e.tst(e.keep(z), 0xf0000000);           // -> 0x0000
+			int const q = e.tst(z, 0x0ffff000);
+			int const p1 = e.pred();                               // -> 0xffff
+			g.pnot(p1, q);
+			e.pfree(q);
+			pval other = e.sel(p0, k(0), k(0xffff));
+			if (fbzmode.enable_depth_bias())
+				other = e.clamp(e.add(other, scan(SCANF(zbias))), 0, 0xffff);
+			int const either = e.pred();
+			g.pop(op::POR, either, p0, p1);
+			DV = e.sel(either, other, v);
+			e.pfree(p0); e.pfree(p1); e.pfree(either);
+		}
+		else
+		{
+			DV = fbzmode.wbuffer_select() ? e.keep(WF) : clamped_z(iterz());
+			if (fbzmode.enable_depth_bias())
+				DV = e.clamp(e.add(DV, scan(SCANF(zbias))), 0, 0xffff);
+		}
+	}
+
+	// ---- depth_test --------------------------------------------------------
+	pval XB = e.shl(e.keep(X), 1);     // byte offset of the pixel in the rows
+	if (fbzmode.enable_depthbuf())
+	{
+		g.comment("depth test");
+		// fail conditions for depthOP 1-6: <, ==, <=, >, !=, >=
+		static puml::cond const failcond[8] = { puml::C_EQ, puml::C_GE, puml::C_NE, puml::C_GT, puml::C_LE, puml::C_EQ, puml::C_LT, puml::C_EQ };
+		u32 const func = fbzmode.depth_function();
+		if (func != 7)
+		{
+			pval dst = e.ld(PRGN_DEPTH, e.keep(XB), 0, puml::SZ_U16);
+			int p;
+			if (func == 0)
+				p = e.cmp(puml::C_EQ, e.keep(dst), dst);
+			else
+			{
+				pval src = (fbzmode.depth_source_compare() == 0) ? e.keep(DV) : scan(SCANF(zsource));
+				p = e.cmp(failcond[func], src, dst);
+			}
+			fail(p, offsetof(thread_stats_block, zfunc_fail));
+		}
+	}
+
+	if (need_depthval && !(auxwrite && !planes))
+		e.drop(DV);
+	bool const fog_uses_wf = fog && !fogmode.fog_constant() && (fogmode.fog_zalpha() == 0);
+	if (need_wfloat && !fog_uses_wf)
+		e.drop(WF);
+
+	// ---- texture units (helper) --------------------------------------------
+	pval T[4];
+	if (textured)
+	{
+		// the span's texels were computed before the block ran (puml_texture);
+		// rgb_t bytes: B, G, R, A
+		g.comment("texel");
+		pval const TA = e.shl(e.keep(K), 2);
+		for (int n = 0; n < 4; n++)
+			T[n] = e.ld(PRGN_TEXEL, e.keep(TA), u32(3 - n), puml::SZ_U8);
+		e.drop(TA);
+	}
+	else
+		for (int n = 0; n < 4; n++)
+			T[n] = k(0);
+
+	// ---- clamped_argb, one lane at a time, cached ----------------------------
+	pval lane_cache[4];
+	bool cached[4] = { false, false, false, false };
+	auto iterated = [&] (int n) {
+		if (!cached[n])
+		{
+			pval v = e.shr(iter32(SCANF(iter) + 4 * n, SCANF(diter) + 4 * n), 20);
+			if (clamp)
+				v = e.op2(op::MINS, v, k(0xff));            // v >= 0 after the logical shift
+			else
+			{
+				int const p0 = e.cmp(puml::C_EQ, e.keep(v), k(0xfff));
+				int const p1 = e.cmp(puml::C_EQ, e.keep(v), k(0x100));
+				v = e.band(v, 0xff);
+				v = e.sel(p0, k(0), v);
+				v = e.sel(p1, k(0xff), v);
+				e.pfree(p0); e.pfree(p1);
+			}
+			lane_cache[n] = v;
+			cached[n] = true;
+		}
+		return e.keep(lane_cache[n]);
+	};
+	auto uncache = [&] (int n) { if (cached[n]) { e.drop(lane_cache[n]); cached[n] = false; } };
+
+	// c_other RGB for lane n (1-3)
+	auto other_rgb = [&] (int n) {
+		switch (fbzcp.cc_rgbselect())
+		{
+		case 0: return iterated(n);
+		case 1: return e.keep(T[n]);
+		case 2: return scan(SCANF(color1) + 4 * n);
+		default: return k(0);
+		}
+	};
+
+	// ---- chroma_key_test ---------------------------------------------------
+	pval O[4];
+	bool have_o = false;
+	if (fbzmode.enable_chromakey() && ((fbzcp.cc_rgbselect() >= 2) || ((fbzcp.cc_rgbselect() == 1) && !textured)))
+	{
+		g.comment("chroma key (span constant)");
+		fail(e.tst(scan(SCANF(chroma_const)), 1), offsetof(thread_stats_block, chroma_fail));
+	}
+	else if (fbzmode.enable_chromakey())
+	{
+		g.comment("chroma key");
+		for (int n = 1; n < 4; n++)
+			O[n] = other_rgb(n);
+		have_o = true;
+
+		// the colour as to_rgba() sees it (texels are masked; the other sources are 0-255)
+		pval CM[4];
+		for (int n = 1; n < 4; n++)
+			CM[n] = (fbzcp.cc_rgbselect() == 1) ? e.band(e.keep(O[n]), 0xff) : e.keep(O[n]);
+
+		// non-range: the colour equals the key
+		pval rgb = e.bor(e.bor(e.shl(e.keep(CM[1]), 16), e.shl(e.keep(CM[2]), 8)), e.keep(CM[3]));
+		int const pkey = e.cmp(puml::C_EQ, rgb, scan(SCANF(chromakey24)));
+
+		// range: results built as chroma_key_test does, blue first
+		pval res = k(0);
+		for (int n = 3; n >= 1; n--)
+		{
+			int const pl = e.cmp(puml::C_GE, e.keep(CM[n]), scan(SCANF(key) + 4 * n));
+			int const ph = e.cmp(puml::C_LE, CM[n], scan(SCANF(range_hi) + 4 * n));
+			g.pop(op::PAND, pl, pl, ph);
+			e.pfree(ph);
+			pval in = e.fresh();
+			g.cset(in.r, pl);
+			e.pfree(pl);
+			if (n != 3)
+				res = e.shl(res, 1);
+			res = e.bor(res, in);
+			res = e.op2(op::XOR, res, scan(SCANF(range_excl) + 4 * n));
+		}
+		int const pne = e.cmp(puml::C_NE, e.keep(res), k(0));
+		int const peq = e.cmp(puml::C_EQ, res, k(7));
+		int const pun = e.tst(scan(SCANF(range_union)), 1);
+		int const pen = e.tst(scan(SCANF(range_enable)), 1);
+		g.emit(op::SEL, type::P, opnd::p(pne), opnd::p(pun), opnd::p(pne), opnd::p(peq));
+		g.emit(op::SEL, type::P, opnd::p(pne), opnd::p(pen), opnd::p(pne), opnd::p(pkey));
+		e.pfree(peq); e.pfree(pun); e.pfree(pen); e.pfree(pkey);
+		fail(pne, offsetof(thread_stats_block, chroma_fail));
+	}
+
+	// ---- the alpha lane of combine_color -----------------------------------
+	// a_other, a_local and the texel alpha also feed the RGB lanes' blend factors
+	bool const need_alpha = alphamode.alphatest() || blend || (auxwrite && planes);
+	bool const need_ao = fbzmode.enable_alpha_mask()
+			|| (need_alpha && (!fbzcp.cca_zero_other() || (fbzcp.cca_mselect() == 2)))
+			|| (rgbwrite && (fbzcp.cc_mselect() == 2));
+	bool const need_al = (need_alpha && (fbzcp.cca_sub_clocal() || (fbzcp.cca_mselect() == 1) || (fbzcp.cca_mselect() == 3) || fbzcp.cca_add_aclocal()))
+			|| (rgbwrite && ((fbzcp.cc_mselect() == 3) || (fbzcp.cc_add_aclocal() == 2)));
+	pval AO = k(0), AL = k(0);
+	if (need_ao)
+		switch (fbzcp.cc_aselect())
+		{
+		case 0: AO = iterated(0); break;
+		case 1: AO = e.keep(T[0]); break;
+		case 2: AO = scan(SCANF(color1) + 0); break;
+		default: AO = k(0); break;
+		}
+
+	// alpha_mask_test
+	if (fbzmode.enable_alpha_mask())
+	{
+		int const q = e.tst(e.keep(AO), 1);
+		int const p = e.pred();
+		g.pnot(p, q);
+		e.pfree(q);
+		fail(p, offsetof(thread_stats_block, afunc_fail));
+	}
+
+	if (need_al)
+		switch (fbzcp.cca_localselect())
+		{
+		default:
+		case 0: AL = iterated(0); break;
+		case 1: AL = scan(SCANF(color0) + 0); break;
+		case 2: AL = e.band(e.shr(clamped_z(iterz()), 8), 0xff); break;
+		case 3: AL = e.band(clamped_w(iterw()), 0xff); break;
+		}
+	uncache(0);
+
+	pval A;
+	if (need_alpha)
+	{
+		pval bc = fbzcp.cca_zero_other() ? k(0) : e.keep(AO);
+		if (fbzcp.cca_sub_clocal())
+			bc = e.sub(bc, e.keep(AL));
+		pval f;
+		switch (fbzcp.cca_mselect())
+		{
+		default:
+		case 0: f = k(0); break;
+		case 1:
+		case 3: f = e.keep(AL); break;
+		case 2: f = e.keep(AO); break;
+		case 4: f = e.keep(T[0]); break;
+		}
+		if (!fbzcp.cca_reverse_blend())
+			f = e.bxor(f, 0xff);
+		f = e.add(f, k(1));
+		pval addv = fbzcp.cca_add_aclocal() ? e.keep(AL) : k(0);
+		A = e.clamp(e.add(e.scale8(bc, f), addv), 0, 0xff);
+		if (fbzcp.cca_invert_output())
+			A = e.bxor(A, 0xff);
+	}
+
+	// ---- alpha_test --------------------------------------------------------
+	if (alphamode.alphatest())
+	{
+		g.comment("alpha test");
+		// fail conditions for alphaOP 1-6, unsigned
+		static puml::cond const failcond[8] = { puml::C_EQ, puml::C_GEU, puml::C_NE, puml::C_GTU, puml::C_LEU, puml::C_EQ, puml::C_LTU, puml::C_EQ };
+		u32 const func = alphamode.alphafunction();
+		if (func != 7)
+		{
+			int const p = (func == 0) ? e.cmp(puml::C_EQ, e.keep(A), e.keep(A)) : e.cmp(failcond[func], e.keep(A), scan(SCANF(alpharef)));
+			fail(p, offsetof(thread_stats_block, afunc_fail));
+		}
+	}
+
+	// ---- per-pixel fog blend factor (apply_fogging) ---------------------------
+	pval FB;           // s16(fogblend + 1)
+	if (fog && !fogmode.fog_constant())
+	{
+		g.comment("fog factor");
+		pval fb;
+		switch (fogmode.fog_zalpha())
+		{
+		case 0:
+		{
+			pval fd = e.keep(WF);
+			if (fbzmode.enable_depth_bias())
+				fd = e.clamp(e.add(fd, scan(SCANF(zbias))), 0, 0xffff);
+			pval idx = e.shr(e.keep(fd), 10);
+			pval delta = e.ld(PRGN_FOG, e.keep(idx), 64, puml::SZ_U8);
+			pval dv = e.mul(e.op2(op::AND, e.keep(delta), scan(SCANF(fogdelta_mask))), e.band(e.shr(fd, 2), 0xff));
+			if (fogmode.fog_zones())
+			{
+				int const p = e.tst(e.keep(delta), 2);
+				pval neg = e.sub(k(0), e.keep(dv));
+				dv = e.sel(p, neg, dv);
+				e.pfree(p);
+			}
+			e.drop(delta);
+			dv = e.sar(dv, 6);
+			if (fogmode.fog_dither())
+				dv = e.add(dv, e.band(e.op2(op::SHR, scan(SCANF(dither_raw)), e.shl(e.band(e.keep(X), 3), 3)), 0xff));
+			dv = e.sar(dv, 4);
+			fb = e.add(e.ld(PRGN_FOG, idx, 0, puml::SZ_U8), dv);
+			break;
+		}
+		case 1:     // iterated A: get_a() of the raw iterator, as the C++ does
+			fb = e.band(iter32(SCANF(iter), SCANF(diter)), 0xff);
+			break;
+		case 2:
+			fb = e.sar(clamped_z(iterz()), 8);
+			break;
+		default:
+			fb = clamped_w(iterw());
+			break;
+		}
+		if (fog_uses_wf)
+			e.drop(WF);
+		FB = e.add(fb, k(1));
+		int const r = e.reg(FB);
+		g.emit(op::SEXT, type::I32, opnd::i(r), opnd::i(r), opnd(), opnd(), 16);
+	}
+
+	// ---- alpha_blend inputs ------------------------------------------------
+	pval ENTRY, DA, DITH, SA;
+	if (blend)
+	{
+		g.comment("blend inputs");
+		ENTRY = e.ld(PRGN_RGB565, e.shl(e.ld(PRGN_DEST, e.keep(XB), 0, puml::SZ_U16), 2), 0, puml::SZ_U32);
+		DA = planes ? e.ld(PRGN_DEPTH, e.keep(XB), 0, puml::SZ_U16) : k(0xff);
+		if (fbzmode.alpha_dither_subtract())
+			DITH = e.band(e.op2(op::SHR, scan(SCANF(dither_sub)), e.shl(e.band(e.keep(X), 3), 3)), 0xff);
+		else
+			DITH = k(0);
+		SA = e.keep(A);
+	}
+
+	// one alpha_blend scale factor for a lane; other is the colour it pairs with
+	auto blend_scale = [&] (u32 mode, pval &dstcol, pval &color, pval *prefog, bool is_src) {
+		switch (mode)
+		{
+		default:
+		case 0: return k(0);
+		case 1: return e.add(e.keep(SA), k(1));
+		case 2: return e.add(e.keep(is_src ? dstcol : color), k(1));
+		case 3: return e.add(e.keep(DA), k(1));
+		case 4: return k(256);
+		case 5: return e.sub(k(0x100), e.keep(SA));
+		case 6: return e.sub(k(0x100), e.keep(is_src ? dstcol : color));
+		case 7: return e.sub(k(0x100), e.keep(DA));
+		case 15:
+			if (is_src)
+				return e.add(e.mins(e.keep(SA), e.sub(k(0x100), e.keep(DA))), k(1));       // ASATURATE
+			return e.add(*prefog, k(1));                                                        // A_COLORBEFOREFOG
+		}
+	};
+
+	// ---- RGB lanes: combine_color, apply_fogging, alpha_blend, dithered write --
+	pval PIX = k(0);
+	pval DROW;
+	int poverride = -1;
+	if (rgbwrite)
+	{
+		DROW = e.shl(e.band(e.keep(X), 3), 9);
+		bool const need_l = fbzcp.cc_sub_clocal() || (fbzcp.cc_mselect() == 1) || (fbzcp.cc_add_aclocal() == 1);
+		if (fbzcp.cc_localselect_override() && need_l)
+			poverride = e.tst(e.keep(T[0]), 0x80);
+	}
+	// the blend factor, when it's the same for the three lanes
+	bool const shared_factor = (fbzcp.cc_mselect() != 1) && (fbzcp.cc_mselect() != 5);
+	pval FS = k(0);
+	if (rgbwrite && shared_factor)
+	{
+		switch (fbzcp.cc_mselect())
+		{
+		default:
+		case 0: FS = k(0); break;
+		case 2: FS = e.keep(AO); break;
+		case 3: FS = e.keep(AL); break;
+		case 4: FS = e.keep(T[0]); break;
+		}
+		if (!fbzcp.cc_reverse_blend())
+			FS = e.bxor(FS, 0xff);
+		FS = e.add(FS, k(1));
+	}
+	for (int n = 1; rgbwrite && (n < 4); n++)
+	{
+		g.comment(std::string("lane ") + "ARGB"[n]);
+		bool const need_l = fbzcp.cc_sub_clocal() || (fbzcp.cc_mselect() == 1) || (fbzcp.cc_add_aclocal() == 1);
+		pval o = have_o ? O[n] : fbzcp.cc_zero_other() ? k(0) : other_rgb(n);
+		pval l = k(0);
+		if (need_l)
+		{
+			if (!fbzcp.cc_localselect_override())
+				l = fbzcp.cc_localselect() ? scan(SCANF(color0) + 4 * n) : iterated(n);
+			else
+			{
+				pval c0 = scan(SCANF(color0) + 4 * n);
+				l = e.sel(poverride, c0, iterated(n));
+			}
+		}
+		uncache(n);
+
+		pval bc = fbzcp.cc_zero_other() ? (e.drop(o), k(0)) : o;
+		if (fbzcp.cc_sub_clocal())
+			bc = e.sub(bc, e.keep(l));
+		pval f;
+		if (shared_factor)
+			f = e.keep(FS);
+		else
+		{
+			f = (fbzcp.cc_mselect() == 1) ? e.keep(l) : e.keep(T[n]);
+			if (!fbzcp.cc_reverse_blend())
+				f = e.bxor(f, 0xff);
+			f = e.add(f, k(1));
+		}
+		pval addv;
+		switch (fbzcp.cc_add_aclocal())
+		{
+		case 1: addv = e.keep(l); break;
+		case 2: addv = e.keep(AL); break;
+		default: addv = k(0); break;
+		}
+		e.drop(l);
+		e.drop(T[n]);
+		T[n] = k(0);
+		pval c = e.clamp(e.add(e.scale8(bc, f), addv), 0, 0xff);
+		if (fbzcp.cc_invert_output())
+			c = e.bxor(c, 0xff);
+
+		// apply_fogging
+		pval prefog;
+		bool const need_prefog = blend && (alphamode.dstrgbblend() == 15);
+		if (need_prefog)
+			prefog = e.keep(c);
+		if (fog)
+		{
+			pval fc = scan(SCANF(fogcolor) + 4 * n);
+			if (!fogmode.fog_constant())
+			{
+				if (fogmode.fog_add())
+				{
+					e.drop(fc);
+					fc = k(0);
+				}
+				if (!fogmode.fog_mult())
+					fc = e.sub(fc, e.keep(c));
+				fc = e.clamp(e.sar(e.mul(fc, e.keep(FB)), 8), 0, 0xff);
+			}
+			if (fogmode.fog_mult() == 0)
+				c = e.clamp(e.add(fc, c), 0, 0xff);
+			else
+			{
+				e.drop(c);
+				c = fc;
+			}
+		}
+
+		// alpha_blend
+		if (blend)
+		{
+			pval d = (n == 1) ? e.band(e.shr(e.keep(ENTRY), 16), 0xff) : (n == 2) ? e.band(e.shr(e.keep(ENTRY), 8), 0xff) : e.band(e.keep(ENTRY), 0xff);
+			d = e.add(d, (n == 2) ? e.shr(e.keep(DITH), 1) : e.keep(DITH));
+			pval s = blend_scale(alphamode.srcrgbblend(), d, c, nullptr, true);
+			pval ds = blend_scale(alphamode.dstrgbblend(), d, c, &prefog, false);
+			if ((ds.k && ds.c == 0) || (d.k && d.c == 0))
+			{
+				e.drop(ds);
+				e.drop(d);
+				c = e.clamp(e.scale8(c, s), 0, 0xff);
+			}
+			else if ((s.k && s.c == 0) || (c.k && c.c == 0))
+			{
+				e.drop(s);
+				e.drop(c);
+				c = e.clamp(e.scale8(d, ds), 0, 0xff);
+			}
+			else
+				c = e.clamp(e.sar(e.add(e.mul(c, s), e.mul(d, ds)), 8), 0, 0xff);
+		}
+		else if (need_prefog)
+			e.drop(prefog);
+
+		// write_pixel: this lane of dither.pixel()
+		pval t = e.ld(PRGN_DITHER, e.add(c, e.keep(DROW)), (n == 2) ? 256 : 0, puml::SZ_U8);
+		PIX = e.bor(PIX, e.shl(t, (n == 1) ? 11 : (n == 2) ? 5 : 0));
+	}
+	for (int n = 1; n < 4; n++)
+		if (have_o && !rgbwrite)
+			e.drop(O[n]);
+	if (poverride >= 0)
+		e.pfree(poverride);
+	for (int n = 0; n < 4; n++)
+		e.drop(T[n]);
+	e.drop(FS);
+	e.drop(AO);
+	e.drop(AL);
+
+	// ---- write_pixel -------------------------------------------------------
+	g.comment("write");
+	if (rgbwrite)
+		e.st(PRGN_DEST, e.keep(XB), 0, PIX, puml::SZ_U16);
+	if (auxwrite)
+	{
+		if (!planes)
+			e.st(PRGN_DEPTH, e.keep(XB), 0, e.keep(DV), puml::SZ_U16);
+		else
+		{
+			// the alpha lane of alpha_blend (fog leaves alpha alone)
+			pval a = e.keep(A);
+			if (blend)
+			{
+				pval da = e.keep(DA);
+				s32 const ss = (alphamode.srcalphablend() == 4) ? 256 : 0;
+				s32 const ds = (alphamode.dstalphablend() == 4) ? 256 : 0;
+				a = e.clamp(e.sar(e.add(e.mul(a, k(ss)), e.mul(da, k(ds))), 8), 0, 0xff);
+			}
+			e.st(PRGN_DEPTH, e.keep(XB), 0, a, puml::SZ_U16);
+		}
+	}
+#undef SCANF
+
+	return !e.overflow && !g.overflow();
+}
 
 } // namespace voodoo

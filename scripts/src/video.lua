@@ -1930,6 +1930,11 @@ if VIDEOS["VOODOO"] then
 		MAME_DIR .. "src/devices/video/voodoo_regs.h",
 		MAME_DIR .. "src/devices/video/voodoo_render.cpp",
 		MAME_DIR .. "src/devices/video/voodoo_render.h",
+		-- PUML pixel pipeline code generation (shared with rage128 on the yosemite-slop branch)
+		MAME_DIR .. "src/devices/video/puml.cpp",
+		MAME_DIR .. "src/devices/video/puml.h",
+		MAME_DIR .. "src/devices/video/pumlbearm64.cpp",
+		MAME_DIR .. "src/devices/video/pumlbec.cpp",
 	}
 end
 
