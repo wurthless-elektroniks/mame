@@ -223,6 +223,38 @@ inline s32 ATTR_FORCE_INLINE compute_lodbase(s64 dsdx, s64 dsdy, s64 dtdx, s64 d
 }
 
 
+//-------------------------------------------------
+//  compute_perspective_lod - EXPERIMENT: exact
+//  per-pixel LOD for perspective-correct texturing
+//-------------------------------------------------
+
+// The iterated S and T are S/W and T/W, so the texture coordinate is
+// s = S/q with q = 1/W, and its true screen-space gradient is
+//   ds/dx = (dS/dx - s * dq/dx) / q
+// compute_lodbase() plus the log2(q) correction in fetch_texel() only
+// keeps the first term; the dropped term is zero when q is constant (a
+// surface facing the viewer) and grows with |s| on surfaces seen at an
+// angle.  Neither the SST-1 nor the Voodoo2 spec gives the hardware's
+// equation, so this is for comparison, not a claim about the chip.
+static constexpr bool EXACT_PERSPECTIVE_LOD = true;
+
+inline s32 compute_perspective_lod(double iters, double itert, double iterw, s64 dsdx, s64 dsdy, s64 dtdx, s64 dtdy, s64 dwdx, s64 dwdy)
+{
+	// returns the LOD in the same 8.8 format as compute_lodbase(), already
+	// including the 1/W term, so the caller must not subtract log2(q) again
+	double const s = iters / iterw;
+	double const t = itert / iterw;
+	double const sx = (double(dsdx) - s * double(dwdx)) / iterw;
+	double const tx = (double(dtdx) - t * double(dwdx)) / iterw;
+	double const sy = (double(dsdy) - s * double(dwdy)) / iterw;
+	double const ty = (double(dtdy) - t * double(dwdy)) / iterw;
+	double const maxval = std::max(sx * sx + tx * tx, sy * sy + ty * ty);
+	if (!(maxval > 0.0))
+		return -(1 << 16); // no texture change at all: clamps to lodmin
+	return fast_log2(maxval) / 2;
+}
+
+
 
 //**************************************************************************
 //  RASTERIZER PARAMS
@@ -906,7 +938,7 @@ inline rgb_t rasterizer_texture::lookup_single_texel(u32 format, u32 texbase, s3
 //  the S,T coordinates and LOD
 //-------------------------------------------------
 
-inline rgbaint_t ATTR_FORCE_INLINE rasterizer_texture::fetch_texel(reg_texture_mode const texmode, dither_helper const &dither, s32 x, double iters, double itert, double iterw, s32 &lod, u8 bilinear_mask)
+inline rgbaint_t ATTR_FORCE_INLINE rasterizer_texture::fetch_texel(reg_texture_mode const texmode, dither_helper const &dither, s32 x, double iters, double itert, double iterw, s32 &lod, u8 bilinear_mask, bool lod_has_w)
 {
 	// determine the S/T/LOD values for this texture; iterated S/T are
 	// in 32.32 format and we want final S/T in 24.8 format
@@ -921,7 +953,8 @@ inline rgbaint_t ATTR_FORCE_INLINE rasterizer_texture::fetch_texel(reg_texture_m
 
 		// compute the log2 of the non-reciprocal W value; negating it gives
 		// the log2 of the reciprocal, so we subtract instead of add it
-		lod -= fast_log2(iterw, 32);
+		if (!lod_has_w)
+			lod -= fast_log2(iterw, 32);
 	}
 	else
 	{
@@ -2345,7 +2378,10 @@ void voodoo_renderer::rasterizer(s32 y, const voodoo_renderer::extent_t &extent,
 			if (GenericFlags & rasterizer_params::GENERIC_TEX1)
 			{
 				s32 lod1 = lodbase1;
-				rgbaint_t texel_t1 = poly.tex1->fetch_texel(texmode1, dither, x, iters1, itert1, iterw1, lod1, m_bilinear_mask);
+				bool const exact1 = EXACT_PERSPECTIVE_LOD && texmode1.enable_perspective() && iterw1 > 0.0;
+				if (exact1)
+					lod1 = compute_perspective_lod(iters1, itert1, iterw1, poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy, poly.dw1dx, poly.dw1dy);
+				rgbaint_t texel_t1 = poly.tex1->fetch_texel(texmode1, dither, x, iters1, itert1, iterw1, lod1, m_bilinear_mask, exact1);
 				if (GenericFlags & rasterizer_params::GENERIC_TEX1_IDENTITY)
 					texel = texel_t1;
 				else
@@ -2360,7 +2396,10 @@ void voodoo_renderer::rasterizer(s32 y, const voodoo_renderer::extent_t &extent,
 				if (!texmode0.seq_8_downld())
 				{
 					s32 lod0 = lodbase0;
-					rgbaint_t texel_t0 = poly.tex0->fetch_texel(texmode0, dither, x, iters0, itert0, iterw0, lod0, m_bilinear_mask);
+					bool const exact0 = EXACT_PERSPECTIVE_LOD && texmode0.enable_perspective() && iterw0 > 0.0;
+					if (exact0)
+						lod0 = compute_perspective_lod(iters0, itert0, iterw0, poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy, poly.dw0dx, poly.dw0dy);
+					rgbaint_t texel_t0 = poly.tex0->fetch_texel(texmode0, dither, x, iters0, itert0, iterw0, lod0, m_bilinear_mask, exact0);
 					if (GenericFlags & rasterizer_params::GENERIC_TEX0_IDENTITY)
 						texel = texel_t0;
 					else
