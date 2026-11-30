@@ -268,7 +268,7 @@ void imac_state::write_sense(u16 data)
 void imac_state::imac(machine_config &config)
 {
 	PPC750(config, m_maincpu, 233'000'000);
-	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_MACOS_CACHE_HACK);
+	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_MACOS_CACHE_HACK | PPCDRC_DEFER_CYCLE_EXITS);
 	m_maincpu->set_bus_frequency(66'820'000);
 	m_maincpu->set_tb_divisor(4);
 	m_maincpu->set_addrmap(AS_PROGRAM, &imac_state::imac_map);

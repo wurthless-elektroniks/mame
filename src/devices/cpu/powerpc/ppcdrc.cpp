@@ -72,6 +72,22 @@
 
 #define CRMASK(reg)             (0xf0000000 >> ((reg) * 4))
 
+// Cycle update after a load or store.  Normally the block can stop here if the
+// cycle count ran out, and execution then resumes at the next instruction, which
+// is in the middle of a sequence and has no hash entry, so it compiles a new
+// block that overlaps the existing one.  When most timeslices end like this, as
+// on the Macs, that floods the cache with duplicate code.  PPCDRC_DEFER_CYCLE_EXITS
+// leaves the cycles to accumulate instead, so they are taken and checked at the
+// next update that can stop, at the latest the end of the sequence, and
+// execution only resumes at sequence heads.  An interrupt or bus error check
+// that is due still gets the full update here.
+#define GENERATE_UPDATE_CYCLES_MEM(block, compiler, nextpc) \
+	do \
+	{ \
+		if (!(m_drcoptions & PPCDRC_DEFER_CYCLE_EXITS) || (compiler)->checkints || (compiler)->checkbuserror) \
+			generate_update_cycles(block, compiler, nextpc, true); \
+	} while (false)
+
 /* DSISR values for various addressing types */
 #define DSISR_IMM(op)   ((0) |                                      /* bits 15-16: cleared */           \
 							((((op) >> (31- 5)) & 0x01) << (31-17)) |   /* bit  17:    opcode bit 5 */      \
@@ -2069,6 +2085,13 @@ void ppc_device::generate_update_cycles(drcuml_block &block, compiler_state *com
 		if (allow_exception)
 			UML_EXHc(block, COND_S, *m_out_of_cycles, param);      // exh     out_of_cycles,nextpc
 	}
+	else if (allow_exception && (m_drcoptions & PPCDRC_DEFER_CYCLE_EXITS))
+	{
+		// a load/store may have deferred its check, and an update since may have
+		// taken those cycles without one, so check even with none to take here
+		UML_CMP(block, mem(&m_core->icount), 0);                                   // cmp     icount,0
+		UML_EXHc(block, COND_L, *m_out_of_cycles, param);                          // exh     out_of_cycles,nextpc
+	}
 	compiler->cycles = 0;
 }
 
@@ -3096,7 +3119,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_read8[m_core->mode]);                   // callh   read8
 			UML_AND(block, R32(G_RD(op)), I0, 0xff);                                // and     rd,i0,0xff
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x28:  // LHZ
@@ -3104,7 +3127,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_AND(block, R32(G_RD(op)), I0, 0xffff);                          // and     rd,i0,0xffff
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x2a:  // LHA
@@ -3112,7 +3135,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_SEXT(block, R32(G_RD(op)), I0, SIZE_WORD);                                  // sext    rd,i0,word
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x20:  // LWZ
@@ -3120,7 +3143,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_read32[m_core->mode]);                  // callh   read32
 			UML_MOV(block, R32(G_RD(op)), I0);                                          // mov     rd,i0
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x23:  // LBZU
@@ -3130,7 +3153,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_CALLH(block, *m_read8[m_core->mode]);                   // callh   read8
 			UML_AND(block, R32(G_RD(op)), I0, 0xff);                                // and     rd,i0,0xff
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x29:  // LHZU
@@ -3140,7 +3163,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_AND(block, R32(G_RD(op)), I0, 0xffff);                          // and     rd,i0,0xffff
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x2b:  // LHAU
@@ -3150,7 +3173,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_SEXT(block, R32(G_RD(op)), I0, SIZE_WORD);                                  // sext    rd,i0,word
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x21:  // LWZU
@@ -3160,7 +3183,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_CALLH(block, *m_read32[m_core->mode]);                  // callh   read32
 			UML_MOV(block, R32(G_RD(op)), I0);                                          // mov     rd,i0
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x26:  // STB
@@ -3168,7 +3191,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_AND(block, I1, R32(G_RS(op)), 0xff);                                // and     i1,rs,0xff
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_write8[m_core->mode]);                  // callh   write8
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x2c:  // STH
@@ -3176,7 +3199,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_AND(block, I1, R32(G_RS(op)), 0xffff);                          // and     i1,rs,0xffff
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_write16[m_core->mode]);                 // callh   write16
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x24:  // STW
@@ -3184,7 +3207,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MOV(block, I1, R32(G_RS(op)));                                          // mov     i1,rs
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x27:  // STBU
@@ -3194,7 +3217,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMMU(op));                                // mapvar  dsisr,DSISR_IMMU(op)
 			UML_CALLH(block, *m_write8[m_core->mode]);                  // callh   write8
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x2d:  // STHU
@@ -3204,7 +3227,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMMU(op));                                // mapvar  dsisr,DSISR_IMMU(op)
 			UML_CALLH(block, *m_write16[m_core->mode]);                 // callh   write16
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x25:  // STWU
@@ -3214,7 +3237,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMMU(op));                                // mapvar  dsisr,DSISR_IMMU(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x2e:  // LMW
@@ -3230,7 +3253,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 				if (regnum != G_RA(op) || ((m_cap & PPCCAP_4XX) && regnum == 31))
 					UML_MOV(block, R32(regnum), I0);                                        // mov     regnum,i0
 			}
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x2f:  // STMW
@@ -3243,7 +3266,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 				UML_MOV(block, I1, R32(regnum));                                        // mov     i1,regnum
 				UML_CALLH(block, *m_write32align[m_core->mode]);            // callh   write32align
 			}
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x30:  // LFS
@@ -3252,7 +3275,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_CALLH(block, *m_read32[m_core->mode]);                  // callh   read32
 			UML_FSCOPYI(block, F0, I0);                                            // fscopyi f0,i0
 			UML_FDFRFLT(block, F64(G_RD(op)), F0, SIZE_DWORD);                     // fdfrflt fd,f0,dword
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x32:  // LFD
@@ -3260,7 +3283,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_read64[m_core->mode]);                  // callh   read64
 			UML_FDCOPYI(block, F64(G_RD(op)), I0);                                 // fdcopyi fd,i0
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x31:  // LFSU
@@ -3271,7 +3294,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_FSCOPYI(block, F0, I0);                                            // fscopyi f0,i0
 			UML_FDFRFLT(block, F64(G_RD(op)), F0, SIZE_DWORD);                     // fdfrflt fd,f0,dword
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x33:  // LFDU
@@ -3281,7 +3304,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_CALLH(block, *m_read64[m_core->mode]);                  // callh   read64
 			UML_FDCOPYI(block, F64(G_RD(op)), I0);                                 // fdcopyi fd,i0
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x34:  // STFS
@@ -3290,7 +3313,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_ICOPYFS(block, I1, F0);                                            // icopyfs i1,f0
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x36:  // STFD
@@ -3298,7 +3321,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_ICOPYFD(block, I1, F64(G_RS(op)));                                 // icopyfd i1,fs
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMM(op));                                 // mapvar  dsisr,DSISR_IMM(op)
 			UML_CALLH(block, *m_write64[m_core->mode]);                 // callh   write64
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x35:  // STFSU
@@ -3309,7 +3332,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMMU(op));                                // mapvar  dsisr,DSISR_IMMU(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x37:  // STFDU
@@ -3319,7 +3342,7 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IMMU(op));                                // mapvar  dsisr,DSISR_IMMU(op)
 			UML_CALLH(block, *m_write64[m_core->mode]);                 // callh   write64
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x3b:  // 0x3b group
@@ -4116,7 +4139,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_read8[m_core->mode]);                   // callh   read8
 			UML_AND(block, R32(G_RD(op)), I0, 0xff);                                // and     rd,i0,0xff
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x117:  // LHZX
@@ -4124,7 +4147,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_AND(block, R32(G_RD(op)), I0, 0xffff);                          // and     rd,i0,0xffff
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x157:  // LHAX
@@ -4132,7 +4155,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_SEXT(block, R32(G_RD(op)), I0, SIZE_WORD);                                  // sext    rd,i0,word
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x017:  // LWZX
@@ -4140,7 +4163,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_read32[m_core->mode]);                  // callh   read32
 			UML_MOV(block, R32(G_RD(op)), I0);                                          // mov     rd,i0
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x217:  // LFSX
@@ -4149,7 +4172,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_CALLH(block, *m_read32[m_core->mode]);                  // callh   read32
 			UML_FSCOPYI(block, F0, I0);                                            // fscopyi f0,i0
 			UML_FDFRFLT(block, F64(G_RD(op)), F0, SIZE_DWORD);                     // fdfrflt fd,f0,dword
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x257:  // LFDX
@@ -4157,7 +4180,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_read64[m_core->mode]);                  // callh   read64
 			UML_FDCOPYI(block, F64(G_RD(op)), I0);                                 // fdcopyi fd,i0
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x316:  // LHBRX
@@ -4166,7 +4189,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_BSWAP(block, I0, I0);                                               // bswap   i0,i0
 			UML_SHR(block, R32(G_RD(op)), I0, 16);                              // shr     rd,i0,16
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x216:  // LWBRX
@@ -4174,7 +4197,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_read32align[m_core->mode]);             // callh   read32align
 			UML_BSWAP(block, R32(G_RD(op)), I0);                                        // bswap   rd,i0
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x077:  // LBZUX
@@ -4184,7 +4207,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_CALLH(block, *m_read8[m_core->mode]);                   // callh   read8
 			UML_AND(block, R32(G_RD(op)), I0, 0xff);                                // and     rd,i0,0xff
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x137:  // LHZUX
@@ -4194,7 +4217,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_AND(block, R32(G_RD(op)), I0, 0xffff);                          // and     rd,i0,0xffff
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x177:  // LHAUX
@@ -4204,7 +4227,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_CALLH(block, *m_read16[m_core->mode]);                  // callh   read16
 			UML_SEXT(block, R32(G_RD(op)), I0, SIZE_WORD);                                  // sext    rd,i0,word
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x037:  // LWZUX
@@ -4214,7 +4237,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_CALLH(block, *m_read32[m_core->mode]);                  // callh   read32
 			UML_MOV(block, R32(G_RD(op)), I0);                                          // mov     rd,i0
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x237:  // LFSUX
@@ -4225,7 +4248,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_FSCOPYI(block, F0, I0);                                            // fscopyi f0,i0
 			UML_FDFRFLT(block, F64(G_RD(op)), F0, SIZE_DWORD);                     // fdfrflt fd,f0,dword
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x277:  // LFDUX
@@ -4235,7 +4258,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_CALLH(block, *m_read64[m_core->mode]);                  // callh   read64
 			UML_FDCOPYI(block, F64(G_RD(op)), I0);                                 // fdcopyi fd,i0
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x014:  // LWARX
@@ -4243,14 +4266,14 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));              // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_read32reserve[m_core->mode]);            // callh   read32reserve
 			UML_MOV(block, R32(G_RD(op)), I0);                           // mov     rd,i0
-			generate_update_cycles(block, compiler, desc->pc + 4, true); // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4); // <update cycles>
 			return true;
 
 		case 0x255:  // LSWI
 			UML_MOV(block, mem(&m_core->updateaddr), R32Z(G_RA(op)));                // mov     [updateaddr],ra
 			UML_MOV(block, mem(&m_core->swcount), ((G_NB(op) - 1) & 0x1f) + 1);  // mov     [swcount],G_NB
 			UML_CALLH(block, *m_lsw[m_core->mode][G_RD(op)]);           // call    lsw[rd]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x215:  // LSWX
@@ -4260,7 +4283,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MOV(block, mem(&m_core->swcount), I0);  // mov [swcount],i0
 			UML_TEST(block, I0, I0); // test i0,i0
 			UML_CALLHc(block, COND_NZ, *m_lsw[m_core->mode][G_RD(op)]);    // call   lsw[rd]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x136:  // ECIWX
@@ -4272,7 +4295,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_AND(block, I1, R32(G_RS(op)), 0xff);                                // and     i1,rs,0xff
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write8[m_core->mode]);                  // callh   write8
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x197:  // STHX
@@ -4280,7 +4303,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_AND(block, I1, R32(G_RS(op)), 0xffff);                          // and     i1,rs
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write16[m_core->mode]);                 // callh   write16
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x097:  // STWX
@@ -4288,7 +4311,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MOV(block, I1, R32(G_RS(op)));                                          // mov     i1,rs
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x297:  // STFSX
@@ -4297,7 +4320,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_ICOPYFS(block, I1, F0);                                            // icopyfs i1,f0
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x3d7:  // STFIWX
@@ -4306,7 +4329,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MOV(block, I1, mem(&m_core->tempdata.w.l));                      // mov     i1,[tempdata.lo]
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x2d7:  // STFDX
@@ -4314,7 +4337,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_ICOPYFD(block, I1, F64(G_RS(op)));                                 // icopyfd i1,fs
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write64[m_core->mode]);                 // callh   write64
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x396:  // STHBRX
@@ -4323,7 +4346,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_SHR(block, I1, I1, 16);                                     // shr     i1,i1,16
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write16[m_core->mode]);                 // callh   write16
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x296:  // STWBRX
@@ -4331,7 +4354,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_BSWAP(block, I1, R32(G_RS(op)));                                        // bswap   i1,rs
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                 // callh   write32
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x0f7:  // STBUX
@@ -4341,7 +4364,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write8[m_core->mode]);                  // callh   write8
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x1b7:  // STHUX
@@ -4351,7 +4374,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write16[m_core->mode]);                 // callh   write16
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));                 // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);           // <update cycles>
 			return true;
 
 		case 0x0b7:  // STWUX
@@ -4361,7 +4384,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDXU(op));                    // mapvar  dsisr,DSISR_IDXU(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                         // callh   write32
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));            // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);        // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);        // <update cycles>
 			return true;
 
 		case 0x2b7:  // STFSUX
@@ -4372,7 +4395,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                     // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write32[m_core->mode]);                         // callh   write32
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));            // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);        // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);        // <update cycles>
 			return true;
 
 		case 0x2f7:  // STFDUX
@@ -4382,7 +4405,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                     // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write64[m_core->mode]);                         // callh   write64
 			UML_MOV(block, R32(G_RA(op)), mem(&m_core->updateaddr));            // mov     ra,[updateaddr]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);        // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);        // <update cycles>
 			return true;
 
 		case 0x096:  // STWCX.
@@ -4390,14 +4413,14 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MOV(block, I1, R32(G_RS(op)));                                  // mov     i1,rs
 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                     // mapvar  dsisr,DSISR_IDX(op)
 			UML_CALLH(block, *m_write32reserve[m_core->mode]);                  // callh   write32reserve
-			generate_update_cycles(block, compiler, desc->pc + 4, true);        // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);        // <update cycles>
 			return true;
 
 		case 0x2d5:  // STSWI
 			UML_MOV(block, mem(&m_core->updateaddr), R32Z(G_RA(op)));           // mov     [updateaddr],ra
 			UML_MOV(block, mem(&m_core->swcount), ((G_NB(op) - 1) & 0x1f) + 1); // mov     [swcount],G_NB
 			UML_CALLH(block, *m_stsw[m_core->mode][G_RD(op)]);                  // call    stsw[rd]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);        // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);        // <update cycles>
 			return true;
 
 		case 0x295:  // STSWX
@@ -4407,7 +4430,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			UML_MOV(block, mem(&m_core->swcount), I0);  // mov [swcount],i0
 			UML_TEST(block, I0, I0); // test i0,i0
 			UML_CALLHc(block, COND_NZ, *m_stsw[m_core->mode][G_RD(op)]);        // call   stsw[rd]
-			generate_update_cycles(block, compiler, desc->pc + 4, true);        // <update cycles>
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);        // <update cycles>
 			return true;
 
 		case 0x1b6:  // ECOWX
