@@ -63,6 +63,10 @@ u32 access_bytes(const inst &i)
 
 bool is_float(type t) { return (t == type::F32) || (t == type::F64); }
 bool is_int(type t) { return (t == type::I32) || (t == type::I64); }
+bool is_vec(type t) { return (t == type::I4) || (t == type::F4); }
+
+// the register kind a type's values live in
+okind reg_kind(type t) { return is_vec(t) ? okind::VREG : is_float(t) ? okind::FREG : okind::IREG; }
 
 } // anonymous namespace
 
@@ -74,7 +78,7 @@ const op_info &info(op o)
 
 const char *type_name(type t)
 {
-	static const char *const names[] = { "i32", "i64", "f32", "f64", "p", "c4", "f4", "" };
+	static const char *const names[] = { "i32", "i64", "f32", "f64", "p", "c4", "f4", "i4", "" };
 	return names[unsigned(t)];
 }
 
@@ -132,6 +136,8 @@ std::string block::disassemble(const inst &i) const
 	case op::LD: case op::ST: if (is_int(i.t)) mnem += std::string(".") + s_size_names[i.cond % 6]; break;
 	case op::INPUT: mnem += std::string(".") + s_input_names[i.cond % 5]; break;
 	case op::SEXT: mnem += (i.cond == 16) ? ".16" : ".8"; break;
+	case op::VEXTRACT: case op::VINSERT: mnem += strfmt(".l%u", i.cond & 3); break;
+	case op::VSPLAT: if (i.src[0].kind == okind::VREG) mnem += strfmt(".l%u", i.cond & 3); break;
 	default: break;
 	}
 	if ((i.t != type::NONE) && (i.t != type::P || i.opcode == op::SEL))
@@ -186,10 +192,17 @@ std::string block::disassemble(const inst &i) const
 			args += "  ; reads " + set('I', ci.read_i) + " " + set('F', ci.read_f) + ", writes " + set('I', ci.write_i) + " " + set('F', ci.write_f);
 		}
 	}
+	else if ((i.opcode == op::LDI) && (i.t == type::I4))
+	{
+		// four s16 lanes
+		add(format_opnd(i.dst, i.t));
+		const u64 v = i.src[0].value;
+		add(strfmt("(%d, %d, %d, %d)", s16(u16(v)), s16(u16(v >> 16)), s16(u16(v >> 32)), s16(u16(v >> 48))));
+	}
 	else
 	{
 		// immediates take the operation's type, except shift counts and CMP sources
-		const type immtype = (i.opcode == op::ITOF || i.opcode == op::FTOI) ? type::I32 : i.t;
+		const type immtype = (i.opcode == op::ITOF || i.opcode == op::FTOI) ? type::I32 : (i.t == type::F4) ? type::F32 : i.t;
 		if (oi.dst)
 			add(format_opnd(i.dst, i.t));
 		for (int n = 0; n < oi.nsrc; n++)
@@ -243,6 +256,26 @@ int builder::alloc_p()
 	if (m_next_p >= REG_P) { m_overflow = true; return REG_P - 1; }
 	m_peak_p = std::max(m_peak_p, m_next_p + 1);
 	return m_next_p++;
+}
+
+int builder::alloc_v()
+{
+	if (m_next_v >= REG_V) { m_overflow = true; return REG_V - 1; }
+	m_peak_v = std::max(m_peak_v, m_next_v + 1);
+	return m_next_v++;
+}
+
+void builder::vldi(int dst, s16 l0, s16 l1, s16 l2, s16 l3)
+{
+	const u64 v = u64(u16(l0)) | (u64(u16(l1)) << 16) | (u64(u16(l2)) << 32) | (u64(u16(l3)) << 48);
+	emit(op::LDI, type::I4, opnd::v(dst), opnd::imm(v));
+}
+
+void builder::vfldi(int dst, float v)
+{
+	u32 bits;
+	std::memcpy(&bits, &v, 4);
+	emit(op::LDI, type::F4, opnd::v(dst), opnd::imm(bits));
 }
 
 void builder::region(int n, const char *name, u32 size, bool masked)
@@ -395,7 +428,8 @@ std::string validate(const block &b)
 		if (!reg_ok(i.dst) || !reg_ok(i.src[0]) || !reg_ok(i.src[1]) || !reg_ok(i.src[2]))
 			return fail("register out of range");
 
-		const okind rk = is_float(i.t) ? okind::FREG : okind::IREG;
+		const okind rk = reg_kind(i.t);
+		const bool vec = is_vec(i.t);
 		switch (i.opcode)
 		{
 		case op::PIXEL:
@@ -438,13 +472,13 @@ std::string validate(const block &b)
 				return fail("CALL without call_info");
 			break;
 		case op::LDI:
-			if (!i.src[0].is_imm() || (i.dst.kind != (is_float(i.t) ? okind::FREG : okind::IREG)))
+			if (!i.src[0].is_imm() || (i.dst.kind != rk))
 				return fail("bad LDI");
 			break;
 		case op::MOV: case op::FABS: case op::FNEG: case op::FSQRT:
 			if ((i.dst.kind != rk) || !want(i.src[0], rk, false))
 				return fail("operand kinds don't match the type");
-			if (i.opcode != op::MOV && !is_float(i.t))
+			if (i.opcode != op::MOV && !is_float(i.t) && (i.t != type::F4))
 				return fail("float operation on an integer type");
 			break;
 		case op::SEL:
@@ -458,13 +492,40 @@ std::string validate(const block &b)
 			else if ((i.dst.kind != rk) || !want(i.src[1], rk, rk == okind::IREG) || !want(i.src[2], rk, rk == okind::IREG))
 				return fail("operand kinds don't match the type");
 			break;
+		case op::VSPLAT:
+			if (!vec || (i.dst.kind != okind::VREG))
+				return fail("VSPLAT writes a V register");
+			if (i.src[0].kind == okind::VREG ? (i.cond > 3) : !want(i.src[0], (i.t == type::I4) ? okind::IREG : okind::FREG, false))
+				return fail("VSPLAT takes a scalar of the lane type or a lane of a V register");
+			break;
+		case op::VEXTRACT:
+			if (!vec || (i.dst.kind != ((i.t == type::I4) ? okind::IREG : okind::FREG)) || !want(i.src[0], okind::VREG, false) || (i.cond > 3))
+				return fail("VEXTRACT copies a lane of a V register to a scalar of the lane type");
+			break;
+		case op::VINSERT:
+			if (!vec || (i.dst.kind != okind::VREG) || !want(i.src[0], (i.t == type::I4) ? okind::IREG : okind::FREG, false) || (i.cond > 3))
+				return fail("VINSERT copies a scalar of the lane type to a lane of a V register");
+			break;
+		case op::CUNPACK:
+			if ((i.t != type::I4) || (i.dst.kind != okind::VREG) || !want(i.src[0], okind::IREG, false))
+				return fail("CUNPACK spreads an I register over an I4 V register");
+			break;
+		case op::CPACK:
+			if ((i.t != type::I4) || (i.dst.kind != okind::IREG) || !want(i.src[0], okind::VREG, false))
+				return fail("CPACK packs an I4 V register into an I register");
+			break;
 		case op::BITCAST:
 			if (!((i.dst.kind == okind::IREG && i.src[0].kind == okind::FREG) || (i.dst.kind == okind::FREG && i.src[0].kind == okind::IREG)))
 				return fail("BITCAST moves between I and F");
 			break;
 		case op::ADD: case op::SUB: case op::MUL: case op::AND: case op::OR: case op::XOR:
 		case op::SHL: case op::SHR: case op::SAR: case op::MINU: case op::MAXU: case op::MINS: case op::MAXS:
-			if (!is_int(i.t) || (i.dst.kind != okind::IREG) || !want(i.src[0], okind::IREG, false) || !want(i.src[1], okind::IREG, true))
+			if (i.t == type::I4)
+			{
+				if ((i.dst.kind != okind::VREG) || !want(i.src[0], okind::VREG, false) || !want(i.src[1], okind::VREG, true))
+					return fail("I4 operation needs V registers (second source may be immediate)");
+			}
+			else if (!is_int(i.t) || (i.dst.kind != okind::IREG) || !want(i.src[0], okind::IREG, false) || !want(i.src[1], okind::IREG, true))
 				return fail("integer operation needs I registers (second source may be immediate)");
 			break;
 		case op::SEXT: case op::CLZ:
@@ -480,12 +541,12 @@ std::string validate(const block &b)
 				return fail("CSET writes an I register from a predicate");
 			break;
 		case op::FCLAMP:
-			if (!is_float(i.t) || (i.dst.kind != okind::FREG) || !want(i.src[0], okind::FREG, false) || !want(i.src[1], okind::FREG, false) || !want(i.src[2], okind::FREG, false))
-				return fail("FCLAMP needs F registers");
+			if (!(is_float(i.t) || (i.t == type::F4)) || (i.dst.kind != rk) || !want(i.src[0], rk, false) || !want(i.src[1], rk, false) || !want(i.src[2], rk, false))
+				return fail("FCLAMP needs F registers (V registers for F4)");
 			break;
 		case op::FADD: case op::FSUB: case op::FMUL: case op::FDIV: case op::FMIN: case op::FMAX:
-			if (!is_float(i.t) || (i.dst.kind != okind::FREG) || !want(i.src[0], okind::FREG, false) || !want(i.src[1], okind::FREG, false))
-				return fail("float operation needs F registers");
+			if (!(is_float(i.t) || (i.t == type::F4)) || (i.dst.kind != rk) || !want(i.src[0], rk, false) || !want(i.src[1], rk, false))
+				return fail("float operation needs F registers (V registers for F4)");
 			break;
 		case op::CBILERP:
 			if ((i.dst.kind != okind::IREG) || !want(i.src[0], okind::IREG, false) || (i.src[0].index + 3 >= REG_I)
@@ -497,11 +558,21 @@ std::string validate(const block &b)
 				return fail("FCMP writes a predicate from F registers with a signed condition");
 			break;
 		case op::FTOI:
-			if (!is_float(i.t) || (i.dst.kind != okind::IREG) || !want(i.src[0], okind::FREG, false) || (i.cond > CV_U64))
+			if (i.t == type::F4)
+			{
+				if ((i.dst.kind != okind::VREG) || !want(i.src[0], okind::VREG, false) || (i.cond > CV_U32))
+					return fail("FTOI.f4 converts F4 lanes to I4 lanes (s32 or u32)");
+			}
+			else if (!is_float(i.t) || (i.dst.kind != okind::IREG) || !want(i.src[0], okind::FREG, false) || (i.cond > CV_U64))
 				return fail("FTOI converts an F register to an I register");
 			break;
 		case op::ITOF:
-			if (!is_float(i.t) || (i.dst.kind != okind::FREG) || !want(i.src[0], okind::IREG, false) || (i.cond > CV_U64))
+			if (i.t == type::F4)
+			{
+				if ((i.dst.kind != okind::VREG) || !want(i.src[0], okind::VREG, false) || (i.cond > CV_U32))
+					return fail("ITOF.f4 converts I4 lanes to F4 lanes (s32 or u32)");
+			}
+			else if (!is_float(i.t) || (i.dst.kind != okind::FREG) || !want(i.src[0], okind::IREG, false) || (i.cond > CV_U64))
 				return fail("ITOF converts an I register to an F register");
 			break;
 		case op::FCVT:
@@ -524,6 +595,8 @@ std::string validate(const block &b)
 		{
 			if ((i.opcode == op::ST) && (order < 0))
 				return fail("store before ORDER");
+			if (vec)
+				return fail("no vector loads or stores");
 			if ((i.region >= MAX_REGIONS) || !b.regions[i.region].size)
 				return fail("undeclared region");
 			const opnd &val = (i.opcode == op::LD) ? i.dst : i.src[2];

@@ -162,6 +162,19 @@ inline s32 ATTR_FORCE_INLINE clamped_w(s64 iterw, reg_fbz_colorpath const fbzcp)
 //  by fracbits
 //-------------------------------------------------
 
+// fast_log2's fractional log2 of the top 7 mantissa bits (PUML blocks read it as a region)
+static u8 const s_fast_log2_table[128] =
+{
+	  0,   2,   5,   8,  11,  14,  16,  19,  22,  25,  27,  30,  33,  35,  38,  40,
+	 43,  46,  48,  51,  53,  56,  58,  61,  63,  65,  68,  70,  73,  75,  77,  80,
+	 82,  84,  87,  89,  91,  93,  96,  98, 100, 102, 104, 106, 109, 111, 113, 115,
+	117, 119, 121, 123, 125, 127, 129, 132, 134, 136, 138, 140, 141, 143, 145, 147,
+	149, 151, 153, 155, 157, 159, 161, 162, 164, 166, 168, 170, 172, 173, 175, 177,
+	179, 181, 182, 184, 186, 188, 189, 191, 193, 194, 196, 198, 200, 201, 203, 205,
+	206, 208, 209, 211, 213, 214, 216, 218, 219, 221, 222, 224, 225, 227, 229, 230,
+	232, 233, 235, 236, 238, 239, 241, 242, 244, 245, 247, 248, 250, 251, 253, 254
+};
+
 inline s32 ATTR_FORCE_INLINE fast_log2(double value, int fracbits = 0)
 {
 	// negative values return 0
@@ -179,21 +192,9 @@ inline s32 ATTR_FORCE_INLINE fast_log2(double value, int fracbits = 0)
 	// extract exponent, unbias, and adjust for fixed-point fraction
 	s32 exp = (ival >> 7) - 1023 - fracbits;
 
-	// use top 7 bits of mantissa to look up fractional log
-	static u8 const s_log2_table[128] =
-	{
-		  0,   2,   5,   8,  11,  14,  16,  19,  22,  25,  27,  30,  33,  35,  38,  40,
-		 43,  46,  48,  51,  53,  56,  58,  61,  63,  65,  68,  70,  73,  75,  77,  80,
-		 82,  84,  87,  89,  91,  93,  96,  98, 100, 102, 104, 106, 109, 111, 113, 115,
-		117, 119, 121, 123, 125, 127, 129, 132, 134, 136, 138, 140, 141, 143, 145, 147,
-		149, 151, 153, 155, 157, 159, 161, 162, 164, 166, 168, 170, 172, 173, 175, 177,
-		179, 181, 182, 184, 186, 188, 189, 191, 193, 194, 196, 198, 200, 201, 203, 205,
-		206, 208, 209, 211, 213, 214, 216, 218, 219, 221, 222, 224, 225, 227, 229, 230,
-		232, 233, 235, 236, 238, 239, 241, 242, 244, 245, 247, 248, 250, 251, 253, 254
-	};
-
-	// combine the integral and fractional parts
-	return (exp << 8) | s_log2_table[ival & 127];
+	// use top 7 bits of mantissa to look up fractional log, and combine
+	// the integral and fractional parts
+	return (exp << 8) | s_fast_log2_table[ival & 127];
 }
 
 
@@ -1388,6 +1389,15 @@ u32 voodoo_renderer::enqueue_triangle(poly_data &poly, vertex_t const *vert)
 		// add a new one if we're logging usage
 		if (LOG_RASTERIZERS)
 			info = add_rasterizer(poly.raster, generic_rasterizer(poly.raster.generic()), true);
+		else if (m_puml)
+		{
+			// with PUML, each generic state gets an entry of its own, so its
+			// block is looked up once rather than for every triangle
+			info = add_rasterizer(poly.raster, generic_rasterizer(poly.raster.generic()), true);
+			info->next = m_raster_hash[hash];
+			m_raster_hash[hash] = info;
+			puml_log_new_state(*info);
+		}
 		else
 			info = m_generic_rasterizer[poly.raster.generic()];
 	}
@@ -1396,7 +1406,17 @@ u32 voodoo_renderer::enqueue_triangle(poly_data &poly, vertex_t const *vert)
 	// when there's a block for them, the specialised C++ rasterizers keep theirs
 	info->polys++;
 	poly.info = info;
-	poly.puml = info->is_generic ? puml_block(poly.raster) : nullptr;
+	poly.puml = nullptr;
+	if (info->is_generic && m_puml)
+	{
+		puml_drain_log();
+		if (!info->puml_looked_up)
+		{
+			info->puml = puml_block(poly.raster);
+			info->puml_looked_up = true;
+		}
+		poly.puml = info->puml;
+	}
 	return render_triangle<0>(global_cliprect, poly.puml ? m_puml_callback : poly.info->callback, vert[0], vert[1], vert[2]);
 }
 
@@ -2570,6 +2590,8 @@ rasterizer_info *voodoo_renderer::add_rasterizer(rasterizer_params const &params
 	info.polys = 0;
 	info.fullhash = params.hash();
 	info.params = params;
+	info.puml = nullptr;
+	info.puml_looked_up = false;
 
 	// hook us into the hash table
 	u32 hash = info.fullhash % RASTER_HASH_SIZE;
@@ -2998,6 +3020,38 @@ static_rasterizer_info s_predef_raster_table[] =
 	// gticlub2, races only (not drawn in attract mode)
 	RASTERIZER( 0x05, 0x10484104, 0x0004511F, 0x00000000, 0x0002136B, 0x000000C6, 0xFFFFFFFF )
 
+	// Mac OS games running under Glide (Unreal, etc)
+	RASTERIZER( 0x0B, 0x00002435, 0x00000410, 0x00000000, 0x00010F79, 0x0482400F, 0x00000A0F ) //  2278831  102367479
+	RASTERIZER( 0x05, 0x00002425, 0x00000410, 0x00000000, 0x00010F79, 0x0000000F, 0xFFFFFFFF ) //   989992   14377870
+	RASTERIZER( 0x0B, 0x00002435, 0x00006410, 0x00000000, 0x00010F79, 0x00000A0F, 0x00000A0F ) //   195202   11404043
+	RASTERIZER( 0x05, 0x00002435, 0x00005119, 0x00000000, 0x00010F79, 0x00000A09, 0xFFFFFFFF ) //   275410    4429834
+	RASTERIZER( 0x05, 0x00002435, 0x00000410, 0x00000000, 0x00010F79, 0x00000009, 0xFFFFFFFF ) //    98360    2832351
+	RASTERIZER( 0x0B, 0x00002435, 0x00006410, 0x00000000, 0x00010B79, 0x0482400F, 0x00000A0F ) //    25400    2503752
+	RASTERIZER( 0x05, 0x00002435, 0x00006410, 0x00000000, 0x00010B79, 0x0000000F, 0xFFFFFFFF ) //    48163    1851137
+	RASTERIZER( 0x05, 0x00002435, 0x00006410, 0x00000000, 0x00010B79, 0x00000009, 0xFFFFFFFF ) //   178196    1650181
+	RASTERIZER( 0x0B, 0x00002435, 0x00005119, 0x00000000, 0x00010F79, 0x04824A0F, 0x00000A0F ) //    26366    1230963
+	RASTERIZER( 0x05, 0x00002435, 0x00000410, 0x00000000, 0x00010F79, 0x0000000F, 0xFFFFFFFF ) //    20590    1211166
+	RASTERIZER( 0x05, 0x00002425, 0x00005119, 0x00000000, 0x00010F79, 0x00000A0F, 0xFFFFFFFF ) //   132383     923422
+	RASTERIZER( 0x05, 0x00006126, 0x00006410, 0x00000000, 0x00010F79, 0x0000000F, 0xFFFFFFFF ) //   162446     620155
+	RASTERIZER( 0x00, 0x0142613A, 0x00001410, 0x00000000, 0x00010BF9, 0xFFFFFFFF, 0xFFFFFFFF ) //      524     231866
+	RASTERIZER( 0x05, 0x00006126, 0x00006410, 0x00000000, 0x00010F79, 0x00000A0F, 0xFFFFFFFF ) //    26377     148093
+	RASTERIZER( 0x0B, 0x00002435, 0x00006410, 0x00000000, 0x00010F79, 0x0482400F, 0x00000A0F ) //     1592     106145
+	RASTERIZER( 0x05, 0x00000035, 0x00005119, 0x00000000, 0x00010F79, 0x00000A0F, 0xFFFFFFFF ) //     2692      73063
+	RASTERIZER( 0x05, 0x00002435, 0x00002210, 0x00000000, 0x00010F59, 0x00000A0F, 0xFFFFFFFF ) //     2692      72583
+	RASTERIZER( 0x05, 0x00002435, 0x00006410, 0x00000000, 0x00010F59, 0x00000A0F, 0xFFFFFFFF ) //     2692      68044
+	RASTERIZER( 0x05, 0x00002425, 0x00006410, 0x00000000, 0x00010B79, 0x0000000F, 0xFFFFFFFF ) //     8085      56323
+	RASTERIZER( 0x00, 0x00000002, 0x00000000, 0x00000000, 0x00000300, 0xFFFFFFFF, 0xFFFFFFFF ) //      512      18432
+	RASTERIZER( 0x0B, 0x00002439, 0x00000410, 0x00000000, 0x00010F79, 0x0482400F, 0x00000A0F ) //      250       9843
+	RASTERIZER( 0x0B, 0x00002435, 0x00000410, 0x00000000, 0x00010F79, 0x04824009, 0x00000A0F ) //      867       6445
+	RASTERIZER( 0x0B, 0x00002439, 0x00006410, 0x00000000, 0x00010F79, 0x00000A0F, 0x00000A0F ) //      130       4567
+	RASTERIZER( 0x03, 0x00000001, 0x00000000, 0x00000000, 0x00000002, 0x00000000, 0x04041000 ) //       16       1911
+	RASTERIZER( 0x03, 0x00000001, 0x00000000, 0x00000000, 0x00000002, 0x04041000, 0x04041000 ) //       16       1902
+	RASTERIZER( 0x0B, 0x00002439, 0x00006410, 0x00000000, 0x00010B79, 0x0482400F, 0x00000A0F ) //        4        986
+	RASTERIZER( 0x03, 0x00000001, 0x00000000, 0x00000000, 0x00000300, 0x80000800, 0x00000800 ) //        4        144
+	RASTERIZER( 0x05, 0x01422439, 0x00000410, 0x00000000, 0x00010F79, 0x00000009, 0xFFFFFFFF ) //        2         64
+	RASTERIZER( 0x05, 0x00000001, 0x00000000, 0x00000000, 0x00000200, 0x00000A00, 0xFFFFFFFF ) //        4         16
+	RASTERIZER( 0x0B, 0x00000001, 0x00000000, 0x00000000, 0x00000200, 0x00000000, 0x00000A00 ) //        4         16
+
 	{ nullptr, rasterizer_params(0xffffffff) }
 };
 
@@ -3010,23 +3064,29 @@ static_rasterizer_info s_predef_raster_table[] =
     rasterizer_params (the same key the C++ rasterizers are chosen by),
     compiled on the emulation thread when a triangle is queued and run by
     the render threads over each clipped scanline.  The block does what
-    rasterizer() does, in the same order and with the same integer
-    arithmetic, so the framebuffer, the aux buffer and the statistics are
-    identical byte for byte, bugs included.  The texture units (fetch_texel
-    and combine_texture, exact LOD included) run in C++ over the whole span
-    before the block (puml_texture), and the block reads one texel per
-    pixel.  Only triangles on the generic rasterizers get blocks: states
-    in the predefined table keep their specialised C++ rasterizers.
-    Fastfills, LFB writes (pixel_pipeline) and Banshee/Voodoo 3 stay on
-    the C++ path.
+    rasterizer() does, in the same order and with the same integer and
+    double arithmetic, so the framebuffer, the aux buffer and the
+    statistics are identical byte for byte, bugs included.  That includes
+    the texture units: fetch_texel and combine_texture (exact LOD, LOD
+    dither, point and bilinear sampling, every texel format's lookup) are
+    generated for the TMUs' texture modes, with combine_texture's rgbaint_t
+    arithmetic in I4 vector lanes.  Only triangles on the generic
+    rasterizers get blocks: states in the predefined table keep their
+    specialised C++ rasterizers.  Fastfills, LFB writes (pixel_pipeline)
+    and Banshee/Voodoo 3 stay on the C++ path.
 
     Execution notes:
       - the integer iterators are recomputed from k = x - startx on every
         pixel: start + k * delta wraps exactly like the C++ accumulation
-      - the texture iterators are doubles accumulated as the C++ does; the
-        span pass computes texels for pixels a test later drops too, which
-        costs work but changes nothing (the texture units have no side
-        effects)
+      - the texture iterators are doubles accumulated as the C++ does, one
+        addition per pixel before anything can drop the pixel; texels are
+        only fetched for pixels that pass the stipple and depth tests (the
+        texture units have no side effects, so this changes only the work)
+      - s32(double) conversions of the texture coordinates are FTOI.s32,
+        which saturates as arm64 does; where the C++ conversion gives
+        0x80000000 for coordinates beyond 32 bits instead (x86-64), a
+        VOODOO_PUML_VERIFY build reports those pixels, a host-defined
+        difference like CBILERP's rounding (see puml.h)
       - the stipple rotation is rotr(stipple, k + 1), as repeated rotr(1)
       - every pixel of a span either fails exactly one test or is written,
         so pixels_out is worked out after the block from the fail counts
@@ -3041,10 +3101,12 @@ static_rasterizer_info s_predef_raster_table[] =
 
     Regions: DEST (the scanline's colour row), SCAN (per-scanline values,
     constant offsets), DEPTH (the aux row), DITHER (the dither_helper
-    lookup row) first, as the arm64 backend keeps regions 0-3 in host
-    registers; then STATS (this thread's thread_stats_block), RGB565 (the
-    5-6-5 expansion table), FOG (fogblend, then fogdelta at +64) and TEXEL
-    (the span's texels, one rgb_t per pixel).
+    lookup row), STATS (this thread's thread_stats_block), RGB565 (the
+    5-6-5 expansion table), FOG (fogblend, then fogdelta at +64), TMU (a
+    puml_tmu per TMU: texture state and gradients), TEX0RAM/TEX1RAM (texture
+    memory, masked as each TMU masks it), TEX0LUT/TEX1LUT (each TMU's texel
+    lookup table) and LOG2 (fast_log2's table).  The arm64 backend keeps
+    the four regions a block uses most in host registers.
 
     GPGPU: not used.  Scanlines are independent, so fill-heavy scenes could
     in principle go to a compute device, but every pixel updates counters
@@ -3058,21 +3120,51 @@ namespace {
 // Debugging switches, also settable from the build (-DVOODOO_PUML=0 and so on):
 // VOODOO_PUML=0 draws everything with the C++ rasterizers; VOODOO_PUML_VERIFY=1
 // runs every scanline through both, keeps the C++ result and logs the first
-// mismatches (pixels, aux values or statistics).
+// mismatches (pixels, aux values or statistics).  VOODOO_PUML_LOG_STATES=1
+// logs each state that misses s_predef_raster_table (and so needs a block)
+// when it first appears, and at exit lists them by scanlines drawn, written
+// as s_predef_raster_table entries; all of it goes to error.log (-log).
 #ifndef VOODOO_PUML
 #define VOODOO_PUML 1
 #endif
 #ifndef VOODOO_PUML_VERIFY
 #define VOODOO_PUML_VERIFY 0
 #endif
+#ifndef VOODOO_PUML_LOG_STATES
+#define VOODOO_PUML_LOG_STATES 1
+#endif
 constexpr bool PUML_ENABLE = VOODOO_PUML;
 constexpr bool PUML_VERIFY = VOODOO_PUML_VERIFY;
+constexpr bool PUML_LOG_STATES = VOODOO_PUML_LOG_STATES;
 constexpr u32 PUML_VERIFY_LOG_LIMIT = 32;
 
-enum : int { PRGN_DEST = 0, PRGN_SCAN, PRGN_DEPTH, PRGN_DITHER, PRGN_STATS, PRGN_RGB565, PRGN_FOG, PRGN_TEXEL };
+enum : int
+{
+	PRGN_DEST = 0, PRGN_SCAN, PRGN_DEPTH, PRGN_DITHER, PRGN_STATS, PRGN_RGB565, PRGN_FOG,
+	PRGN_TMU, PRGN_TEX0RAM, PRGN_TEX0LUT, PRGN_TEX1RAM, PRGN_TEX1LUT, PRGN_LOG2
+};
 
-// the texel buffer: one rgb_t per pixel of the span
-constexpr s32 PUML_TEXEL_SPAN = 2048;
+// One TMU's texture state as the block reads it (rasterizer_texture's fields,
+// widened to 32 bits) and the gradients compute_perspective_lod takes.  The
+// TMU region holds two, so lodoffset can be indexed by the level.
+struct puml_tmu
+{
+	u32 lodoffset[16];                      // the nine levels' offsets
+	s32 lodmin, lodmax, lodbias, lodmask;
+	s32 wmask, hmask;
+	s32 detailmax, detailbias, detailscale;
+	u32 unused;
+	double dsdx, dsdy, dtdx, dtdy, dwdx, dwdy;
+	u8 pad[256 - 152];
+};
+static_assert(sizeof(puml_tmu) == 256, "puml_tmu is indexed as 256 bytes");
+
+// bytes of a texel lookup table: 16-bit indices for formats 10-12, else 8-bit
+inline u32 puml_lut_bytes(reg_texture_mode const texmode)
+{
+	u32 const format = texmode.format();
+	return (format >= 10 && format <= 12) ? 0x40000 : 0x400;
+}
 
 
 
@@ -3102,14 +3194,8 @@ struct voodoo_renderer::puml_scan
 	u32 fogdelta_mask;
 	u32 dither_raw;                         // raw_4x4(x) for x & 3, one byte each
 	u32 dither_sub;                         // subtract(x) for x & 3, one byte each
-};
-
-// what the texture helper needs besides the frame
-struct voodoo_renderer::puml_call
-{
-	voodoo_renderer *renderer;
-	poly_data const *poly;
-	dither_helper const *dither;
+	u32 bilinear_mask;                      // m_bilinear_mask
+	u32 tmu_config;                         // m_tmu_config, the texel for TMU0's seq_8_downld
 };
 
 
@@ -3117,13 +3203,60 @@ voodoo_renderer::~voodoo_renderer()
 {
 	// no block may be running when the code goes away
 	if (m_puml)
-	{
 		wait("PUML shutdown");
-		m_puml->log_statistics();
-		if (PUML_VERIFY && m_puml_mismatches)
-			m_puml->log(util::string_format("PUML verify: %u mismatching scanlines\n", m_puml_mismatches.load()));
-	}
 	m_puml.reset();
+}
+
+
+// The statistics and the verify findings, logged from device_stop: the
+// machine closes error.log after stopping the devices and before
+// destroying them, so the destructor is too late to log anything.
+void voodoo_renderer::puml_log_statistics()
+{
+	if (!m_puml)
+		return;
+	wait("PUML statistics");
+	puml_drain_log();
+	m_puml->log_statistics();
+	if (PUML_VERIFY && m_puml_mismatches)
+		m_puml->log(util::string_format("PUML verify: %u mismatching scanlines\n", m_puml_mismatches.load()));
+
+	// the states that missed s_predef_raster_table, busiest first
+	if (PUML_LOG_STATES)
+	{
+		std::vector<rasterizer_info const *> states;
+		for (rasterizer_info const *bucket : m_raster_hash)
+			for (rasterizer_info const *info = bucket; info != nullptr; info = info->next)
+				if (info->is_generic)
+					states.push_back(info);
+		std::sort(states.begin(), states.end(), [] (rasterizer_info const *a, rasterizer_info const *b)
+		{
+			return (a->scanlines != b->scanlines) ? (a->scanlines > b->scanlines) : (a->polys > b->polys);
+		});
+		m_puml->log(util::string_format("PUML: %u states missed s_predef_raster_table, by scanlines (comments: polys, scanlines):\n", u32(states.size())));
+		for (rasterizer_info const *info : states)
+			m_puml->log("\t" + puml_state_line(*info, true) + ((info->puml_looked_up && !info->puml) ? "  (no PUML block)\n" : "\n"));
+	}
+}
+
+
+// a state as an s_predef_raster_table entry, as dump_rasterizer_stats writes it
+std::string voodoo_renderer::puml_state_line(rasterizer_info const &info, bool counts) const
+{
+	rasterizer_params const &p = info.params;
+	std::string line = util::string_format("RASTERIZER( 0x%02X, 0x%08X, 0x%08X, 0x%08X, 0x%08X, 0x%08X, 0x%08X )",
+			p.generic(), p.fbzcp().raw(), p.alphamode().raw(), p.fogmode().raw(), p.fbzmode().raw(), p.texmode0().raw(), p.texmode1().raw());
+	if (counts)
+		line += util::string_format(" // %8d %10d", info.polys, info.scanlines);
+	return line;
+}
+
+
+// a state that missed s_predef_raster_table, seen for the first time
+void voodoo_renderer::puml_log_new_state(rasterizer_info const &info)
+{
+	if (PUML_LOG_STATES)
+		m_puml->log("PUML: new state " + puml_state_line(info, false) + "\n");
 }
 
 
@@ -3177,6 +3310,7 @@ puml::compiled const *voodoo_renderer::puml_block(rasterizer_params const &param
 		wait("PUML flush");
 		m_puml->flush();
 		m_puml_refused.clear();
+		puml_forget_blocks();
 	}
 
 	puml::block b;
@@ -3185,6 +3319,17 @@ puml::compiled const *voodoo_renderer::puml_block(rasterizer_params const &param
 	if (!code)
 		m_puml_refused.insert(key);
 	return code;
+}
+
+
+// a cache flush frees every block: the rasterizer entries look theirs up again
+void voodoo_renderer::puml_forget_blocks()
+{
+	for (rasterizer_info &info : m_rasterizer_list)
+	{
+		info.puml = nullptr;
+		info.puml_looked_up = false;
+	}
 }
 
 
@@ -3202,79 +3347,10 @@ void voodoo_renderer::puml_drain_log()
 }
 
 
-// texture helper: the texture section of rasterizer() for the whole span,
-// run before the block; writes one texel per pixel to the TEXEL region.
-// The S/T/W iterators accumulate exactly as rasterizer() accumulates them.
-// Texels are computed for every pixel, including those a test drops before
-// the texture units would have run; fetch_texel and combine_texture have no
-// side effects, so this changes only the work done.
-void voodoo_renderer::puml_texture(const puml::ctx &c, puml::frame &f, u64 param)
-{
-	puml_call const &call = *reinterpret_cast<puml_call const *>(c.user);
-	puml_scan const &scan = *reinterpret_cast<puml_scan const *>(c.base[PRGN_SCAN]);
-	u32 *const out = reinterpret_cast<u32 *>(c.base[PRGN_TEXEL]);
-	voodoo_renderer &r = *call.renderer;
-	poly_data const &poly = *call.poly;
-	dither_helper const &dither = *call.dither;
-	u32 const generic = poly.raster.generic();
-	reg_texture_mode const texmode0((generic & rasterizer_params::GENERIC_TEX0) ? poly.raster.texmode0() : reg_texture_mode(0));
-	reg_texture_mode const texmode1((generic & rasterizer_params::GENERIC_TEX1) ? poly.raster.texmode1() : reg_texture_mode(0));
-	double iters0 = scan.tex[0], itert0 = scan.tex[1], iterw0 = scan.tex[2];
-	double iters1 = scan.tex[3], itert1 = scan.tex[4], iterw1 = scan.tex[5];
-
-	for (s32 x = c.x0; x < c.x1; x++)
-	{
-		rgbaint_t texel(0);
-		if (generic & rasterizer_params::GENERIC_TEX1)
-		{
-			s32 lod1 = scan.lodbase1;
-			bool const exact1 = EXACT_PERSPECTIVE_LOD && texmode1.enable_perspective() && iterw1 > 0.0;
-			if (exact1)
-				lod1 = compute_perspective_lod(iters1, itert1, iterw1, poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy, poly.dw1dx, poly.dw1dy);
-			rgbaint_t texel_t1 = poly.tex1->fetch_texel(texmode1, dither, x, iters1, itert1, iterw1, lod1, r.m_bilinear_mask, exact1);
-			if (generic & rasterizer_params::GENERIC_TEX1_IDENTITY)
-				texel = texel_t1;
-			else
-				texel = poly.tex1->combine_texture(texmode1, texel_t1, texel, lod1);
-		}
-		if (generic & rasterizer_params::GENERIC_TEX0)
-		{
-			if (!texmode0.seq_8_downld())
-			{
-				s32 lod0 = scan.lodbase0;
-				bool const exact0 = EXACT_PERSPECTIVE_LOD && texmode0.enable_perspective() && iterw0 > 0.0;
-				if (exact0)
-					lod0 = compute_perspective_lod(iters0, itert0, iterw0, poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy, poly.dw0dx, poly.dw0dy);
-				rgbaint_t texel_t0 = poly.tex0->fetch_texel(texmode0, dither, x, iters0, itert0, iterw0, lod0, r.m_bilinear_mask, exact0);
-				if (generic & rasterizer_params::GENERIC_TEX0_IDENTITY)
-					texel = texel_t0;
-				else
-					texel = poly.tex0->combine_texture(texmode0, texel_t0, texel, lod0);
-			}
-			else
-				texel.set(r.m_tmu_config);
-		}
-
-		// every lane is 0-255 here (texels, clamped combines, the config byte)
-		out[x - c.x0] = (u32(texel.get_a32()) << 24) | (u32(texel.get_r32()) << 16) | (u32(texel.get_g32()) << 8) | u32(texel.get_b32());
-
-		iters0 += scan.dtex[0]; itert0 += scan.dtex[1]; iterw0 += scan.dtex[2];
-		iters1 += scan.dtex[3]; itert1 += scan.dtex[4]; iterw1 += scan.dtex[5];
-	}
-}
-
-
-
 // One scanline through the block: the scanline setup of rasterizer(),
 // unchanged, then the block over the clipped span.
 void voodoo_renderer::puml_scanline(s32 y, const extent_t &extent, const poly_data &poly, int threadid)
 {
-	if ((extent.stopx - extent.startx) > PUML_TEXEL_SPAN)
-	{
-		poly.info->callback(y, extent, poly, threadid);
-		return;
-	}
-
 	thread_stats_block &threadstats = m_thread_stats[threadid];
 	reg_fbz_mode const fbzmode = poly.raster.fbzmode();
 	reg_fog_mode const fogmode = poly.raster.fogmode();
@@ -3416,8 +3492,9 @@ void voodoo_renderer::puml_scanline(s32 y, const extent_t &extent, const poly_da
 		scan.dither_raw |= (dither.raw_4x4(n) & 0xff) << (8 * n);
 		scan.dither_sub |= (dither.subtract(n) & 0xff) << (8 * n);
 	}
+	scan.bilinear_mask = m_bilinear_mask;
+	scan.tmu_config = m_tmu_config;
 
-	puml_call call{ this, &poly, &dither };
 	puml::ctx pc{};
 	pc.base[PRGN_DEST] = reinterpret_cast<u8 *>(dest);
 	pc.mask[PRGN_DEST] = 0x1ffff;
@@ -3431,7 +3508,6 @@ void voodoo_renderer::puml_scanline(s32 y, const extent_t &extent, const poly_da
 	pc.mask[PRGN_RGB565] = 0x3ffff;
 	pc.base[PRGN_FOG] = m_fogblend;            // m_fogdelta follows at +64 (checked in puml_init)
 	pc.mask[PRGN_FOG] = 0x7f;
-	pc.user = &call;
 	pc.x0 = startx;
 	pc.x1 = stopx;
 	pc.y = scry;
@@ -3442,15 +3518,44 @@ void voodoo_renderer::puml_scanline(s32 y, const extent_t &extent, const poly_da
 	auto fails = [&threadstats] () { return u32(threadstats.stipple_count) + u32(threadstats.zfunc_fail) + u32(threadstats.chroma_fail) + u32(threadstats.afunc_fail); };
 	u32 const fails0 = fails();
 
-	puml::frame pf;
-	bool const textured = generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1);
-	alignas(16) u32 texels[PUML_TEXEL_SPAN];
-	if (textured)
+	// the texture units' state: rasterizer_texture's fields and the gradients
+	puml_tmu tmu[2];
+	if (generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1))
 	{
-		pc.base[PRGN_TEXEL] = reinterpret_cast<u8 *>(texels);
-		pc.mask[PRGN_TEXEL] = PUML_TEXEL_SPAN * 4 - 1;
-		puml_texture(pc, pf, 0);
+		auto setup = [&] (int t, rasterizer_texture const &tex, reg_texture_mode const texmode, s64 dsdx, s64 dsdy, s64 dtdx, s64 dtdy, s64 dwdx, s64 dwdy)
+		{
+			puml_tmu &p = tmu[t];
+			std::fill(std::begin(p.lodoffset), std::end(p.lodoffset), 0);
+			std::copy(std::begin(tex.m_lodoffset), std::end(tex.m_lodoffset), std::begin(p.lodoffset));
+			p.lodmin = tex.m_lodmin;
+			p.lodmax = tex.m_lodmax;
+			p.lodbias = tex.m_lodbias;
+			p.lodmask = tex.m_lodmask;
+			p.wmask = tex.m_wmask;
+			p.hmask = tex.m_hmask;
+			p.detailmax = tex.m_detailmax;
+			p.detailbias = tex.m_detailbias;
+			p.detailscale = tex.m_detailscale;
+			p.dsdx = double(dsdx); p.dsdy = double(dsdy);
+			p.dtdx = double(dtdx); p.dtdy = double(dtdy);
+			p.dwdx = double(dwdx); p.dwdy = double(dwdy);
+			int const ram = t ? PRGN_TEX1RAM : PRGN_TEX0RAM, lut = t ? PRGN_TEX1LUT : PRGN_TEX0LUT;
+			pc.base[ram] = tex.m_ram;
+			pc.mask[ram] = tex.m_mask;
+			pc.base[lut] = const_cast<u8 *>(reinterpret_cast<u8 const *>(tex.m_lookup));
+			pc.mask[lut] = puml_lut_bytes(texmode) - 1;
+		};
+		if (generic & rasterizer_params::GENERIC_TEX0)
+			setup(0, *poly.tex0, poly.raster.texmode0(), poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy, poly.dw0dx, poly.dw0dy);
+		if (generic & rasterizer_params::GENERIC_TEX1)
+			setup(1, *poly.tex1, poly.raster.texmode1(), poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy, poly.dw1dx, poly.dw1dy);
+		pc.base[PRGN_TMU] = reinterpret_cast<u8 *>(tmu);
+		pc.mask[PRGN_TMU] = sizeof(tmu) - 1;
+		pc.base[PRGN_LOG2] = const_cast<u8 *>(s_fast_log2_table);
+		pc.mask[PRGN_LOG2] = sizeof(s_fast_log2_table) - 1;
 	}
+
+	puml::frame pf;
 	poly.puml->run(pc, pf);
 
 	threadstats.pixels_out = s32(u32(threadstats.pixels_out) + u32(std::max(stopx - startx, 0)) - (fails() - fails0));
@@ -3734,6 +3839,502 @@ public:
 	}
 };
 
+
+// ---- texture units ---------------------------------------------------------
+// fetch_texel and combine_texture for one TMU, generated for its texture mode.
+// Every step mirrors the C++ in rasterizer_texture, in the same order and with
+// the same integer and double arithmetic; the texel comes out as I4 lanes
+// (A, R, G, B), as rgbaint_t holds it.
+
+struct tmu_gen
+{
+	reg_texture_mode texmode = reg_texture_mode(0);     // constant: the block is generated for it
+	int index;                      // 0 or 1: the TMU's puml_tmu slot in the TMU region
+	int ram, lut;                   // its texture RAM and lookup table regions
+	u32 lodbase;                    // offsets in the scanline region
+	u32 dither_raw;
+	u32 bilinear_mask;
+	int s, t, w;                    // F64 registers: S, T, W at this pixel
+	int x;                          // I register: X
+};
+
+inline u32 tmu_off(tmu_gen const &tg, size_t member) { return u32(tg.index * sizeof(puml_tmu) + member); }
+
+inline void ifree(pemit &e, int r) { e.refs[r] = 0; }
+
+// four consecutive free I registers, for CBILERP
+inline int ialloc4(pemit &e)
+{
+	for (int n = 0; n + 3 < puml::REG_I; n++)
+		if (!e.refs[n] && !e.refs[n + 1] && !e.refs[n + 2] && !e.refs[n + 3] && !e.reserved[n] && !e.reserved[n + 1] && !e.reserved[n + 2] && !e.reserved[n + 3])
+		{
+			for (int k = 0; k < 4; k++)
+				e.refs[n + k] = 1;
+			return n;
+		}
+	e.overflow = true;
+	return puml::REG_I - 4;
+}
+
+// dst = fast_log2(value, fracbits): BITCAST, shifts and the same 128-byte table
+void gen_fast_log2(puml::builder &g, pemit &e, int dst, int value, int fracbits)
+{
+	using puml::op;
+	using puml::type;
+	int const ival = e.alloc(), frac = e.alloc();
+	g.emit(op::BITCAST, type::I64, puml::opnd::i(ival), puml::opnd::f(value));
+	g.alui(op::SHR, ival, ival, 45, type::I64);                   // top 7 mantissa bits and the exponent
+	g.alui(op::AND, frac, ival, 127);
+	g.ld(frac, PRGN_LOG2, frac, 0, puml::SZ_U8);
+	g.alui(op::SHR, ival, ival, 7);
+	g.alui(op::SUB, ival, ival, u32(1023 + fracbits));
+	g.alui(op::SHL, ival, ival, 8);
+	g.alu(op::OR, dst, ival, puml::opnd::i(frac));
+	ifree(e, ival);
+	ifree(e, frac);
+
+	// negative values give 0
+	puml::builder::regmark const m = g.mark();
+	int const zero = g.alloc_f();
+	g.fldi64(zero, 0.0);
+	int const p = e.pred();
+	g.fcmp(puml::C_LT, p, value, zero, type::F64);
+	g.sel(dst, p, puml::opnd::imm(0), puml::opnd::i(dst));
+	e.pfree(p);
+	g.release(m);
+}
+
+// r = r / 2 as s32 division (rounding toward zero)
+void gen_div2(puml::builder &g, pemit &e, int r)
+{
+	using puml::op;
+	int const t = e.alloc();
+	g.alui(op::SHR, t, r, 31);
+	g.alu(op::ADD, r, r, puml::opnd::i(t));
+	g.alui(op::SAR, r, r, 1);
+	ifree(e, t);
+}
+
+// dst = compute_perspective_lod(S, T, W, the TMU's gradients)
+void gen_perspective_lod(puml::builder &g, pemit &e, tmu_gen const &tg, int dst)
+{
+	using puml::op;
+	using puml::type;
+	type const D = type::F64;
+	puml::builder::regmark const m = g.mark();
+	auto grad = [&] (size_t member) { int const r = g.alloc_f(); g.fld(r, PRGN_TMU, -1, tmu_off(tg, member), D); return r; };
+	int const s = g.alloc_f(), t = g.alloc_f(), tmp = g.alloc_f();
+	g.fop(op::FDIV, s, tg.s, tg.w, D);                            // s = iters / iterw
+	g.fop(op::FDIV, t, tg.t, tg.w, D);                            // t = itert / iterw
+	auto deriv = [&] (size_t num, int coord, size_t wgrad) {      // (num - coord * wgrad) / iterw
+		int const r = grad(num), wg = grad(wgrad);
+		g.fop(op::FMUL, tmp, coord, wg, D);
+		g.fop(op::FSUB, r, r, tmp, D);
+		g.fop(op::FDIV, r, r, tg.w, D);
+		return r;
+	};
+	int const sx = deriv(offsetof(puml_tmu, dsdx), s, offsetof(puml_tmu, dwdx));
+	int const tx = deriv(offsetof(puml_tmu, dtdx), t, offsetof(puml_tmu, dwdx));
+	int const sy = deriv(offsetof(puml_tmu, dsdy), s, offsetof(puml_tmu, dwdy));
+	int const ty = deriv(offsetof(puml_tmu, dtdy), t, offsetof(puml_tmu, dwdy));
+	g.fop(op::FMUL, sx, sx, sx, D);
+	g.fop(op::FMUL, tmp, tx, tx, D);
+	g.fop(op::FADD, sx, sx, tmp, D);                              // sx * sx + tx * tx
+	g.fop(op::FMUL, sy, sy, sy, D);
+	g.fop(op::FMUL, tmp, ty, ty, D);
+	g.fop(op::FADD, sy, sy, tmp, D);                              // sy * sy + ty * ty
+	g.fop(op::FMAX, sx, sx, sy, D);                               // std::max
+	gen_fast_log2(g, e, dst, sx, 0);
+	gen_div2(g, e, dst);
+	// !(maxval > 0): no texture change at all
+	g.fldi64(tmp, 0.0);
+	int const p = e.pred();
+	g.fcmp(puml::C_GT, p, sx, tmp, D);
+	g.sel(dst, p, puml::opnd::i(dst), puml::opnd::imm(u32(-(1 << 16))));
+	e.pfree(p);
+	g.release(m);
+}
+
+// dst = lookup_single_texel(format, texbase, s, t), the format being a constant
+void gen_lookup(puml::builder &g, pemit &e, tmu_gen const &tg, int dst, int texbase, int s, int t)
+{
+	using puml::op;
+	u32 const format = tg.texmode.format();
+	int const a = e.alloc();
+	if (format < 8)
+	{
+		g.alu(op::ADD, a, texbase, puml::opnd::i(t));
+		g.alu(op::ADD, a, a, puml::opnd::i(s));
+		g.ld(a, tg.ram, a, 0, puml::SZ_U8);
+		g.alui(op::SHL, a, a, 2);
+		g.ld(dst, tg.lut, a, 0, puml::SZ_U32);
+	}
+	else
+	{
+		g.alu(op::ADD, a, t, puml::opnd::i(s));
+		g.alui(op::SHL, a, a, 1);
+		g.alu(op::ADD, a, a, puml::opnd::i(texbase));
+		g.ld(a, tg.ram, a, 0, puml::SZ_U16);
+		if (format >= 10 && format <= 12)
+		{
+			g.alui(op::SHL, a, a, 2);
+			g.ld(dst, tg.lut, a, 0, puml::SZ_U32);
+		}
+		else
+		{
+			// (lookup[texel & 0xff] & 0xffffff) | ((texel & 0xff00) << 16)
+			int const lo = e.alloc();
+			g.alui(op::AND, lo, a, 0xff);
+			g.alui(op::SHL, lo, lo, 2);
+			g.ld(lo, tg.lut, lo, 0, puml::SZ_U32);
+			g.alui(op::AND, lo, lo, 0xffffff);
+			g.alui(op::AND, a, a, 0xff00);
+			g.alui(op::SHL, a, a, 16);
+			g.alu(op::OR, dst, lo, puml::opnd::i(a));
+			ifree(e, lo);
+		}
+	}
+	ifree(e, a);
+}
+
+// fetch_texel: the texel's lanes into the V register vres; lod holds the
+// starting LOD (lodbase, or the exact perspective LOD's input) and ends up
+// holding fetch_texel's final LOD, which combine_texture takes
+void gen_fetch_texel(puml::builder &g, pemit &e, tmu_gen const &tg, int lod, int vres)
+{
+	using puml::op;
+	using puml::type;
+	using puml::opnd;
+	type const D = type::F64;
+	reg_texture_mode const tm = tg.texmode;
+	auto ld_tmu = [&] (int dst, size_t member) { g.ld(dst, PRGN_TMU, -1, tmu_off(tg, member), puml::SZ_U32); };
+
+	// S and T in 24.8; the LOD's log2(1/W) term
+	int const S = e.alloc(), T = e.alloc();
+	{
+		puml::builder::regmark const m = g.mark();
+		int const k = g.alloc_f(), v = g.alloc_f();
+		if (tm.enable_perspective())
+		{
+			g.fldi64(k, 256.0);
+			g.fop(op::FDIV, k, k, tg.w, D);                       // recip = 256.0 / iterw
+			g.fop(op::FMUL, v, tg.s, k, D);
+			g.ftoi(S, v, puml::CV_S32, D);
+			g.fop(op::FMUL, v, tg.t, k, D);
+			g.ftoi(T, v, puml::CV_S32, D);
+			g.release(m);
+
+			// exact LOD for W > 0 (EXACT_PERSPECTIVE_LOD), else lodbase - log2(W)
+			auto lod_minus_log2w = [&] () {
+				int const l = e.alloc();
+				gen_fast_log2(g, e, l, tg.w, 32);
+				g.alu(op::SUB, lod, lod, opnd::i(l));
+				ifree(e, l);
+			};
+			if (EXACT_PERSPECTIVE_LOD)
+			{
+				puml::builder::regmark const m2 = g.mark();
+				int const zero = g.alloc_f();
+				g.fldi64(zero, 0.0);
+				int const p = e.pred();
+				g.fcmp(puml::C_GT, p, tg.w, zero, D);
+				g.release(m2);
+				g.if_(p);
+				gen_perspective_lod(g, e, tg, lod);
+				g.else_();
+				lod_minus_log2w();
+				g.endif();
+				e.pfree(p);
+			}
+			else
+				lod_minus_log2w();
+		}
+		else
+		{
+			g.fldi64(k, 1.0 / (1 << 24));
+			g.fop(op::FMUL, v, tg.s, k, D);
+			g.ftoi(S, v, puml::CV_S32, D);
+			g.fop(op::FMUL, v, tg.t, k, D);
+			g.ftoi(T, v, puml::CV_S32, D);
+			g.release(m);
+		}
+	}
+
+	// clamp S/T if the iterated W is negative
+	if (tm.clamp_neg_w())
+	{
+		puml::builder::regmark const m = g.mark();
+		int const zero = g.alloc_f();
+		g.fldi64(zero, 0.0);
+		int const p = e.pred();
+		g.fcmp(puml::C_LT, p, tg.w, zero, D);
+		g.sel(S, p, opnd::imm(0), opnd::i(S));
+		g.sel(T, p, opnd::imm(0), opnd::i(T));
+		e.pfree(p);
+		g.release(m);
+	}
+
+	// bias, dither, then the clamp (the upper limit last)
+	int const tmp = e.alloc(), lodmin = e.alloc();
+	ld_tmu(tmp, offsetof(puml_tmu, lodbias));
+	g.alu(op::ADD, lod, lod, opnd::i(tmp));
+	if (tm.enable_lod_dither())
+	{
+		// raw_4x4(x) << 4: byte x & 3 of the scanline's raw dither row
+		int const sh = e.alloc();
+		g.ld(tmp, PRGN_SCAN, -1, tg.dither_raw, puml::SZ_U32);
+		g.alui(op::AND, sh, tg.x, 3);
+		g.alui(op::SHL, sh, sh, 3);
+		g.alu(op::SHR, tmp, tmp, opnd::i(sh));
+		g.alui(op::AND, tmp, tmp, 0xff);
+		g.alui(op::SHL, tmp, tmp, 4);
+		g.alu(op::ADD, lod, lod, opnd::i(tmp));
+		ifree(e, sh);
+	}
+	ld_tmu(lodmin, offsetof(puml_tmu, lodmin));
+	g.alu(op::MAXS, lod, lod, opnd::i(lodmin));
+	ld_tmu(tmp, offsetof(puml_tmu, lodmax));
+	g.alu(op::MINS, lod, lod, opnd::i(tmp));
+
+	// the level: the next one if this one isn't present, never past the last
+	int const ilod = e.alloc(), lodmask = e.alloc();
+	g.alui(op::SAR, ilod, lod, 8);
+	ld_tmu(lodmask, offsetof(puml_tmu, lodmask));
+	g.alui(op::XOR, tmp, lodmask, 0xffffffff);
+	g.alu(op::SAR, tmp, tmp, opnd::i(ilod));
+	g.alui(op::AND, tmp, tmp, 1);
+	g.alu(op::ADD, ilod, ilod, opnd::i(tmp));
+	g.alui(op::SHR, tmp, lodmask, 8);
+	g.alui(op::AND, tmp, tmp, 1);
+	g.alui(op::ADD, tmp, tmp, 7);
+	g.alu(op::MINS, ilod, ilod, opnd::i(tmp));
+	ifree(e, lodmask);
+
+	int const texbase = e.alloc(), smax = e.alloc(), tmax = e.alloc();
+	g.alui(op::SHL, tmp, ilod, 2);
+	g.ld(texbase, PRGN_TMU, tmp, tmu_off(tg, offsetof(puml_tmu, lodoffset)), puml::SZ_U32);
+	ld_tmu(smax, offsetof(puml_tmu, wmask));
+	g.alu(op::SHR, smax, smax, opnd::i(ilod));
+	ld_tmu(tmax, offsetof(puml_tmu, hmask));
+	g.alu(op::SHR, tmax, tmax, opnd::i(ilod));
+
+	auto point = [&] () {
+		g.alui(op::ADD, tmp, ilod, 8);
+		g.alu(op::SAR, S, S, opnd::i(tmp));
+		g.alu(op::SAR, T, T, opnd::i(tmp));
+		if (tm.clamp_s())
+		{
+			g.alui(op::MAXS, S, S, 0);
+			g.alu(op::MINS, S, S, opnd::i(smax));
+		}
+		if (tm.clamp_t())
+		{
+			g.alui(op::MAXS, T, T, 0);
+			g.alu(op::MINS, T, T, opnd::i(tmax));
+		}
+		g.alu(op::AND, S, S, opnd::i(smax));
+		g.alu(op::AND, T, T, opnd::i(tmax));
+		g.alui(op::ADD, tmp, smax, 1);
+		g.alu(op::MUL, T, T, opnd::i(tmp));
+		int const texel = e.alloc();
+		gen_lookup(g, e, tg, texel, texbase, S, T);
+		g.cunpack(vres, texel);
+		ifree(e, texel);
+	};
+	auto bilinear = [&] () {
+		int const sfrac = e.alloc(), tfrac = e.alloc(), S1 = e.alloc(), T1 = e.alloc();
+		g.alu(op::SAR, S, S, opnd::i(ilod));
+		g.alu(op::SAR, T, T, opnd::i(ilod));
+		g.alui(op::SUB, S, S, 0x80);                              // the half texel
+		g.alui(op::SUB, T, T, 0x80);
+		g.ld(tmp, PRGN_SCAN, -1, tg.bilinear_mask, puml::SZ_U32);
+		g.alu(op::AND, sfrac, S, opnd::i(tmp));
+		g.alu(op::AND, tfrac, T, opnd::i(tmp));
+		g.alui(op::SAR, S, S, 8);
+		g.alui(op::SAR, T, T, 8);
+		g.alui(op::ADD, S1, S, 1);
+		g.alui(op::ADD, T1, T, 1);
+		auto clamp_pair = [&] (int c, int c1, int cmax) {
+			// if (c < 0) c = c1 = 0; else if (c >= cmax) c = c1 = cmax;
+			int const pl = e.pred(), pg = e.pred();
+			g.cmp(puml::C_LT, pl, c, opnd::imm(0));
+			g.cmp(puml::C_GE, pg, c, opnd::i(cmax));
+			g.sel(c1, pg, opnd::i(cmax), opnd::i(c1));
+			g.sel(c, pg, opnd::i(cmax), opnd::i(c));
+			g.sel(c1, pl, opnd::imm(0), opnd::i(c1));
+			g.sel(c, pl, opnd::imm(0), opnd::i(c));
+			e.pfree(pl);
+			e.pfree(pg);
+		};
+		if (tm.clamp_s())
+			clamp_pair(S, S1, smax);
+		g.alu(op::AND, S, S, opnd::i(smax));
+		g.alu(op::AND, S1, S1, opnd::i(smax));
+		if (tm.clamp_t())
+			clamp_pair(T, T1, tmax);
+		g.alu(op::AND, T, T, opnd::i(tmax));
+		g.alu(op::AND, T1, T1, opnd::i(tmax));
+		g.alui(op::ADD, tmp, smax, 1);
+		g.alu(op::MUL, T, T, opnd::i(tmp));
+		g.alu(op::MUL, T1, T1, opnd::i(tmp));
+		int const c = ialloc4(e);
+		gen_lookup(g, e, tg, c + 0, texbase, S, T);
+		gen_lookup(g, e, tg, c + 1, texbase, S1, T);
+		gen_lookup(g, e, tg, c + 2, texbase, S, T1);
+		gen_lookup(g, e, tg, c + 3, texbase, S1, T1);
+		// bilinear_filter_rgbaint: its lanes never exceed 255, so they are CBILERP's bytes
+		g.emit(op::CBILERP, type::I32, opnd::i(c), opnd::i(c), opnd::i(sfrac), opnd::i(tfrac));
+		g.cunpack(vres, c);
+		for (int n = 0; n < 4; n++)
+			ifree(e, c + n);
+		ifree(e, sfrac); ifree(e, tfrac); ifree(e, S1); ifree(e, T1);
+	};
+
+	// point-sampled or bilinear: (lod == lodmin && !mag) || (lod != lodmin && !min)
+	bool const point_at_min = !tm.magnification_filter(), point_elsewhere = !tm.minification_filter();
+	if (point_at_min == point_elsewhere)
+	{
+		if (point_at_min) point(); else bilinear();
+	}
+	else
+	{
+		int const p = e.pred();
+		g.cmp(point_at_min ? puml::C_EQ : puml::C_NE, p, lod, opnd::i(lodmin));
+		g.if_(p);
+		point();
+		g.else_();
+		bilinear();
+		g.endif();
+		e.pfree(p);
+	}
+	for (int r : { S, T, tmp, lodmin, ilod, texbase, smax, tmax })
+		ifree(e, r);
+}
+
+// combine_texture(texmode, c_local, c_other, lod): a new V register.  other < 0 is zero.
+int gen_combine_texture(puml::builder &g, pemit &e, tmu_gen const &tg, int local, int other, int lod)
+{
+	using puml::op;
+	using puml::opnd;
+	reg_texture_mode const tm = tg.texmode;
+	auto ld_tmu = [&] (int dst, size_t member) { g.ld(dst, PRGN_TMU, -1, tmu_off(tg, member), puml::SZ_U32); };
+	int const B = g.alloc_v(), F = g.alloc_v(), A = g.alloc_v(), M = g.alloc_v();
+
+	// select zero/other for RGB and alpha
+	bool const rgb_other = !tm.tc_zero_other(), a_other = !tm.tca_zero_other();
+	if ((other < 0) || (!rgb_other && !a_other))
+		g.vldi(B, 0);
+	else if (rgb_other && a_other)
+		g.vmov(B, other);
+	else
+	{
+		g.vldi(M, a_other ? -1 : 0, rgb_other ? -1 : 0, rgb_other ? -1 : 0, rgb_other ? -1 : 0);
+		g.vop(op::AND, B, other, opnd::v(M));
+	}
+
+	// subtract the local colour
+	if (tm.tc_sub_clocal() || tm.tca_sub_clocal())
+	{
+		if (tm.tc_sub_clocal() && tm.tca_sub_clocal())
+			g.vop(op::SUB, B, B, opnd::v(local));
+		else
+		{
+			s16 const ka = tm.tca_sub_clocal() ? -1 : 0, kc = tm.tc_sub_clocal() ? -1 : 0;
+			g.vldi(M, ka, kc, kc, kc);
+			g.vop(op::AND, M, local, opnd::v(M));
+			g.vop(op::SUB, B, B, opnd::v(M));
+		}
+	}
+
+	// the detail factor and the LOD fraction, where the blend factor takes them
+	int const tmp = e.alloc();
+	int detail = -1, lodfrac = -1;
+	if ((tm.tc_mselect() == 4) || (tm.tca_mselect() == 4))
+	{
+		// (detailbias <= lod) ? 0 : min(u8(((detailbias - lod) << detailscale) >> 8), detailmax), as a u8
+		detail = e.alloc();
+		ld_tmu(detail, offsetof(puml_tmu, detailbias));
+		int const p = e.pred();
+		g.cmp(puml::C_LE, p, detail, opnd::i(lod));
+		g.alu(op::SUB, detail, detail, opnd::i(lod));
+		ld_tmu(tmp, offsetof(puml_tmu, detailscale));
+		g.alu(op::SHL, detail, detail, opnd::i(tmp));
+		g.alui(op::SAR, detail, detail, 8);
+		g.alui(op::AND, detail, detail, 0xff);
+		ld_tmu(tmp, offsetof(puml_tmu, detailmax));
+		g.alu(op::MINS, detail, detail, opnd::i(tmp));
+		g.alui(op::AND, detail, detail, 0xff);
+		g.sel(detail, p, opnd::imm(0), opnd::i(detail));
+		e.pfree(p);
+	}
+	if ((tm.tc_mselect() == 5) || (tm.tca_mselect() == 5))
+	{
+		lodfrac = e.alloc();
+		g.alui(op::AND, lodfrac, lod, 0xff);
+	}
+
+	// the blend factor: RGB lanes, then the alpha lane
+	switch (tm.tc_mselect())
+	{
+	case 1: g.vmov(F, local); break;
+	case 2: if (other < 0) g.vldi(F, 0); else g.vsplat_lane(F, other, 0); break;
+	case 3: g.vsplat_lane(F, local, 0); break;
+	case 4: g.vsplat(F, detail); break;
+	case 5: g.vsplat(F, lodfrac); break;
+	default: g.vldi(F, 0); break;
+	}
+	switch (tm.tca_mselect())
+	{
+	case 1: case 3: g.vextract(tmp, local, 0); break;
+	case 2: if (other < 0) g.ldi(tmp, 0); else g.vextract(tmp, other, 0); break;
+	case 4: g.mov(tmp, detail); break;
+	case 5: g.mov(tmp, lodfrac); break;
+	default: g.ldi(tmp, 0); break;
+	}
+	g.vinsert(F, 0, tmp);
+	if (detail >= 0) ifree(e, detail);
+	if (lodfrac >= 0) ifree(e, lodfrac);
+
+	// reverse the blends, then add 1
+	s16 const xa = tm.tca_reverse_blend() ? 0 : 0xff, xc = tm.tc_reverse_blend() ? 0 : 0xff;
+	if (xa || xc)
+	{
+		g.vldi(M, xa, xc, xc, xc);
+		g.vop(op::XOR, F, F, opnd::v(M));
+	}
+	g.vop(op::ADD, F, F, opnd::imm(1));
+
+	// add c_local or a_local to RGB, a_local to alpha
+	switch (tm.tc_add_aclocal())
+	{
+	case 1: g.vmov(A, local); break;
+	case 2: g.vsplat_lane(A, local, 0); break;
+	default: g.vldi(A, 0); break;
+	}
+	if (tm.tca_add_aclocal())
+		g.vextract(tmp, local, 0);
+	else
+		g.ldi(tmp, 0);
+	g.vinsert(A, 0, tmp);
+	ifree(e, tmp);
+
+	// scale_add_and_clamp
+	g.vop(op::MUL, B, B, opnd::v(F));
+	g.vop(op::SAR, B, B, opnd::imm(8));
+	g.vop(op::ADD, B, B, opnd::v(A));
+	g.vop(op::MAXS, B, B, opnd::imm(0));
+	g.vop(op::MINS, B, B, opnd::imm(255));
+
+	// invert
+	s16 const ia = tm.tca_invert_output() ? 0xff : 0, ic = tm.tc_invert_output() ? 0xff : 0;
+	if (ia || ic)
+	{
+		g.vldi(M, ia, ic, ic, ic);
+		g.vop(op::XOR, B, B, opnd::v(M));
+	}
+	return B;
+}
+
 } // anonymous namespace
 
 
@@ -3773,12 +4374,40 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 	g.region(PRGN_STATS, "stats", sizeof(thread_stats_block), false);
 	g.region(PRGN_RGB565, "rgb565", 0x40000, true);
 	g.region(PRGN_FOG, "fog", 0x80, true);              // fogblend, then fogdelta at +64
-	g.region(PRGN_TEXEL, "texel", PUML_TEXEL_SPAN * 4, true);
+	if (textured)
+	{
+		g.region(PRGN_TMU, "tmu", 2 * sizeof(puml_tmu), true);
+		g.region(PRGN_LOG2, "log2", sizeof(s_fast_log2_table), true);
+		if (tex0)
+		{
+			g.region(PRGN_TEX0RAM, "tex0ram", 0x1000000, true);
+			g.region(PRGN_TEX0LUT, "tex0lut", puml_lut_bytes(params.texmode0()), true);
+		}
+		if (tex1)
+		{
+			g.region(PRGN_TEX1RAM, "tex1ram", 0x1000000, true);
+			g.region(PRGN_TEX1LUT, "tex1lut", puml_lut_bytes(params.texmode1()), true);
+		}
+		for (int t = 0; t < 2; t++)
+		{
+			static char const *const names[2][16] =
+			{
+				{ "tmu0.lodoffset", "tmu0.lodmin", "tmu0.lodmax", "tmu0.lodbias", "tmu0.lodmask", "tmu0.wmask", "tmu0.hmask", "tmu0.detailmax", "tmu0.detailbias", "tmu0.detailscale", "tmu0.dsdx", "tmu0.dsdy", "tmu0.dtdx", "tmu0.dtdy", "tmu0.dwdx", "tmu0.dwdy" },
+				{ "tmu1.lodoffset", "tmu1.lodmin", "tmu1.lodmax", "tmu1.lodbias", "tmu1.lodmask", "tmu1.wmask", "tmu1.hmask", "tmu1.detailmax", "tmu1.detailbias", "tmu1.detailscale", "tmu1.dsdx", "tmu1.dsdy", "tmu1.dtdx", "tmu1.dtdy", "tmu1.dwdx", "tmu1.dwdy" }
+			};
+			static size_t const offs[16] = { offsetof(puml_tmu, lodoffset), offsetof(puml_tmu, lodmin), offsetof(puml_tmu, lodmax), offsetof(puml_tmu, lodbias), offsetof(puml_tmu, lodmask),
+				offsetof(puml_tmu, wmask), offsetof(puml_tmu, hmask), offsetof(puml_tmu, detailmax), offsetof(puml_tmu, detailbias), offsetof(puml_tmu, detailscale),
+				offsetof(puml_tmu, dsdx), offsetof(puml_tmu, dsdy), offsetof(puml_tmu, dtdx), offsetof(puml_tmu, dtdy), offsetof(puml_tmu, dwdx), offsetof(puml_tmu, dwdy) };
+			for (int n = 0; n < 16; n++)
+				g.symbol(PRGN_TMU, u32(t * sizeof(puml_tmu) + offs[n]), n ? ((n < 10) ? 4 : 8) : 64, names[t][n]);
+		}
+	}
 #define PUML_SYM(f) g.symbol(PRGN_SCAN, offsetof(puml_scan, f), sizeof(puml_scan::f), #f)
 	PUML_SYM(iterw); PUML_SYM(dwdx); PUML_SYM(tex); PUML_SYM(dtex); PUML_SYM(iter); PUML_SYM(diter); PUML_SYM(iterz); PUML_SYM(dzdx);
 	PUML_SYM(stipple); PUML_SYM(stipple_row); PUML_SYM(color0); PUML_SYM(color1); PUML_SYM(fogcolor); PUML_SYM(chromakey24); PUML_SYM(chroma_const);
 	PUML_SYM(key); PUML_SYM(range_hi); PUML_SYM(range_excl); PUML_SYM(range_union); PUML_SYM(range_enable);
 	PUML_SYM(zbias); PUML_SYM(zsource); PUML_SYM(alpharef); PUML_SYM(fogdelta_mask); PUML_SYM(dither_raw); PUML_SYM(dither_sub);
+	PUML_SYM(lodbase0); PUML_SYM(lodbase1); PUML_SYM(bilinear_mask); PUML_SYM(tmu_config);
 #undef PUML_SYM
 	g.symbol(PRGN_STATS, offsetof(thread_stats_block, stipple_count), 4, "stipple_count");
 	g.symbol(PRGN_STATS, offsetof(thread_stats_block, zfunc_fail), 4, "zfunc_fail");
@@ -3805,11 +4434,35 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 	pval const X = e.fresh();          // x, permanent
 	g.ldi(K.r, 0xffffffff);
 
+	// the texture iterators: S, T and W of each TMU, doubles accumulated as the C++ does
+	bool const tmu_on[2] = { tex0, tex1 };
+	int texacc[2][3] = { }, texcur[2][3] = { };
+	for (int t = 0; t < 2; t++)
+		if (tmu_on[t])
+			for (int c = 0; c < 3; c++)
+			{
+				texacc[t][c] = g.alloc_f();
+				texcur[t][c] = g.alloc_f();
+				g.fld(texacc[t][c], PRGN_SCAN, -1, u32(SCANF(tex) + 8 * (3 * t + c)), type::F64);
+			}
+
 	g.pixel();
 
 	// ---- per pixel: what has to advance even for dropped pixels -----------
 	g.alui(op::ADD, K.r, K.r, 1);
 	g.input(X.r, puml::IN_X);
+	if (textured)
+	{
+		int const d = g.alloc_f();
+		for (int t = 0; t < 2; t++)
+			if (tmu_on[t])
+				for (int c = 0; c < 3; c++)
+				{
+					g.fmov(texcur[t][c], texacc[t][c], type::F64);
+					g.fld(d, PRGN_SCAN, -1, u32(SCANF(dtex) + 8 * (3 * t + c)), type::F64);
+					g.fop(op::FADD, texacc[t][c], texacc[t][c], d, type::F64);
+				}
+	}
 	g.order();
 
 	// integer iterators at this pixel: start + k * delta (exactly k additions)
@@ -3974,17 +4627,73 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 	if (need_wfloat && !fog_uses_wf)
 		e.drop(WF);
 
-	// ---- texture units (helper) --------------------------------------------
+	// ---- texture units ------------------------------------------------------
+	// TMU1, then TMU0 with TMU1's result as c_other, as rasterizer() does;
+	// the texel's lanes are all 0-255 (texels, clamped combines, the config)
 	pval T[4];
 	if (textured)
 	{
-		// the span's texels were computed before the block ran (puml_texture);
-		// rgb_t bytes: B, G, R, A
-		g.comment("texel");
-		pval const TA = e.shl(e.keep(K), 2);
+		puml::builder::regmark const vmark = g.mark();
+		reg_texture_mode const texmode0(tex0 ? params.texmode0() : reg_texture_mode(0));
+		reg_texture_mode const texmode1(tex1 ? params.texmode1() : reg_texture_mode(0));
+		auto unit = [&] (int t, reg_texture_mode const texmode) {
+			tmu_gen tg;
+			tg.texmode = texmode;
+			tg.index = t;
+			tg.ram = t ? PRGN_TEX1RAM : PRGN_TEX0RAM;
+			tg.lut = t ? PRGN_TEX1LUT : PRGN_TEX0LUT;
+			tg.lodbase = u32(t ? SCANF(lodbase1) : SCANF(lodbase0));
+			tg.dither_raw = u32(SCANF(dither_raw));
+			tg.bilinear_mask = u32(SCANF(bilinear_mask));
+			tg.s = texcur[t][0];
+			tg.t = texcur[t][1];
+			tg.w = texcur[t][2];
+			tg.x = X.r;
+			return tg;
+		};
+		int texel = -1;                // a V register; -1 is zero
+		int const lod = e.alloc();
+		if (tex1)
+		{
+			g.comment("tmu1: fetch_texel, combine_texture");
+			tmu_gen const tg = unit(1, texmode1);
+			g.ld(lod, PRGN_SCAN, -1, tg.lodbase, puml::SZ_U32);
+			int const t1 = g.alloc_v();
+			gen_fetch_texel(g, e, tg, lod, t1);
+			texel = (generic & rasterizer_params::GENERIC_TEX1_IDENTITY) ? t1 : gen_combine_texture(g, e, tg, t1, -1, lod);
+		}
+		if (tex0)
+		{
+			if (!texmode0.seq_8_downld())
+			{
+				g.comment("tmu0: fetch_texel, combine_texture");
+				tmu_gen const tg = unit(0, texmode0);
+				g.ld(lod, PRGN_SCAN, -1, tg.lodbase, puml::SZ_U32);
+				int const t0 = g.alloc_v();
+				gen_fetch_texel(g, e, tg, lod, t0);
+				texel = (generic & rasterizer_params::GENERIC_TEX0_IDENTITY) ? t0 : gen_combine_texture(g, e, tg, t0, texel, lod);
+			}
+			else
+			{
+				// TMU0 sends its configuration instead of a texel
+				g.comment("tmu0: configuration");
+				texel = g.alloc_v();
+				g.ld(lod, PRGN_SCAN, -1, u32(SCANF(tmu_config)), puml::SZ_U32);
+				g.cunpack(texel, lod);
+			}
+		}
+		ifree(e, lod);
 		for (int n = 0; n < 4; n++)
-			T[n] = e.ld(PRGN_TEXEL, e.keep(TA), u32(3 - n), puml::SZ_U8);
-		e.drop(TA);
+		{
+			if (texel < 0)
+				T[n] = k(0);
+			else
+			{
+				T[n] = e.fresh();
+				g.vextract(T[n].r, texel, n);
+			}
+		}
+		g.release(vmark);
 	}
 	else
 		for (int n = 0; n < 4; n++)

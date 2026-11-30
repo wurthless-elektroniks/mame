@@ -1054,6 +1054,7 @@ void voodoo_1_device::device_start()
 void voodoo_1_device::device_stop()
 {
 	m_renderer->wait("device_stop");
+	m_renderer->puml_log_statistics();
 }
 
 

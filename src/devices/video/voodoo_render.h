@@ -351,6 +351,9 @@ private:
 // functions to process it as part of the rendering pipeline
 class rasterizer_texture
 {
+	// the PUML pixel pipeline copies the texture state for its blocks
+	friend class voodoo_renderer;
+
 public:
 	// recompute internal values based on parameters
 	void recompute(voodoo_regs const &regs, u8 *ram, u32 mask, rgb_t const *lookup, u32 addrmask, u8 addrshift);
@@ -476,6 +479,8 @@ struct rasterizer_info
 	u32 polys;                  // how many polys we've used this for
 	u32 fullhash;               // full 32-bit hash
 	rasterizer_params params;   // full copy of the relevant parameters
+	puml::compiled const *puml; // PUML block for a generic state, once looked up
+	bool puml_looked_up;        // puml is valid (nullptr: the state has no block)
 };
 
 
@@ -528,6 +533,7 @@ public:
 
 	// PUML pixel pipeline (Voodoo 1/2); without this call every triangle uses the C++ rasterizers
 	void puml_init(puml::config &&cfg);
+	void puml_log_statistics();
 	void set_fogdelta_mask(u8 value) { m_fogdelta_mask = value; }
 	void set_bilinear_mask(u8 value) { m_bilinear_mask = value; }
 
@@ -627,14 +633,15 @@ private:
 
 	// PUML pixel pipeline
 	struct puml_scan;
-	struct puml_call;
 	puml::compiled const *puml_block(rasterizer_params const &params);
 	std::string puml_key(rasterizer_params const &params) const;
 	bool puml_generate(rasterizer_params const &params, puml::block &b) const;
 	void rasterizer_puml(s32 y, const extent_t &extent, const poly_data &poly, int threadid);
 	void puml_scanline(s32 y, const extent_t &extent, const poly_data &poly, int threadid);
 	void puml_drain_log();
-	static void puml_texture(const puml::ctx &c, puml::frame &f, u64 param);
+	void puml_forget_blocks();
+	std::string puml_state_line(rasterizer_info const &info, bool counts) const;
+	void puml_log_new_state(rasterizer_info const &info);
 
 	std::unique_ptr<puml::jit> m_puml;              // code generation, or nullptr
 	std::unordered_set<std::string> m_puml_refused; // keys the generator or backends refused
