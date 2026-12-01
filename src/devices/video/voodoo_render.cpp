@@ -1353,6 +1353,7 @@ u32 voodoo_renderer::enqueue_fastfill(poly_data &poly)
 	vertex_t v1(poly.clipleft, poly.cliptop);
 	vertex_t v2(poly.clipright, poly.clipbottom);
 	poly.puml = nullptr;
+	poly.puml_serial = 0;
 	return render_tile<0>(global_cliprect, render_delegate(&voodoo_renderer::rasterizer_fastfill, this), v1, v2);
 }
 
@@ -1417,6 +1418,7 @@ u32 voodoo_renderer::enqueue_triangle(poly_data &poly, vertex_t const *vert)
 		}
 		poly.puml = info->puml;
 	}
+	poly.puml_serial = poly.puml ? ++m_puml_serial : 0;
 	return render_triangle<0>(global_cliprect, poly.puml ? m_puml_callback : poly.info->callback, vert[0], vert[1], vert[2]);
 }
 
@@ -3198,6 +3200,27 @@ struct voodoo_renderer::puml_scan
 	u32 tmu_config;                         // m_tmu_config, the texel for TMU0's seq_8_downld
 };
 
+// One per render thread: what puml_scanline works out from the triangle alone
+// (its puml_scan values that don't depend on the row, the texture units'
+// state and the regions), kept for the next scanline of the same triangle.
+// poly.h hands a thread up to 32 consecutive rows of a triangle in a row,
+// so most scanlines find their triangle here.
+struct voodoo_renderer::puml_tri_cache
+{
+	u64 serial = 0;                         // poly_data::puml_serial, 0 for none
+	puml_scan scan;
+	puml_tmu tmu[2];
+	puml::ctx pc;
+	// dithering depends on the row only through y & 3
+	u32 dither_raw[4], dither_sub[4];
+	u8 const *dither_lut[4];
+};
+
+void voodoo_renderer::puml_init_caches()
+{
+	m_puml_cache = std::make_unique<puml_tri_cache[]>(WORK_MAX_THREADS);
+}
+
 
 voodoo_renderer::~voodoo_renderer()
 {
@@ -3271,6 +3294,7 @@ void voodoo_renderer::puml_init(puml::config &&cfg)
 	m_puml_refused.clear();
 	m_puml_mismatches = 0;
 	m_puml_callback = render_delegate(&voodoo_renderer::rasterizer_puml, this);
+	puml_init_caches();
 }
 
 
@@ -3406,154 +3430,176 @@ void voodoo_renderer::puml_scanline(s32 y, const extent_t &extent, const poly_da
 	u16 *dest = poly.destbase + scry * m_rowpixels;
 	u16 *depth = poly.depthbase + scry * m_rowpixels;
 
-	// compute the starting parameters
+	// the triangle's setup, unless this thread has it from an earlier scanline
+	puml_tri_cache local;
+	puml_tri_cache &tc = m_puml_cache ? m_puml_cache[threadid] : local;
+	puml_scan &scan = tc.scan;
+	puml::ctx &pc = tc.pc;
+	if (!poly.puml_serial || (tc.serial != poly.puml_serial))
+	{
+		tc.serial = poly.puml_serial;
+		scan.diter[0] = poly.dadx << 8;
+		scan.diter[1] = poly.drdx << 8;
+		scan.diter[2] = poly.dgdx << 8;
+		scan.diter[3] = poly.dbdx << 8;
+		scan.dzdx = poly.dzdx;
+		scan.dwdx = poly.dwdx << 16;
+		scan.lodbase0 = scan.lodbase1 = 0;
+		std::fill(std::begin(scan.tex), std::end(scan.tex), 0.0);
+		std::fill(std::begin(scan.dtex), std::end(scan.dtex), 0.0);
+		if (generic & rasterizer_params::GENERIC_TEX0)
+		{
+			scan.dtex[0] = double(poly.ds0dx);
+			scan.dtex[1] = double(poly.dt0dx);
+			scan.dtex[2] = double(poly.dw0dx);
+			scan.lodbase0 = compute_lodbase(poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy);
+		}
+		if (generic & rasterizer_params::GENERIC_TEX1)
+		{
+			scan.dtex[3] = double(poly.ds1dx);
+			scan.dtex[4] = double(poly.dt1dx);
+			scan.dtex[5] = double(poly.dw1dx);
+			scan.lodbase1 = compute_lodbase(poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy);
+		}
+
+		scan.stipple = poly.stipple;
+		auto lanes = [] (s32 *dst, rgb_t c) { dst[0] = c.a(); dst[1] = c.r(); dst[2] = c.g(); dst[3] = c.b(); };
+		lanes(scan.color0, poly.color0);
+		lanes(scan.color1, poly.color1);
+		lanes(scan.fogcolor, poly.fogcolor);
+		reg_chroma_range const range(poly.chromarange);
+		scan.chromakey24 = poly.chromakey & 0xffffff;
+		lanes(scan.key, poly.chromakey);
+		scan.range_hi[0] = 0;
+		scan.range_hi[1] = range.red();
+		scan.range_hi[2] = range.green();
+		scan.range_hi[3] = range.blue();
+		scan.range_excl[0] = 0;
+		scan.range_excl[1] = range.red_exclusive();
+		scan.range_excl[2] = range.green_exclusive();
+		scan.range_excl[3] = range.blue_exclusive();
+		scan.range_union = range.union_mode();
+		scan.range_enable = range.enable();
+		scan.chroma_const = 0;
+		reg_fbz_colorpath const fbzcp = poly.raster.fbzcp();
+		bool const untextured = !(generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1));
+		if (fbzmode.enable_chromakey() && ((fbzcp.cc_rgbselect() >= 2) || ((fbzcp.cc_rgbselect() == 1) && untextured)))
+		{
+			// c_other RGB is color1, or zero (reserved, or the texel when there's
+			// no texturing): one test for the whole span
+			thread_stats_block scratch;
+			rgbaint_t c_other;
+			if (fbzcp.cc_rgbselect() == 2)
+				c_other.set(poly.color1);
+			else
+				c_other.zero();
+			scan.chroma_const = chroma_key_test(scratch, c_other, poly.chromakey, range) ? 0 : 1;
+		}
+		scan.zbias = s16(poly.zacolor);
+		scan.zsource = u16(poly.zacolor);
+		scan.alpharef = poly.alpharef;
+		scan.fogdelta_mask = m_fogdelta_mask;
+		scan.bilinear_mask = m_bilinear_mask;
+		scan.tmu_config = m_tmu_config;
+
+		pc = puml::ctx{};
+		pc.mask[PRGN_DEST] = 0x1ffff;
+		pc.base[PRGN_SCAN] = reinterpret_cast<u8 *>(&scan);
+		pc.mask[PRGN_DEPTH] = 0x1ffff;
+		pc.mask[PRGN_DITHER] = 0x7ff;
+		pc.base[PRGN_STATS] = reinterpret_cast<u8 *>(&threadstats);
+		pc.base[PRGN_RGB565] = const_cast<u8 *>(reinterpret_cast<u8 const *>(m_rgb565));
+		pc.mask[PRGN_RGB565] = 0x3ffff;
+		pc.base[PRGN_FOG] = m_fogblend;            // m_fogdelta follows at +64 (checked in puml_init)
+		pc.mask[PRGN_FOG] = 0x7f;
+		pc.thread = u32(threadid);
+		for (int row = 0; row < 4; row++)
+		{
+			dither_helper const dither(row, fbzmode, fogmode);
+			tc.dither_raw[row] = tc.dither_sub[row] = 0;
+			for (int n = 0; n < 4; n++)
+			{
+				tc.dither_raw[row] |= (dither.raw_4x4(n) & 0xff) << (8 * n);
+				tc.dither_sub[row] |= (dither.subtract(n) & 0xff) << (8 * n);
+			}
+			tc.dither_lut[row] = dither.lookup();
+		}
+
+		// the texture units' state: rasterizer_texture's fields and the gradients
+		if (generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1))
+		{
+			auto setup = [&] (int t, rasterizer_texture const &tex, reg_texture_mode const texmode, s64 dsdx, s64 dsdy, s64 dtdx, s64 dtdy, s64 dwdx, s64 dwdy)
+			{
+				puml_tmu &p = tc.tmu[t];
+				std::fill(std::begin(p.lodoffset), std::end(p.lodoffset), 0);
+				std::copy(std::begin(tex.m_lodoffset), std::end(tex.m_lodoffset), std::begin(p.lodoffset));
+				p.lodmin = tex.m_lodmin;
+				p.lodmax = tex.m_lodmax;
+				p.lodbias = tex.m_lodbias;
+				p.lodmask = tex.m_lodmask;
+				p.wmask = tex.m_wmask;
+				p.hmask = tex.m_hmask;
+				p.detailmax = tex.m_detailmax;
+				p.detailbias = tex.m_detailbias;
+				p.detailscale = tex.m_detailscale;
+				p.dsdx = double(dsdx); p.dsdy = double(dsdy);
+				p.dtdx = double(dtdx); p.dtdy = double(dtdy);
+				p.dwdx = double(dwdx); p.dwdy = double(dwdy);
+				int const ram = t ? PRGN_TEX1RAM : PRGN_TEX0RAM, lut = t ? PRGN_TEX1LUT : PRGN_TEX0LUT;
+				pc.base[ram] = tex.m_ram;
+				pc.mask[ram] = tex.m_mask;
+				pc.base[lut] = const_cast<u8 *>(reinterpret_cast<u8 const *>(tex.m_lookup));
+				pc.mask[lut] = puml_lut_bytes(texmode) - 1;
+			};
+			if (generic & rasterizer_params::GENERIC_TEX0)
+				setup(0, *poly.tex0, poly.raster.texmode0(), poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy, poly.dw0dx, poly.dw0dy);
+			if (generic & rasterizer_params::GENERIC_TEX1)
+				setup(1, *poly.tex1, poly.raster.texmode1(), poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy, poly.dw1dx, poly.dw1dy);
+			pc.base[PRGN_TMU] = reinterpret_cast<u8 *>(tc.tmu);
+			pc.mask[PRGN_TMU] = sizeof(tc.tmu) - 1;
+			pc.base[PRGN_LOG2] = const_cast<u8 *>(s_fast_log2_table);
+			pc.mask[PRGN_LOG2] = sizeof(s_fast_log2_table) - 1;
+		}
+	}
+
+	// this row's starting parameters
 	s32 dx = startx - (poly.ax >> 4);
 	s32 dy = y - (poly.ay >> 4);
-	puml_scan scan;
 	scan.iter[0] = (poly.starta + dy * poly.dady + dx * poly.dadx) << 8;
 	scan.iter[1] = (poly.startr + dy * poly.drdy + dx * poly.drdx) << 8;
 	scan.iter[2] = (poly.startg + dy * poly.dgdy + dx * poly.dgdx) << 8;
 	scan.iter[3] = (poly.startb + dy * poly.dbdy + dx * poly.dbdx) << 8;
-	scan.diter[0] = poly.dadx << 8;
-	scan.diter[1] = poly.drdx << 8;
-	scan.diter[2] = poly.dgdx << 8;
-	scan.diter[3] = poly.dbdx << 8;
 	scan.iterz = poly.startz + dy * poly.dzdy + dx * poly.dzdx;
-	scan.dzdx = poly.dzdx;
 	scan.iterw = (poly.startw + dy * poly.dwdy + dx * poly.dwdx) << 16;
-	scan.dwdx = poly.dwdx << 16;
-	scan.lodbase0 = scan.lodbase1 = 0;
-	std::fill(std::begin(scan.tex), std::end(scan.tex), 0.0);
-	std::fill(std::begin(scan.dtex), std::end(scan.dtex), 0.0);
 	if (generic & rasterizer_params::GENERIC_TEX0)
 	{
-		scan.dtex[0] = double(poly.ds0dx);
-		scan.dtex[1] = double(poly.dt0dx);
-		scan.dtex[2] = double(poly.dw0dx);
 		scan.tex[0] = double(poly.starts0 + dy * poly.ds0dy + dx * poly.ds0dx);
 		scan.tex[1] = double(poly.startt0 + dy * poly.dt0dy + dx * poly.dt0dx);
 		scan.tex[2] = double(poly.startw0 + dy * poly.dw0dy + dx * poly.dw0dx);
-		scan.lodbase0 = compute_lodbase(poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy);
 	}
 	if (generic & rasterizer_params::GENERIC_TEX1)
 	{
-		scan.dtex[3] = double(poly.ds1dx);
-		scan.dtex[4] = double(poly.dt1dx);
-		scan.dtex[5] = double(poly.dw1dx);
 		scan.tex[3] = double(poly.starts1 + dy * poly.ds1dy + dx * poly.ds1dx);
 		scan.tex[4] = double(poly.startt1 + dy * poly.dt1dy + dx * poly.dt1dx);
 		scan.tex[5] = double(poly.startw1 + dy * poly.dw1dy + dx * poly.dw1dx);
-		scan.lodbase1 = compute_lodbase(poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy);
 	}
 	poly.info->scanlines++;
 
-	dither_helper dither(scry, fbzmode, fogmode);
-	scan.stipple = poly.stipple;
 	scan.stipple_row = (scry & 3) << 3;
-	auto lanes = [] (s32 *dst, rgb_t c) { dst[0] = c.a(); dst[1] = c.r(); dst[2] = c.g(); dst[3] = c.b(); };
-	lanes(scan.color0, poly.color0);
-	lanes(scan.color1, poly.color1);
-	lanes(scan.fogcolor, poly.fogcolor);
-	reg_chroma_range const range(poly.chromarange);
-	scan.chromakey24 = poly.chromakey & 0xffffff;
-	lanes(scan.key, poly.chromakey);
-	scan.range_hi[0] = 0;
-	scan.range_hi[1] = range.red();
-	scan.range_hi[2] = range.green();
-	scan.range_hi[3] = range.blue();
-	scan.range_excl[0] = 0;
-	scan.range_excl[1] = range.red_exclusive();
-	scan.range_excl[2] = range.green_exclusive();
-	scan.range_excl[3] = range.blue_exclusive();
-	scan.range_union = range.union_mode();
-	scan.range_enable = range.enable();
-	scan.chroma_const = 0;
-	reg_fbz_colorpath const fbzcp = poly.raster.fbzcp();
-	bool const untextured = !(generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1));
-	if (fbzmode.enable_chromakey() && ((fbzcp.cc_rgbselect() >= 2) || ((fbzcp.cc_rgbselect() == 1) && untextured)))
-	{
-		// c_other RGB is color1, or zero (reserved, or the texel when there's
-		// no texturing): one test for the whole span
-		thread_stats_block scratch;
-		rgbaint_t c_other;
-		if (fbzcp.cc_rgbselect() == 2)
-			c_other.set(poly.color1);
-		else
-			c_other.zero();
-		scan.chroma_const = chroma_key_test(scratch, c_other, poly.chromakey, range) ? 0 : 1;
-	}
-	scan.zbias = s16(poly.zacolor);
-	scan.zsource = u16(poly.zacolor);
-	scan.alpharef = poly.alpharef;
-	scan.fogdelta_mask = m_fogdelta_mask;
-	scan.dither_raw = scan.dither_sub = 0;
-	for (int n = 0; n < 4; n++)
-	{
-		scan.dither_raw |= (dither.raw_4x4(n) & 0xff) << (8 * n);
-		scan.dither_sub |= (dither.subtract(n) & 0xff) << (8 * n);
-	}
-	scan.bilinear_mask = m_bilinear_mask;
-	scan.tmu_config = m_tmu_config;
+	scan.dither_raw = tc.dither_raw[scry & 3];
+	scan.dither_sub = tc.dither_sub[scry & 3];
 
-	puml::ctx pc{};
 	pc.base[PRGN_DEST] = reinterpret_cast<u8 *>(dest);
-	pc.mask[PRGN_DEST] = 0x1ffff;
-	pc.base[PRGN_SCAN] = reinterpret_cast<u8 *>(&scan);
 	pc.base[PRGN_DEPTH] = reinterpret_cast<u8 *>(depth);
-	pc.mask[PRGN_DEPTH] = 0x1ffff;
-	pc.base[PRGN_DITHER] = const_cast<u8 *>(dither.lookup());
-	pc.mask[PRGN_DITHER] = 0x7ff;
-	pc.base[PRGN_STATS] = reinterpret_cast<u8 *>(&threadstats);
-	pc.base[PRGN_RGB565] = const_cast<u8 *>(reinterpret_cast<u8 const *>(m_rgb565));
-	pc.mask[PRGN_RGB565] = 0x3ffff;
-	pc.base[PRGN_FOG] = m_fogblend;            // m_fogdelta follows at +64 (checked in puml_init)
-	pc.mask[PRGN_FOG] = 0x7f;
+	pc.base[PRGN_DITHER] = const_cast<u8 *>(tc.dither_lut[scry & 3]);
 	pc.x0 = startx;
 	pc.x1 = stopx;
 	pc.y = scry;
-	pc.thread = u32(threadid);
 
 	// every pixel of the span either fails one test or is written, so the
 	// block doesn't count pixels_out
 	auto fails = [&threadstats] () { return u32(threadstats.stipple_count) + u32(threadstats.zfunc_fail) + u32(threadstats.chroma_fail) + u32(threadstats.afunc_fail); };
 	u32 const fails0 = fails();
-
-	// the texture units' state: rasterizer_texture's fields and the gradients
-	puml_tmu tmu[2];
-	if (generic & (rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1))
-	{
-		auto setup = [&] (int t, rasterizer_texture const &tex, reg_texture_mode const texmode, s64 dsdx, s64 dsdy, s64 dtdx, s64 dtdy, s64 dwdx, s64 dwdy)
-		{
-			puml_tmu &p = tmu[t];
-			std::fill(std::begin(p.lodoffset), std::end(p.lodoffset), 0);
-			std::copy(std::begin(tex.m_lodoffset), std::end(tex.m_lodoffset), std::begin(p.lodoffset));
-			p.lodmin = tex.m_lodmin;
-			p.lodmax = tex.m_lodmax;
-			p.lodbias = tex.m_lodbias;
-			p.lodmask = tex.m_lodmask;
-			p.wmask = tex.m_wmask;
-			p.hmask = tex.m_hmask;
-			p.detailmax = tex.m_detailmax;
-			p.detailbias = tex.m_detailbias;
-			p.detailscale = tex.m_detailscale;
-			p.dsdx = double(dsdx); p.dsdy = double(dsdy);
-			p.dtdx = double(dtdx); p.dtdy = double(dtdy);
-			p.dwdx = double(dwdx); p.dwdy = double(dwdy);
-			int const ram = t ? PRGN_TEX1RAM : PRGN_TEX0RAM, lut = t ? PRGN_TEX1LUT : PRGN_TEX0LUT;
-			pc.base[ram] = tex.m_ram;
-			pc.mask[ram] = tex.m_mask;
-			pc.base[lut] = const_cast<u8 *>(reinterpret_cast<u8 const *>(tex.m_lookup));
-			pc.mask[lut] = puml_lut_bytes(texmode) - 1;
-		};
-		if (generic & rasterizer_params::GENERIC_TEX0)
-			setup(0, *poly.tex0, poly.raster.texmode0(), poly.ds0dx, poly.ds0dy, poly.dt0dx, poly.dt0dy, poly.dw0dx, poly.dw0dy);
-		if (generic & rasterizer_params::GENERIC_TEX1)
-			setup(1, *poly.tex1, poly.raster.texmode1(), poly.ds1dx, poly.ds1dy, poly.dt1dx, poly.dt1dy, poly.dw1dx, poly.dw1dy);
-		pc.base[PRGN_TMU] = reinterpret_cast<u8 *>(tmu);
-		pc.mask[PRGN_TMU] = sizeof(tmu) - 1;
-		pc.base[PRGN_LOG2] = const_cast<u8 *>(s_fast_log2_table);
-		pc.mask[PRGN_LOG2] = sizeof(s_fast_log2_table) - 1;
-	}
 
 	puml::frame pf;
 	poly.puml->run(pc, pf);
@@ -3627,7 +3673,9 @@ namespace {
 // one to use it again) and reuse an operand's register when nothing else
 // holds it, so few registers are live at once (the arm64 backend keeps 14 I
 // registers in host registers; the rest live in the frame).
-struct pval { bool k = true; s32 c = 0; int r = -1; };
+// a value: a constant, or an I register; lo and hi bound it as an s32 (the
+// whole range when nothing is known), so clamps that can't change it fold away
+struct pval { bool k = true; s32 c = 0; int r = -1; s64 lo = INT32_MIN, hi = INT32_MAX; };
 
 class pemit
 {
@@ -3640,7 +3688,62 @@ public:
 	bool pused[puml::REG_P] = { };
 	bool overflow = false;
 
-	static pval k(s32 v) { pval r; r.k = true; r.c = v; return r; }
+	static pval k(s32 v) { pval r; r.k = true; r.c = v; r.lo = r.hi = v; return r; }
+
+	// v with the range [lo, hi], or the whole s32 range if that doesn't fit an s32
+	static pval ranged(pval v, s64 lo, s64 hi)
+	{
+		if ((lo < INT32_MIN) || (hi > INT32_MAX) || (lo > hi))
+			lo = INT32_MIN, hi = INT32_MAX;
+		v.lo = lo;
+		v.hi = hi;
+		return v;
+	}
+	static bool full(pval const &v) { return (v.lo == INT32_MIN) && (v.hi == INT32_MAX); }
+
+	// the range of a op b, computed from the operands' ranges (s32 arithmetic)
+	static std::pair<s64, s64> range_of(puml::op o, pval const &a, pval const &b)
+	{
+		using puml::op;
+		s64 const lo = INT32_MIN, hi = INT32_MAX;
+		auto bits = [] (s64 v) { return (v <= 0) ? s64(0) : s64((u64(1) << (64 - std::countl_zero(u64(v)))) - 1); };
+		switch (o)
+		{
+		case op::ADD: return { a.lo + b.lo, a.hi + b.hi };
+		case op::SUB: return { a.lo - b.hi, a.hi - b.lo };
+		case op::MUL:
+		{
+			if (full(a) || full(b))
+				return { lo, hi };
+			s64 const c[4] = { a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi };
+			return { *std::min_element(c, c + 4), *std::max_element(c, c + 4) };
+		}
+		case op::AND:
+			if ((a.lo >= 0) && (b.lo >= 0)) return { 0, std::min(a.hi, b.hi) };
+			if (b.lo >= 0) return { 0, b.hi };
+			if (a.lo >= 0) return { 0, a.hi };
+			return { lo, hi };
+		case op::OR:
+		case op::XOR:
+			if ((a.lo >= 0) && (b.lo >= 0)) return { 0, bits(std::max(a.hi, b.hi)) };
+			return { lo, hi };
+		case op::SHL:
+			if ((b.lo == b.hi) && (b.lo >= 0) && (b.lo < 31) && !full(a)) return { a.lo * (s64(1) << b.lo), a.hi * (s64(1) << b.lo) };
+			return { lo, hi };
+		case op::SHR:
+			if ((b.lo == b.hi) && (b.lo > 0) && (b.lo < 32)) return (a.lo >= 0) ? std::pair<s64, s64>{ a.lo >> b.lo, a.hi >> b.lo } : std::pair<s64, s64>{ 0, s64(0xffffffffU >> b.lo) };
+			if ((b.lo == b.hi) && (b.lo == 0)) return { a.lo, a.hi };
+			if (a.lo >= 0) return { 0, a.hi };
+			return { lo, hi };
+		case op::SAR:
+			if ((b.lo == b.hi) && (b.lo >= 0) && (b.lo < 32)) return { a.lo >> b.lo, a.hi >> b.lo };
+			if (a.lo >= 0) return { 0, a.hi };
+			return { std::min<s64>(a.lo, 0), std::max<s64>(a.hi, 0) };
+		case op::MINS: return { std::min(a.lo, b.lo), std::min(a.hi, b.hi) };
+		case op::MAXS: return { std::max(a.lo, b.lo), std::max(a.hi, b.hi) };
+		default: return { lo, hi };
+		}
+	}
 	pval keep(pval const &v) { if (!v.k) refs[v.r]++; return v; }
 	void drop(pval const &v) { if (!v.k && refs[v.r] > 0) refs[v.r]--; }
 
@@ -3706,6 +3809,14 @@ public:
 		using puml::op;
 		if (a.k && b.k)
 			return k(fold(o, a.c, b.c));
+		// operations the operands' ranges make no-ops
+		if ((o == op::MINS) && (a.hi <= b.lo)) { drop(b); return a; }
+		if ((o == op::MINS) && (b.hi <= a.lo)) { drop(a); return b; }
+		if ((o == op::MAXS) && (a.lo >= b.hi)) { drop(b); return a; }
+		if ((o == op::MAXS) && (b.lo >= a.hi)) { drop(a); return b; }
+		if ((o == op::AND) && b.k && (b.c >= 0) && !(u32(b.c) & (u32(b.c) + 1)) && (a.lo >= 0) && (a.hi <= b.c)) return a;
+		if ((o == op::AND) && a.k && (a.c >= 0) && !(u32(a.c) & (u32(a.c) + 1)) && (b.lo >= 0) && (b.hi <= a.c)) return b;
+		auto const rr = range_of(o, a, b);
 		bool const comm = (o == op::ADD) || (o == op::MUL) || (o == op::AND) || (o == op::OR) || (o == op::XOR) || (o == op::MINS) || (o == op::MAXS);
 		if (a.k && comm)
 			std::swap(a, b);
@@ -3745,7 +3856,7 @@ public:
 		if (d != ra) drop(a);
 		if (!b.k && (d != b.r)) drop(b);
 		pval r; r.k = false; r.r = d;
-		return r;
+		return ranged(r, rr.first, rr.second);
 	}
 	pval add(pval a, pval b) { return op2(puml::op::ADD, a, b); }
 	pval sub(pval a, pval b) { return op2(puml::op::SUB, a, b); }
@@ -3777,11 +3888,12 @@ public:
 		if (!a.k && refs[a.r] == 1) d = a.r;
 		else if (!b.k && refs[b.r] == 1) d = b.r;
 		else d = alloc();
+		s64 const lo = std::min(a.lo, b.lo), hi = std::max(a.hi, b.hi);
 		g.sel(d, p, src(a), src(b));
 		if (!a.k && d != a.r) drop(a);
 		if (!b.k && d != b.r) drop(b);
 		pval r; r.k = false; r.r = d;
-		return r;
+		return ranged(r, lo, hi);
 	}
 
 	// predicate from a comparison (operands consumed)
@@ -3825,7 +3937,14 @@ public:
 			g.ld(r.r, region, addr.r, offset, sz);
 			if (r.r != addr.r) drop(addr);
 		}
-		return r;
+		switch (sz)
+		{
+		case puml::SZ_U8:  return ranged(r, 0, 0xff);
+		case puml::SZ_S8:  return ranged(r, -0x80, 0x7f);
+		case puml::SZ_U16: return ranged(r, 0, 0xffff);
+		case puml::SZ_S16: return ranged(r, -0x8000, 0x7fff);
+		default:           return r;
+		}
 	}
 	void st(int region, pval addr, u32 offset, pval v, puml::msize sz)
 	{
@@ -3856,7 +3975,14 @@ struct tmu_gen
 	u32 bilinear_mask;
 	int s, t, w;                    // F64 registers: S, T, W at this pixel
 	int x;                          // I register: X
+	// F64 registers loaded once per span, or -1 to load where used:
+	int grad[6] = { -1, -1, -1, -1, -1, -1 };  // dsdx, dtdx, dsdy, dtdy, dwdx, dwdy
+	int fzero = -1;                 // 0.0
+	int fscale = -1;                // 256.0 with perspective, else 1 / 2^24
 };
+
+// the puml_tmu gradients in tmu_gen::grad order
+static size_t const s_tmu_grad[6] = { offsetof(puml_tmu, dsdx), offsetof(puml_tmu, dtdx), offsetof(puml_tmu, dsdy), offsetof(puml_tmu, dtdy), offsetof(puml_tmu, dwdx), offsetof(puml_tmu, dwdy) };
 
 inline u32 tmu_off(tmu_gen const &tg, size_t member) { return u32(tg.index * sizeof(puml_tmu) + member); }
 
@@ -3922,21 +4048,29 @@ void gen_perspective_lod(puml::builder &g, pemit &e, tmu_gen const &tg, int dst)
 	using puml::type;
 	type const D = type::F64;
 	puml::builder::regmark const m = g.mark();
-	auto grad = [&] (size_t member) { int const r = g.alloc_f(); g.fld(r, PRGN_TMU, -1, tmu_off(tg, member), D); return r; };
+	// a gradient: its span register, or a load
+	auto grad = [&] (int n) {
+		if (tg.grad[n] >= 0)
+			return tg.grad[n];
+		int const r = g.alloc_f();
+		g.fld(r, PRGN_TMU, -1, tmu_off(tg, s_tmu_grad[n]), D);
+		return r;
+	};
 	int const s = g.alloc_f(), t = g.alloc_f(), tmp = g.alloc_f();
 	g.fop(op::FDIV, s, tg.s, tg.w, D);                            // s = iters / iterw
 	g.fop(op::FDIV, t, tg.t, tg.w, D);                            // t = itert / iterw
-	auto deriv = [&] (size_t num, int coord, size_t wgrad) {      // (num - coord * wgrad) / iterw
-		int const r = grad(num), wg = grad(wgrad);
+	auto deriv = [&] (int num, int coord, int wgrad) {            // (num - coord * wgrad) / iterw
+		int const n = grad(num), wg = grad(wgrad);
+		int const r = (tg.grad[num] >= 0) ? g.alloc_f() : n;
 		g.fop(op::FMUL, tmp, coord, wg, D);
-		g.fop(op::FSUB, r, r, tmp, D);
+		g.fop(op::FSUB, r, n, tmp, D);
 		g.fop(op::FDIV, r, r, tg.w, D);
 		return r;
 	};
-	int const sx = deriv(offsetof(puml_tmu, dsdx), s, offsetof(puml_tmu, dwdx));
-	int const tx = deriv(offsetof(puml_tmu, dtdx), t, offsetof(puml_tmu, dwdx));
-	int const sy = deriv(offsetof(puml_tmu, dsdy), s, offsetof(puml_tmu, dwdy));
-	int const ty = deriv(offsetof(puml_tmu, dtdy), t, offsetof(puml_tmu, dwdy));
+	int const sx = deriv(0, s, 4);
+	int const tx = deriv(1, t, 4);
+	int const sy = deriv(2, s, 5);
+	int const ty = deriv(3, t, 5);
 	g.fop(op::FMUL, sx, sx, sx, D);
 	g.fop(op::FMUL, tmp, tx, tx, D);
 	g.fop(op::FADD, sx, sx, tmp, D);                              // sx * sx + tx * tx
@@ -3947,9 +4081,14 @@ void gen_perspective_lod(puml::builder &g, pemit &e, tmu_gen const &tg, int dst)
 	gen_fast_log2(g, e, dst, sx, 0);
 	gen_div2(g, e, dst);
 	// !(maxval > 0): no texture change at all
-	g.fldi64(tmp, 0.0);
+	int zero = tg.fzero;
+	if (zero < 0)
+	{
+		zero = tmp;
+		g.fldi64(zero, 0.0);
+	}
 	int const p = e.pred();
-	g.fcmp(puml::C_GT, p, sx, tmp, D);
+	g.fcmp(puml::C_GT, p, sx, zero, D);
 	g.sel(dst, p, puml::opnd::i(dst), puml::opnd::imm(u32(-(1 << 16))));
 	e.pfree(p);
 	g.release(m);
@@ -4013,11 +4152,17 @@ void gen_fetch_texel(puml::builder &g, pemit &e, tmu_gen const &tg, int lod, int
 	int const S = e.alloc(), T = e.alloc();
 	{
 		puml::builder::regmark const m = g.mark();
-		int const k = g.alloc_f(), v = g.alloc_f();
+		int k = g.alloc_f();
+		int const v = g.alloc_f();
 		if (tm.enable_perspective())
 		{
-			g.fldi64(k, 256.0);
-			g.fop(op::FDIV, k, k, tg.w, D);                       // recip = 256.0 / iterw
+			if (tg.fscale >= 0)
+				g.fop(op::FDIV, k, tg.fscale, tg.w, D);           // recip = 256.0 / iterw
+			else
+			{
+				g.fldi64(k, 256.0);
+				g.fop(op::FDIV, k, k, tg.w, D);
+			}
 			g.fop(op::FMUL, v, tg.s, k, D);
 			g.ftoi(S, v, puml::CV_S32, D);
 			g.fop(op::FMUL, v, tg.t, k, D);
@@ -4034,8 +4179,12 @@ void gen_fetch_texel(puml::builder &g, pemit &e, tmu_gen const &tg, int lod, int
 			if (EXACT_PERSPECTIVE_LOD)
 			{
 				puml::builder::regmark const m2 = g.mark();
-				int const zero = g.alloc_f();
-				g.fldi64(zero, 0.0);
+				int zero = tg.fzero;
+				if (zero < 0)
+				{
+					zero = g.alloc_f();
+					g.fldi64(zero, 0.0);
+				}
 				int const p = e.pred();
 				g.fcmp(puml::C_GT, p, tg.w, zero, D);
 				g.release(m2);
@@ -4051,7 +4200,10 @@ void gen_fetch_texel(puml::builder &g, pemit &e, tmu_gen const &tg, int lod, int
 		}
 		else
 		{
-			g.fldi64(k, 1.0 / (1 << 24));
+			if (tg.fscale >= 0)
+				k = tg.fscale;
+			else
+				g.fldi64(k, 1.0 / (1 << 24));
 			g.fop(op::FMUL, v, tg.s, k, D);
 			g.ftoi(S, v, puml::CV_S32, D);
 			g.fop(op::FMUL, v, tg.t, k, D);
@@ -4064,8 +4216,12 @@ void gen_fetch_texel(puml::builder &g, pemit &e, tmu_gen const &tg, int lod, int
 	if (tm.clamp_neg_w())
 	{
 		puml::builder::regmark const m = g.mark();
-		int const zero = g.alloc_f();
-		g.fldi64(zero, 0.0);
+		int zero = tg.fzero;
+		if (zero < 0)
+		{
+			zero = g.alloc_f();
+			g.fldi64(zero, 0.0);
+		}
 		int const p = e.pred();
 		g.fcmp(puml::C_LT, p, tg.w, zero, D);
 		g.sel(S, p, opnd::imm(0), opnd::i(S));
@@ -4416,16 +4572,13 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 
 	auto k = [] (s32 v) { return pemit::k(v); };
 	auto scan = [&e] (size_t off) { return e.ld(PRGN_SCAN, pemit::k(0), u32(off), puml::SZ_U32); };
+	// byte-valued scanline fields (colour lanes, key and range limits, alpharef): their low byte, so their range is known
+	auto scanb = [&e] (size_t off) { return e.ld(PRGN_SCAN, pemit::k(0), u32(off), puml::SZ_U8); };
 #define SCANF(f) offsetof(puml_scan, f)
 
 	// a failing test: count it, then drop the pixel
 	auto fail = [&] (int p, size_t stat) {
-		g.if_(p);
-		pval t = e.ld(PRGN_STATS, k(0), u32(stat), puml::SZ_U32);
-		t = e.add(t, k(1));
-		e.st(PRGN_STATS, k(0), u32(stat), t, puml::SZ_U32);
-		g.endif();
-		g.kill(p);
+		g.killif(p, PRGN_STATS, u32(stat));
 		e.pfree(p);
 	};
 
@@ -4446,6 +4599,44 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 				g.fld(texacc[t][c], PRGN_SCAN, -1, u32(SCANF(tex) + 8 * (3 * t + c)), type::F64);
 			}
 
+	// values that are constant along the span, loaded once when one TMU is
+	// in use (two TMUs need their F registers for the per-pixel work): the
+	// texture iterators' X deltas, the perspective LOD's gradients, 0.0 and
+	// the S/T scale
+	int texdelta[2][3] = { }, texgrad[2][6], texscale[2] = { -1, -1 }, fzero = -1;
+	for (auto &row : texgrad)
+		for (int &r : row)
+			r = -1;
+	bool const hoist = tex0 != tex1;
+	if (hoist)
+	{
+		fzero = g.alloc_f();
+		g.fldi64(fzero, 0.0);
+	}
+	for (int t = 0; t < 2; t++)
+		if (hoist && tmu_on[t])
+		{
+			reg_texture_mode const tm(t ? params.texmode1() : params.texmode0());
+			for (int c = 0; c < 3; c++)
+			{
+				texdelta[t][c] = g.alloc_f();
+				g.fld(texdelta[t][c], PRGN_SCAN, -1, u32(SCANF(dtex) + 8 * (3 * t + c)), type::F64);
+			}
+			texscale[t] = g.alloc_f();
+			g.fldi64(texscale[t], tm.enable_perspective() ? 256.0 : (1.0 / (1 << 24)));
+			if (EXACT_PERSPECTIVE_LOD && tm.enable_perspective())
+				for (int n = 0; n < 6; n++)
+				{
+					texgrad[t][n] = g.alloc_f();
+					g.fld(texgrad[t][n], PRGN_TMU, -1, u32(t * sizeof(puml_tmu) + s_tmu_grad[n]), type::F64);
+				}
+		}
+
+	// chroma range on or off is the same for the whole span: the per-pixel
+	// range test runs only under this predicate
+	bool const chroma_const = (fbzcp.cc_rgbselect() >= 2) || ((fbzcp.cc_rgbselect() == 1) && !textured);
+	int const prange = (fbzmode.enable_chromakey() && !chroma_const) ? e.tst(scan(SCANF(range_enable)), 1) : -1;
+
 	g.pixel();
 
 	// ---- per pixel: what has to advance even for dropped pixels -----------
@@ -4453,14 +4644,19 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 	g.input(X.r, puml::IN_X);
 	if (textured)
 	{
-		int const d = g.alloc_f();
+		int const d = hoist ? -1 : g.alloc_f();
 		for (int t = 0; t < 2; t++)
 			if (tmu_on[t])
 				for (int c = 0; c < 3; c++)
 				{
 					g.fmov(texcur[t][c], texacc[t][c], type::F64);
-					g.fld(d, PRGN_SCAN, -1, u32(SCANF(dtex) + 8 * (3 * t + c)), type::F64);
-					g.fop(op::FADD, texacc[t][c], texacc[t][c], d, type::F64);
+					int delta = texdelta[t][c];
+					if (!hoist)
+					{
+						delta = d;
+						g.fld(d, PRGN_SCAN, -1, u32(SCANF(dtex) + 8 * (3 * t + c)), type::F64);
+					}
+					g.fop(op::FADD, texacc[t][c], texacc[t][c], delta, type::F64);
 				}
 	}
 	g.order();
@@ -4649,6 +4845,10 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 			tg.t = texcur[t][1];
 			tg.w = texcur[t][2];
 			tg.x = X.r;
+			for (int n = 0; n < 6; n++)
+				tg.grad[n] = texgrad[t][n];
+			tg.fzero = fzero;
+			tg.fscale = texscale[t];
 			return tg;
 		};
 		int texel = -1;                // a V register; -1 is zero
@@ -4689,7 +4889,8 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 				T[n] = k(0);
 			else
 			{
-				T[n] = e.fresh();
+				// lanes are 0-255: unpacked bytes, or combine_texture's clamped result
+				T[n] = pemit::ranged(e.fresh(), 0, 0xff);
 				g.vextract(T[n].r, texel, n);
 			}
 		}
@@ -4730,7 +4931,7 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 		{
 		case 0: return iterated(n);
 		case 1: return e.keep(T[n]);
-		case 2: return scan(SCANF(color1) + 4 * n);
+		case 2: return scanb(SCANF(color1) + 4 * n);
 		default: return k(0);
 		}
 	};
@@ -4738,7 +4939,7 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 	// ---- chroma_key_test ---------------------------------------------------
 	pval O[4];
 	bool have_o = false;
-	if (fbzmode.enable_chromakey() && ((fbzcp.cc_rgbselect() >= 2) || ((fbzcp.cc_rgbselect() == 1) && !textured)))
+	if (fbzmode.enable_chromakey() && chroma_const)
 	{
 		g.comment("chroma key (span constant)");
 		fail(e.tst(scan(SCANF(chroma_const)), 1), offsetof(thread_stats_block, chroma_fail));
@@ -4759,29 +4960,35 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 		pval rgb = e.bor(e.bor(e.shl(e.keep(CM[1]), 16), e.shl(e.keep(CM[2]), 8)), e.keep(CM[3]));
 		int const pkey = e.cmp(puml::C_EQ, rgb, scan(SCANF(chromakey24)));
 
-		// range: results built as chroma_key_test does, blue first
-		pval res = k(0);
-		for (int n = 3; n >= 1; n--)
+		// range (only while the span has it on): results built as chroma_key_test does, blue first
+		int const pne = e.pred();
+		g.if_(prange);
 		{
-			int const pl = e.cmp(puml::C_GE, e.keep(CM[n]), scan(SCANF(key) + 4 * n));
-			int const ph = e.cmp(puml::C_LE, CM[n], scan(SCANF(range_hi) + 4 * n));
-			g.pop(op::PAND, pl, pl, ph);
-			e.pfree(ph);
-			pval in = e.fresh();
-			g.cset(in.r, pl);
-			e.pfree(pl);
-			if (n != 3)
-				res = e.shl(res, 1);
-			res = e.bor(res, in);
-			res = e.op2(op::XOR, res, scan(SCANF(range_excl) + 4 * n));
+			pval res = k(0);
+			for (int n = 3; n >= 1; n--)
+			{
+				int const pl = e.cmp(puml::C_GE, e.keep(CM[n]), scanb(SCANF(key) + 4 * n));
+				int const ph = e.cmp(puml::C_LE, CM[n], scanb(SCANF(range_hi) + 4 * n));
+				g.pop(op::PAND, pl, pl, ph);
+				e.pfree(ph);
+				pval in = e.fresh();
+				g.cset(in.r, pl);
+				e.pfree(pl);
+				if (n != 3)
+					res = e.shl(res, 1);
+				res = e.bor(res, in);
+				res = e.op2(op::XOR, res, scan(SCANF(range_excl) + 4 * n));
+			}
+			int const pany = e.cmp(puml::C_NE, e.keep(res), k(0));
+			int const pall = e.cmp(puml::C_EQ, res, k(7));
+			int const pun = e.tst(scan(SCANF(range_union)), 1);
+			g.emit(op::SEL, type::P, opnd::p(pne), opnd::p(pun), opnd::p(pany), opnd::p(pall));
+			e.pfree(pany); e.pfree(pall); e.pfree(pun);
 		}
-		int const pne = e.cmp(puml::C_NE, e.keep(res), k(0));
-		int const peq = e.cmp(puml::C_EQ, res, k(7));
-		int const pun = e.tst(scan(SCANF(range_union)), 1);
-		int const pen = e.tst(scan(SCANF(range_enable)), 1);
-		g.emit(op::SEL, type::P, opnd::p(pne), opnd::p(pun), opnd::p(pne), opnd::p(peq));
-		g.emit(op::SEL, type::P, opnd::p(pne), opnd::p(pen), opnd::p(pne), opnd::p(pkey));
-		e.pfree(peq); e.pfree(pun); e.pfree(pen); e.pfree(pkey);
+		g.else_();
+		g.pop(op::POR, pne, pkey, pkey);
+		g.endif();
+		e.pfree(pkey);
 		fail(pne, offsetof(thread_stats_block, chroma_fail));
 	}
 
@@ -4799,7 +5006,7 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 		{
 		case 0: AO = iterated(0); break;
 		case 1: AO = e.keep(T[0]); break;
-		case 2: AO = scan(SCANF(color1) + 0); break;
+		case 2: AO = scanb(SCANF(color1) + 0); break;
 		default: AO = k(0); break;
 		}
 
@@ -4818,7 +5025,7 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 		{
 		default:
 		case 0: AL = iterated(0); break;
-		case 1: AL = scan(SCANF(color0) + 0); break;
+		case 1: AL = scanb(SCANF(color0) + 0); break;
 		case 2: AL = e.band(e.shr(clamped_z(iterz()), 8), 0xff); break;
 		case 3: AL = e.band(clamped_w(iterw()), 0xff); break;
 		}
@@ -4858,7 +5065,7 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 		u32 const func = alphamode.alphafunction();
 		if (func != 7)
 		{
-			int const p = (func == 0) ? e.cmp(puml::C_EQ, e.keep(A), e.keep(A)) : e.cmp(failcond[func], e.keep(A), scan(SCANF(alpharef)));
+			int const p = (func == 0) ? e.cmp(puml::C_EQ, e.keep(A), e.keep(A)) : e.cmp(failcond[func], e.keep(A), scanb(SCANF(alpharef)));
 			fail(p, offsetof(thread_stats_block, afunc_fail));
 		}
 	}
@@ -4982,10 +5189,10 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 		if (need_l)
 		{
 			if (!fbzcp.cc_localselect_override())
-				l = fbzcp.cc_localselect() ? scan(SCANF(color0) + 4 * n) : iterated(n);
+				l = fbzcp.cc_localselect() ? scanb(SCANF(color0) + 4 * n) : iterated(n);
 			else
 			{
-				pval c0 = scan(SCANF(color0) + 4 * n);
+				pval c0 = scanb(SCANF(color0) + 4 * n);
 				l = e.sel(poverride, c0, iterated(n));
 			}
 		}
@@ -5025,7 +5232,7 @@ bool voodoo_renderer::puml_generate(rasterizer_params const &params, puml::block
 			prefog = e.keep(c);
 		if (fog)
 		{
-			pval fc = scan(SCANF(fogcolor) + 4 * n);
+			pval fc = scanb(SCANF(fogcolor) + 4 * n);
 			if (!fogmode.fog_constant())
 			{
 				if (fogmode.fog_add())

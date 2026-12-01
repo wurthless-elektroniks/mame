@@ -422,6 +422,7 @@ struct poly_data
 	rasterizer_params raster;   // normalized rasterizer parameters, for triangles
 	rasterizer_info *info;      // pointer to rasterizer information
 	puml::compiled const *puml; // PUML block for the pixels, or nullptr (Voodoo 1/2 triangles only)
+	u64 puml_serial;            // nonzero: identifies the triangle to the PUML per-thread setup cache
 	u16 *destbase;              // destination to write
 	u16 *depthbase;             // depth/aux buffer to write
 	rasterizer_texture *tex0;   // texture 0 information
@@ -633,6 +634,8 @@ private:
 
 	// PUML pixel pipeline
 	struct puml_scan;
+	struct puml_tri_cache;
+	void puml_init_caches();
 	puml::compiled const *puml_block(rasterizer_params const &params);
 	std::string puml_key(rasterizer_params const &params) const;
 	bool puml_generate(rasterizer_params const &params, puml::block &b) const;
@@ -649,6 +652,8 @@ private:
 	std::atomic<u32> m_puml_mismatches;             // VOODOO_PUML_VERIFY findings
 	std::mutex m_puml_log_lock;
 	std::vector<std::string> m_puml_log;            // logged on the emulation thread
+	std::unique_ptr<puml_tri_cache[]> m_puml_cache; // per render thread: the last triangle's setup
+	u64 m_puml_serial = 0;                          // last serial given to a PUML triangle
 };
 
 }

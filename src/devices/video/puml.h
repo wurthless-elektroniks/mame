@@ -16,6 +16,12 @@
       - instructions before PIXEL run once per span (the span prologue)
       - instructions after PIXEL run once per pixel, left to right
       - KILL p abandons the current pixel and moves on to the next one
+      - KILLIF p, region[offset] adds 1 to the u32 at a constant offset of a
+        region, then abandons the pixel, when p is true: the "count the
+        failed test, then drop the pixel" step of rasterisers that keep
+        statistics (Voodoo's thread_stats_block).  It stores, so it belongs
+        to the ordered region.  Backends branch once on the compare that set
+        p and keep the counting out of line
       - the frame keeps its registers from one pixel to the next, so state
         that has to advance on every pixel (accumulated iterators, rotating
         patterns) must be advanced before the pixel's first KILL; anything
@@ -27,6 +33,10 @@
       - registers live in a puml::frame; a backend may keep some of them
         in host registers (a static map, as UML's backends do), the rest
         stay in the frame ("cold"): I0-I31, F0-F31, V0-V15, P0-P15
+      - from one call to the next, only registers the block may read before
+        writing them carry over through the frame; every other register is
+        scratch, and a backend needn't store it back (the arm64 backend
+        doesn't; the C backend leaves every register in the frame)
 
     Arithmetic is defined exactly so that every backend gives identical
     results: no fused multiply-add, IEEE round-to-nearest single and
@@ -149,6 +159,7 @@ enum insel : u8
 	X(ELSE,     0, 0, 1, 1) \
 	X(ENDIF,    0, 0, 1, 1) \
 	X(KILL,     1, 0, 1, 1) \
+	X(KILLIF,   2, 0, 1, 1)  /* if p: region[imm] += 1 (u32), then KILL; ordered region */ \
 	X(INPUT,    0, 1, 1, 1) \
 	X(CALL,     2, 0, 1, 1) \
 	/* moves */ \
@@ -405,6 +416,7 @@ public:
 	void else_() { emit(op::ELSE, type::NONE, opnd()); }
 	void endif() { emit(op::ENDIF, type::NONE, opnd()); }
 	void kill(int p) { emit(op::KILL, type::P, opnd(), opnd::p(p)); }
+	void killif(int p, int region, u32 offset);
 	void input(int dst, insel sel) { emit(op::INPUT, type::I32, opnd::i(dst), opnd(), opnd(), opnd(), sel); }
 	void call(int index, u64 param, const call_info &regs = call_info());
 
@@ -544,6 +556,11 @@ public:
 };
 
 std::unique_ptr<backend> make_c_backend();
+
+// C++ source for a block (pumlbeccg.cpp): one function, void fname(const ctx &, frame &),
+// with the C backend's semantics; cpp_prelude() goes once at the top of a file
+bool generate_cpp(const block &b, const std::string &fname, std::string &out, std::string &why);
+std::string cpp_prelude();
 std::unique_ptr<backend> make_arm64_backend();     // nullptr where unavailable
 bool arm64_backend_available();
 
