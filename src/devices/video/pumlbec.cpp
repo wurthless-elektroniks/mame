@@ -16,8 +16,10 @@
 
 #include "video/rgbutil.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 
 namespace puml {
@@ -81,6 +83,65 @@ inline void store_le(u8 *p, u32 bytes, u64 v)
 
 
 //**************************************************************************
+//  VECTOR LANES
+//**************************************************************************
+
+// lane n is the n-th 32-bit element of the register in memory order
+struct lanes { u32 v[4]; };
+
+inline lanes vget(const frame &f, int n) { lanes l; std::memcpy(l.v, f.v[n], 16); return l; }
+inline void vset(frame &f, int n, const lanes &l) { std::memcpy(f.v[n], l.v, 16); }
+inline float lane_f(u32 bits) { float v; std::memcpy(&v, &bits, 4); return v; }
+inline u32 lane_bits(float v) { u32 bits; std::memcpy(&bits, &v, 4); return bits; }
+
+// the second source of an I4 operation: a V register, or an immediate for every lane
+inline lanes vsrc_i4(const frame &f, const opnd &o)
+{
+	if (!o.is_imm())
+		return vget(f, o.index);
+	lanes l;
+	for (u32 &x : l.v)
+		x = u32(o.value);
+	return l;
+}
+
+// one I4 lane with the scalar I32 semantics of op
+inline u32 lane_i4(op o, u32 a, u32 b)
+{
+	switch (o)
+	{
+	case op::ADD: return a + b;
+	case op::SUB: return a - b;
+	case op::MUL: return a * b;
+	case op::AND: return a & b;
+	case op::OR:  return a | b;
+	case op::XOR: return a ^ b;
+	case op::SHL: return a << (b & 31);
+	case op::SHR: return a >> (b & 31);
+	case op::SAR: return u32(s32(a) >> (b & 31));
+	case op::MINU: return std::min(a, b);
+	case op::MAXU: return std::max(a, b);
+	case op::MINS: return u32(std::min(s32(a), s32(b)));
+	default: return u32(std::max(s32(a), s32(b)));
+	}
+}
+
+// one F4 lane with the scalar F32 semantics of op
+inline float lane_f4(op o, float a, float b)
+{
+	switch (o)
+	{
+	case op::FADD: return a + b;
+	case op::FSUB: return a - b;
+	case op::FMUL: return a * b;
+	case op::FDIV: return a / b;
+	case op::FMIN: return (b < a) ? b : a;
+	default: return (a < b) ? b : a;
+	}
+}
+
+
+//**************************************************************************
 //  INTERPRETER
 //**************************************************************************
 
@@ -128,12 +189,142 @@ private:
 		f.i[n] = (t == type::I64) ? v : u64(u32(v));
 	}
 
+	// the vector forms; false if i isn't one
+	static bool execute_vector(const inst &i, frame &f)
+	{
+		const type t = i.t;
+		const bool i4 = (t == type::I4);
+		switch (i.opcode)
+		{
+		case op::LDI:
+		{
+			lanes l;
+			for (int n = 0; n < 4; n++)
+				l.v[n] = i4 ? u32(s32(s16(u16(i.src[0].value >> (16 * n))))) : u32(i.src[0].value);
+			vset(f, i.dst.index, l);
+			return true;
+		}
+		case op::MOV:
+			vset(f, i.dst.index, vget(f, i.src[0].index));
+			return true;
+		case op::SEL:
+			vset(f, i.dst.index, vget(f, f.p[i.src[0].index] ? i.src[1].index : i.src[2].index));
+			return true;
+		case op::ADD: case op::SUB: case op::MUL: case op::AND: case op::OR: case op::XOR:
+		case op::SHL: case op::SHR: case op::SAR: case op::MINU: case op::MAXU: case op::MINS: case op::MAXS:
+		{
+			const lanes a = vget(f, i.src[0].index), b = vsrc_i4(f, i.src[1]);
+			lanes r;
+			for (int n = 0; n < 4; n++)
+				r.v[n] = lane_i4(i.opcode, a.v[n], b.v[n]);
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::FADD: case op::FSUB: case op::FMUL: case op::FDIV: case op::FMIN: case op::FMAX:
+		{
+			const lanes a = vget(f, i.src[0].index), b = vget(f, i.src[1].index);
+			lanes r;
+			for (int n = 0; n < 4; n++)
+				r.v[n] = lane_bits(lane_f4(i.opcode, lane_f(a.v[n]), lane_f(b.v[n])));
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::FCLAMP:
+		{
+			const lanes v = vget(f, i.src[0].index), lo = vget(f, i.src[1].index), hi = vget(f, i.src[2].index);
+			lanes r;
+			for (int n = 0; n < 4; n++)
+			{
+				const float x = lane_f(v.v[n]), l = lane_f(lo.v[n]), h = lane_f(hi.v[n]);
+				r.v[n] = lane_bits((x < l) ? l : (h < x) ? h : x);
+			}
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::FABS: case op::FNEG: case op::FSQRT:
+		{
+			lanes r = vget(f, i.src[0].index);
+			for (u32 &x : r.v)
+				x = lane_bits((i.opcode == op::FABS) ? std::fabs(lane_f(x)) : (i.opcode == op::FNEG) ? -lane_f(x) : std::sqrt(lane_f(x)));
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::FTOI:
+		{
+			lanes r = vget(f, i.src[0].index);
+			for (u32 &x : r.v)
+				x = u32(float_to_int(double(lane_f(x)), i.cond));
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::ITOF:
+		{
+			lanes r = vget(f, i.src[0].index);
+			for (u32 &x : r.v)
+				x = lane_bits(int_to_float<float>(x, i.cond));
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::VSPLAT:
+		{
+			u32 v;
+			if (i.src[0].kind == okind::VREG)
+				v = vget(f, i.src[0].index).v[i.cond & 3];
+			else
+				v = i4 ? u32(f.i[i.src[0].index]) : u32(f.f[i.src[0].index]);
+			lanes r;
+			for (u32 &x : r.v)
+				x = v;
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::VEXTRACT:
+		{
+			const u32 v = vget(f, i.src[0].index).v[i.cond & 3];
+			if (i4)
+				f.i[i.dst.index] = v;
+			else
+				f.f[i.dst.index] = v;       // f32 in the low four bytes, as F32 operations write it
+			return true;
+		}
+		case op::VINSERT:
+		{
+			lanes r = vget(f, i.dst.index);
+			r.v[i.cond & 3] = i4 ? u32(f.i[i.src[0].index]) : u32(f.f[i.src[0].index]);
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::CUNPACK:
+		{
+			const u32 v = u32(f.i[i.src[0].index]);
+			lanes r;
+			for (int n = 0; n < 4; n++)
+				r.v[n] = (v >> (24 - 8 * n)) & 0xff;
+			vset(f, i.dst.index, r);
+			return true;
+		}
+		case op::CPACK:
+		{
+			const lanes l = vget(f, i.src[0].index);
+			f.i[i.dst.index] = ((l.v[0] & 0xff) << 24) | ((l.v[1] & 0xff) << 16) | ((l.v[2] & 0xff) << 8) | (l.v[3] & 0xff);
+			return true;
+		}
+		default:
+			return false;
+		}
+	}
+
 	void execute(const ctx &c, frame &f, u32 pc, u32 end) const
 	{
 		while (pc < end)
 		{
 			const inst &i = m_code[pc];
 			const type t = i.t;
+			if (((t == type::I4) || (t == type::F4)) && execute_vector(i, f))
+			{
+				pc++;
+				continue;
+			}
 			const bool dbl = (t == type::F64);
 			auto fa = [&] (int n) { return dbl ? f.fd(i.src[n].index) : double(f.fs(i.src[n].index)); };
 			auto fs = [&] (int n) { return f.fs(i.src[n].index); };

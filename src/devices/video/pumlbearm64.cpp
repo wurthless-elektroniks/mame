@@ -14,16 +14,21 @@
         x24             frame pointer
         x25             context pointer
         w26             current X
-        x3-x6           region 0-3 base pointers, w7 the region 0 mask
+        x3-x6           base pointers of the four regions the block uses
+                        most (pixel-loop accesses count most), w7 the mask
+                        of the masked region it indexes most
         x9-x12, x16     scratch (x16 also holds helper addresses)
         v16-v19         scratch
         x0-x2, x8, x13-x15, x17     eight more I registers (caller-saved)
-        v0-v7, v20-v31              twenty more F registers (caller-saved)
+        v0-v7, v20-v31              twenty more F registers (caller-saved),
+                                    less the ones given to V registers
+        v24-v31         up to eight V registers, the most used first, when
+                        the block uses any (caller-saved, all 128 bits)
     The rest live in the frame.  A helper call spills the mapped registers
-    the helper reads and the caller-saved ones the block uses, and reloads
-    the ones it writes, those caller-saved ones and the region pointers.
-    The frame holds every register when the block returns, as with the C
-    backend.
+    the helper reads, the caller-saved ones the block uses and the mapped V
+    registers, and reloads the ones it writes, those caller-saved ones, the
+    V registers and the region pointers.  The frame holds every register
+    when the block returns, as with the C backend.
 
 ***************************************************************************/
 
@@ -61,6 +66,9 @@ constexpr u32 CALLER_F[] = { 0, 1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 25, 26,
 
 constexpr u32 frame_i(int n) { return u32(offsetof(frame, i) + 8 * n); }
 constexpr u32 frame_f(int n) { return u32(offsetof(frame, f) + 8 * n); }
+constexpr u32 frame_v(int n) { return u32(offsetof(frame, v) + 16 * n); }
+constexpr int MAX_VMAP = 8;         // V registers that get host registers, taken from the end of CALLER_F
+static_assert((offsetof(frame, v) % 16) == 0, "V registers must be 16-byte aligned in the frame");
 constexpr u32 frame_p(int n) { return u32(offsetof(frame, p) + n); }
 constexpr u32 frame_x() { return u32(offsetof(frame, x)); }
 constexpr u32 ctx_base(int n) { return u32(offsetof(ctx, base) + sizeof(u8 *) * n); }
@@ -118,23 +126,31 @@ private:
 	a64::Vec fsrc(const opnd &o, bool w64, u32 scratch);
 	a64::Vec fdst(const opnd &o, bool w64, u32 scratch) { return native_f(o.index) ? fp(m_fmap[o.index], w64) : fp(scratch, w64); }
 	void fwrite(const opnd &o, const a64::Vec &r) { if (!native_f(o.index)) a.str(r, a64::Mem(REG_FRAME, frame_f(o.index))); }
+	bool native_v(int n) const { return m_vmap[n] >= 0; }
+	a64::Vec vsrc(const opnd &o, u32 scratch);
+	a64::Vec vdst(const opnd &o, u32 scratch) { return a64::v(native_v(o.index) ? u32(m_vmap[o.index]) : scratch); }
+	void vwrite(const opnd &o, const a64::Vec &r) { if (!native_v(o.index)) a.str(a64::q(r.id()), a64::Mem(REG_FRAME, frame_v(o.index))); }
 
 	// predicates are bits of w27
 	void pload(const opnd &o, const a64::Gp &w) { a.ubfx(w.w(), REG_PRED, o.index, 1); }
 	void pstore(const opnd &o, const a64::Gp &w) { a.bfi(REG_PRED, w.w(), o.index, 1); }
 	void ptest(const opnd &o) { a.tst(REG_PRED, u64(1) << o.index); }
 
-	void spill(u32 imask, u32 fmask);
-	void reload(u32 imask, u32 fmask);
+	void spill(u32 imask, u32 fmask, u32 vmask);
+	void reload(u32 imask, u32 fmask, u32 vmask);
 	void load_regions();
 
 	void emit(const inst &i);
 	void emit_memory(const inst &i);
+	bool emit_vector(const inst &i);
 
 	a64::Assembler &a;
 	const block &m_block;
-	int m_imap[REG_I], m_fmap[REG_F];
+	int m_imap[REG_I], m_fmap[REG_F], m_vmap[REG_V];
 	u32 m_save_i, m_save_f;             // mapped to caller-saved registers and used
+	u32 m_save_v;                       // mapped V registers (all caller-saved)
+	int m_rslot[MAX_REGIONS];           // x3-x6 slot holding a region's base, or -1
+	int m_mask_region;                  // region whose mask is in w7, or -1
 	std::vector<if_labels> m_ifs;
 	Label m_next;
 };
@@ -145,7 +161,8 @@ emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
 	// The static map is per block: the most-used PUML registers get host
 	// registers, callee-saved first, so a generator's numbering doesn't matter.
 	// Uses in the pixel loop count far more than those in the span prologue.
-	u32 use_i[REG_I] = { }, use_f[REG_F] = { };
+	u32 use_i[REG_I] = { }, use_f[REG_F] = { }, use_v[REG_V] = { };
+	u32 use_r[MAX_REGIONS] = { }, use_m[MAX_REGIONS] = { };
 	bool in_loop = false;
 	for (const inst &i : b.code)
 	{
@@ -157,11 +174,46 @@ emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
 				use_i[o.index] += weight;
 			else if (o.kind == okind::FREG)
 				use_f[o.index] += weight;
+			else if (o.kind == okind::VREG)
+				use_v[o.index] += weight;
 		};
 		note(i.dst);
 		for (const opnd &o : i.src)
 			note(o);
+		if ((i.opcode == op::LD) || (i.opcode == op::ST))
+		{
+			use_r[i.region] += weight;
+			if (!i.src[0].is_none())
+				use_m[i.region] += weight;
+		}
 	}
+
+	// the four most used regions keep their bases in x3-x6, and the masked
+	// region indexed most keeps its mask in w7
+	for (int r = 0; r < MAX_REGIONS; r++)
+		m_rslot[r] = -1;
+	{
+		std::vector<int> order;
+		for (int r = 0; r < MAX_REGIONS; r++)
+			if (b.regions[r].size && use_r[r])
+				order.push_back(r);
+		std::stable_sort(order.begin(), order.end(), [&use_r] (int x, int y) { return use_r[x] > use_r[y]; });
+		for (size_t n = 0; (n < order.size()) && (n < 4); n++)
+			m_rslot[order[n]] = int(n);
+	}
+	m_mask_region = -1;
+	for (int r = 0; r < MAX_REGIONS; r++)
+		if (use_m[r] && ((m_mask_region < 0) || (use_m[r] > use_m[m_mask_region])))
+			m_mask_region = r;
+
+	// V registers take host registers from the end of the caller-saved F
+	// list, as many as the block uses (up to MAX_VMAP); F keeps the rest
+	int vcount = 0;
+	for (int n = 0; n < REG_V; n++)
+		if (use_v[n])
+			vcount++;
+	vcount = std::min(vcount, MAX_VMAP);
+	const size_t ncaller_f = std::size(CALLER_F) - vcount;
 	auto assign = [] (const u32 *use, int count, int *map, const u32 *callee, size_t ncallee, const u32 *caller, size_t ncaller) {
 		std::vector<int> order;
 		for (int n = 0; n < count; n++)
@@ -184,7 +236,12 @@ emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
 		}
 	};
 	assign(use_i, REG_I, m_imap, CALLEE_I, std::size(CALLEE_I), CALLER_I, std::size(CALLER_I));
-	assign(use_f, REG_F, m_fmap, CALLEE_F, std::size(CALLEE_F), CALLER_F, std::size(CALLER_F));
+	assign(use_f, REG_F, m_fmap, CALLEE_F, std::size(CALLEE_F), CALLER_F, ncaller_f);
+	assign(use_v, REG_V, m_vmap, CALLER_F + ncaller_f, vcount, nullptr, 0);
+	m_save_v = 0;
+	for (int n = 0; n < REG_V; n++)
+		if (m_vmap[n] >= 0)
+			m_save_v |= 1U << n;
 
 	// caller-saved registers the block uses, which helper calls must preserve
 	m_save_i = m_save_f = 0;
@@ -247,7 +304,15 @@ a64::Vec emitter::fsrc(const opnd &o, bool w64, u32 scratch)
 	return r;
 }
 
-void emitter::spill(u32 imask, u32 fmask)
+a64::Vec emitter::vsrc(const opnd &o, u32 scratch)
+{
+	if (native_v(o.index))
+		return a64::v(m_vmap[o.index]);
+	a.ldr(a64::q(scratch), a64::Mem(REG_FRAME, frame_v(o.index)));
+	return a64::v(scratch);
+}
+
+void emitter::spill(u32 imask, u32 fmask, u32 vmask)
 {
 	for (int n = 0; n < REG_I; n++)
 		if (native_i(n) && BIT(imask, n))
@@ -255,9 +320,12 @@ void emitter::spill(u32 imask, u32 fmask)
 	for (int n = 0; n < REG_F; n++)
 		if (native_f(n) && BIT(fmask, n))
 			a.str(a64::d(m_fmap[n]), a64::Mem(REG_FRAME, frame_f(n)));
+	for (int n = 0; n < REG_V; n++)
+		if (native_v(n) && BIT(vmask, n))
+			a.str(a64::q(m_vmap[n]), a64::Mem(REG_FRAME, frame_v(n)));
 }
 
-void emitter::reload(u32 imask, u32 fmask)
+void emitter::reload(u32 imask, u32 fmask, u32 vmask)
 {
 	for (int n = 0; n < REG_I; n++)
 		if (native_i(n) && BIT(imask, n))
@@ -265,15 +333,18 @@ void emitter::reload(u32 imask, u32 fmask)
 	for (int n = 0; n < REG_F; n++)
 		if (native_f(n) && BIT(fmask, n))
 			a.ldr(a64::d(m_fmap[n]), a64::Mem(REG_FRAME, frame_f(n)));
+	for (int n = 0; n < REG_V; n++)
+		if (native_v(n) && BIT(vmask, n))
+			a.ldr(a64::q(m_vmap[n]), a64::Mem(REG_FRAME, frame_v(n)));
 }
 
 void emitter::load_regions()
 {
-	for (int r = 0; r < 4; r++)
-		if (m_block.regions[r].size)
-			a.ldr(a64::x(REG_BASE0 + r), a64::Mem(REG_CTX, ctx_base(r)));
-	if (m_block.regions[0].size)
-		a.ldr(REG_MASK0, a64::Mem(REG_CTX, ctx_mask(0)));
+	for (int r = 0; r < MAX_REGIONS; r++)
+		if (m_rslot[r] >= 0)
+			a.ldr(a64::x(REG_BASE0 + m_rslot[r]), a64::Mem(REG_CTX, ctx_base(r)));
+	if (m_mask_region >= 0)
+		a.ldr(REG_MASK0, a64::Mem(REG_CTX, ctx_mask(m_mask_region)));
 }
 
 void emitter::generate()
@@ -289,7 +360,7 @@ void emitter::generate()
 	a.mov(a64::x29, a64::sp);
 	a.mov(REG_CTX, a64::x0);
 	a.mov(REG_FRAME, a64::x1);
-	reload(~0U, ~0U);
+	reload(~0U, ~0U, ~0U);
 	load_regions();
 	a.movz(REG_PRED, 0);
 	for (int n = 0; n < REG_P; n++)
@@ -322,7 +393,7 @@ void emitter::generate()
 
 	// epilogue: the frame gets every register
 	a.bind(done);
-	spill(~0U, ~0U);
+	spill(~0U, ~0U, ~0U);
 	for (int r = 0; r < REG_P; r++)
 	{
 		a.ubfx(a64::w9, REG_PRED, r, 1);
@@ -344,10 +415,10 @@ void emitter::emit_memory(const inst &i)
 	const u32 bytes = (i.t == type::F32) ? 4 : (i.t == type::F64) ? 8 :
 			((i.cond == SZ_U8) || (i.cond == SZ_S8)) ? 1 : ((i.cond == SZ_U16) || (i.cond == SZ_S16)) ? 2 : (i.cond == SZ_U32) ? 4 : 8;
 
-	// region base: pinned for regions 0-3
+	// region base: pinned for the four most used regions
 	a64::Gp base = a64::x11;
-	if (i.region < 4)
-		base = a64::x(REG_BASE0 + i.region);
+	if (m_rslot[i.region] >= 0)
+		base = a64::x(REG_BASE0 + m_rslot[i.region]);
 	else
 		a.ldr(base, a64::Mem(REG_CTX, ctx_base(i.region)));
 
@@ -363,7 +434,7 @@ void emitter::emit_memory(const inst &i)
 			a.add(a64::w9, r, a64::w10);
 			addr = a64::w9;
 		}
-		if (i.region == 0)
+		if (i.region == m_mask_region)
 			a.and_(a64::w9, addr, REG_MASK0);
 		else
 		{
@@ -454,6 +525,8 @@ void emitter::emit(const inst &i)
 {
 	const type t = i.t;
 	const bool w64 = wide(t);
+	if (((t == type::I4) || (t == type::F4)) && emit_vector(i))
+		return;
 
 	switch (i.opcode)
 	{
@@ -505,14 +578,14 @@ void emitter::emit(const inst &i)
 		const call_info &ci = m_block.calls[i.src[2].value];
 		if (a.logger())
 			a.comment(("call " + h.name).c_str());
-		spill(ci.read_i | m_save_i, ci.read_f | m_save_f);
+		spill(ci.read_i | m_save_i, ci.read_f | m_save_f, m_save_v);
 		a.str(REG_X, a64::Mem(REG_FRAME, frame_x()));
 		a.mov(a64::x0, REG_CTX);
 		a.mov(a64::x1, REG_FRAME);
 		load_imm(a64::x2, i.src[1].value);
 		load_imm(a64::x16, u64(uintptr_t(h.fn)));
 		a.blr(a64::x16);
-		reload(ci.write_i | m_save_i, ci.write_f | m_save_f);
+		reload(ci.write_i | m_save_i, ci.write_f | m_save_f, m_save_v);
 		load_regions();
 		break;
 	}
@@ -829,6 +902,249 @@ void emitter::emit(const inst &i)
 
 	default:
 		break;      // refused before emission
+	}
+}
+
+
+// the vector forms (see puml.h); scratch: v16, v17 sources, v18 result, v19 temporary
+bool emitter::emit_vector(const inst &i)
+{
+	const bool i4 = (i.t == type::I4);
+	const a64::Vec t19 = a64::v19;
+	switch (i.opcode)
+	{
+	case op::LDI:
+	{
+		const a64::Vec d = vdst(i.dst, 18);
+		const u64 imm = i.src[0].value;
+		u32 lane[4];
+		for (int n = 0; n < 4; n++)
+			lane[n] = i4 ? u32(s32(s16(u16(imm >> (16 * n))))) : u32(imm);
+		if ((lane[0] == lane[1]) && (lane[0] == lane[2]) && (lane[0] == lane[3]))
+		{
+			load_imm(a64::w9, lane[0]);
+			a.dup(d.s4(), a64::w9);
+		}
+		else
+			for (int n = 0; n < 4; n++)
+			{
+				load_imm(a64::w9, lane[n]);
+				a.ins(d.s(n), a64::w9);
+			}
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::MOV:
+	{
+		const a64::Vec s = vsrc(i.src[0], 16), d = vdst(i.dst, 18);
+		if (s.id() != d.id())
+			a.mov(d.b16(), s.b16());
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::SEL:
+	{
+		// mask = -(predicate bit), then BSL
+		const a64::Vec x = vsrc(i.src[1], 16), y = vsrc(i.src[2], 17);
+		pload(i.src[0], a64::w9);
+		a.neg(a64::w9, a64::w9);
+		a.dup(t19.s4(), a64::w9);
+		a.bsl(t19.b16(), x.b16(), y.b16());
+		const a64::Vec d = vdst(i.dst, 18);
+		a.mov(d.b16(), t19.b16());
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::ADD: case op::SUB: case op::MUL: case op::AND: case op::OR: case op::XOR:
+	case op::SHL: case op::SHR: case op::SAR: case op::MINU: case op::MAXU: case op::MINS: case op::MAXS:
+	{
+		if (!i4)
+			return false;
+		const a64::Vec x = vsrc(i.src[0], 16), d = vdst(i.dst, 18);
+		const bool shift = (i.opcode == op::SHL) || (i.opcode == op::SHR) || (i.opcode == op::SAR);
+		if (shift && i.src[1].is_imm())
+		{
+			const unsigned sh = unsigned(i.src[1].value) & 31;
+			if (!sh)
+			{
+				if (x.id() != d.id())
+					a.mov(d.b16(), x.b16());
+			}
+			else if (i.opcode == op::SHL)
+				a.shl(d.s4(), x.s4(), sh);
+			else if (i.opcode == op::SHR)
+				a.ushr(d.s4(), x.s4(), sh);
+			else
+				a.sshr(d.s4(), x.s4(), sh);
+			vwrite(i.dst, d);
+			return true;
+		}
+		a64::Vec y = a64::v17;
+		if (i.src[1].is_imm())
+		{
+			load_imm(a64::w9, u32(i.src[1].value));
+			a.dup(y.s4(), a64::w9);
+		}
+		else
+			y = vsrc(i.src[1], 17);
+		if (shift)
+		{
+			// per-lane counts masked to 31; right shifts are left shifts by minus the count
+			a.movz(a64::w9, 31);
+			a.dup(t19.s4(), a64::w9);
+			a.and_(t19.b16(), y.b16(), t19.b16());
+			if (i.opcode != op::SHL)
+				a.neg(t19.s4(), t19.s4());
+			if (i.opcode == op::SAR)
+				a.sshl(d.s4(), x.s4(), t19.s4());
+			else
+				a.ushl(d.s4(), x.s4(), t19.s4());
+			vwrite(i.dst, d);
+			return true;
+		}
+		switch (i.opcode)
+		{
+		case op::ADD: a.add(d.s4(), x.s4(), y.s4()); break;
+		case op::SUB: a.sub(d.s4(), x.s4(), y.s4()); break;
+		case op::MUL: a.mul(d.s4(), x.s4(), y.s4()); break;
+		case op::AND: a.and_(d.b16(), x.b16(), y.b16()); break;
+		case op::OR: a.orr(d.b16(), x.b16(), y.b16()); break;
+		case op::XOR: a.eor(d.b16(), x.b16(), y.b16()); break;
+		case op::MINU: a.umin(d.s4(), x.s4(), y.s4()); break;
+		case op::MAXU: a.umax(d.s4(), x.s4(), y.s4()); break;
+		case op::MINS: a.smin(d.s4(), x.s4(), y.s4()); break;
+		default: a.smax(d.s4(), x.s4(), y.s4()); break;
+		}
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::FADD: case op::FSUB: case op::FMUL: case op::FDIV: case op::FMIN: case op::FMAX:
+	{
+		const a64::Vec x = vsrc(i.src[0], 16), y = vsrc(i.src[1], 17), d = vdst(i.dst, 18);
+		switch (i.opcode)
+		{
+		case op::FADD: a.fadd(d.s4(), x.s4(), y.s4()); break;
+		case op::FSUB: a.fsub(d.s4(), x.s4(), y.s4()); break;
+		case op::FMUL: a.fmul(d.s4(), x.s4(), y.s4()); break;
+		case op::FDIV: a.fdiv(d.s4(), x.s4(), y.s4()); break;
+		case op::FMIN:      // (b < a) ? b : a, lane by lane (a > b is false for NaN)
+			a.fcmgt(t19.s4(), x.s4(), y.s4());
+			a.bsl(t19.b16(), y.b16(), x.b16());
+			a.mov(d.b16(), t19.b16());
+			break;
+		default:            // (a < b) ? b : a
+			a.fcmgt(t19.s4(), y.s4(), x.s4());
+			a.bsl(t19.b16(), y.b16(), x.b16());
+			a.mov(d.b16(), t19.b16());
+			break;
+		}
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::FCLAMP:
+	{
+		// t = (hi < v) ? hi : v, then (v < lo) ? lo : t
+		const a64::Vec v = vsrc(i.src[0], 16), lo = vsrc(i.src[1], 17), hi = vsrc(i.src[2], 18);
+		a.fcmgt(t19.s4(), v.s4(), hi.s4());
+		a.bsl(t19.b16(), hi.b16(), v.b16());
+		a.fcmgt(a64::v18.s4(), lo.s4(), v.s4());      // hi is no longer needed
+		a.bsl(a64::v18.b16(), lo.b16(), t19.b16());
+		const a64::Vec d = vdst(i.dst, 18);
+		if (d.id() != 18)
+			a.mov(d.b16(), a64::v18.b16());
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::FABS: case op::FNEG: case op::FSQRT:
+	{
+		const a64::Vec x = vsrc(i.src[0], 16), d = vdst(i.dst, 18);
+		if (i.opcode == op::FABS) a.fabs(d.s4(), x.s4());
+		else if (i.opcode == op::FNEG) a.fneg(d.s4(), x.s4());
+		else a.fsqrt(d.s4(), x.s4());
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::FTOI: case op::ITOF:
+	{
+		// vector conversions saturate and give 0 for NaN, as the scalar ones do
+		const a64::Vec x = vsrc(i.src[0], 16), d = vdst(i.dst, 18);
+		const bool sgn = (i.cond == CV_S32);
+		if (i.opcode == op::FTOI)
+		{
+			if (sgn) a.fcvtzs(d.s4(), x.s4()); else a.fcvtzu(d.s4(), x.s4());
+		}
+		else
+		{
+			if (sgn) a.scvtf(d.s4(), x.s4()); else a.ucvtf(d.s4(), x.s4());
+		}
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::VSPLAT:
+	{
+		const a64::Vec d = vdst(i.dst, 18);
+		if (i.src[0].kind == okind::VREG)
+			a.dup(d.s4(), vsrc(i.src[0], 16).s(i.cond & 3));
+		else if (i4)
+			a.dup(d.s4(), isrc(i.src[0], false, 9));
+		else
+			a.dup(d.s4(), a64::v(fsrc(i.src[0], false, 16).id()).s(0));
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::VEXTRACT:
+	{
+		const a64::Vec x = vsrc(i.src[0], 16);
+		if (i4)
+		{
+			const a64::Gp d = idst(i.dst, false, 11);
+			a.umov(d, x.s(i.cond & 3));
+			iwrite(i.dst, d);
+		}
+		else
+		{
+			// through a GP register, so the upper half of the F register is zero as in the C backend
+			a.umov(a64::w9, x.s(i.cond & 3));
+			const a64::Vec d = fdst(i.dst, false, 18);
+			a.fmov(d, a64::w9);
+			fwrite(i.dst, d);
+		}
+		return true;
+	}
+	case op::VINSERT:
+	{
+		const a64::Vec d = vsrc(i.dst, 18);         // read, modify, write
+		if (i4)
+			a.ins(d.s(i.cond & 3), isrc(i.src[0], false, 9));
+		else
+			a.ins(d.s(i.cond & 3), a64::v(fsrc(i.src[0], false, 16).id()).s(0));
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::CUNPACK:
+	{
+		// byte-reverse so A is the lowest byte, then widen bytes to lanes
+		const a64::Vec d = vdst(i.dst, 18);
+		a.rev(a64::w10, isrc(i.src[0], false, 9));
+		a.fmov(a64::s(d.id()), a64::w10);
+		a.uxtl(d.h8(), d.b8());
+		a.uxtl(d.s4(), d.h4());
+		vwrite(i.dst, d);
+		return true;
+	}
+	case op::CPACK:
+	{
+		const a64::Vec x = vsrc(i.src[0], 16);
+		a.xtn(t19.h4(), x.s4());
+		a.xtn(t19.b8(), t19.h8());
+		a.umov(a64::w10, t19.s(0));
+		const a64::Gp d = idst(i.dst, false, 11);
+		a.rev(d, a64::w10);
+		iwrite(i.dst, d);
+		return true;
+	}
+	default:
+		return false;
 	}
 }
 

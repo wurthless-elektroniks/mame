@@ -16,6 +16,12 @@
       - instructions before PIXEL run once per span (the span prologue)
       - instructions after PIXEL run once per pixel, left to right
       - KILL p abandons the current pixel and moves on to the next one
+      - the frame keeps its registers from one pixel to the next, so state
+        that has to advance on every pixel (accumulated iterators, rotating
+        patterns) must be advanced before the pixel's first KILL; anything
+        that can be derived from the pixel's position should be (see the
+        Voodoo client, which advances its texture accumulators first and
+        recomputes its integer iterators from x - x0)
       - stores are only allowed after ORDER, which marks the start of the
         per-pixel ordered (side effect) region
       - registers live in a puml::frame; a backend may keep some of them
@@ -27,6 +33,27 @@
     double operations, FMIN/FMAX with C++ std::min/std::max NaN and zero
     behaviour, saturating float to integer conversion with NaN giving 0,
     and shift counts masked to the operand width.
+
+    Vectors: a V register holds four 32-bit lanes, lane n being the n-th
+    32-bit element of the register in memory order.  Type I4 treats them
+    as four I32 values (rgbaint_t's shape: colour clients put A, R, G, B
+    in lanes 0-3) and type F4 as four F32 values.  The scalar operations
+    take vector forms lane by lane, with exactly the scalar semantics:
+      - I4: MOV, LDI, SEL, ADD, SUB, MUL, AND, OR, XOR, SHL, SHR, SAR,
+        MINU, MAXU, MINS, MAXS.  The second source is a V register (lane
+        by lane; shift counts masked to 31 per lane) or an immediate that
+        applies to every lane.  LDI's immediate is four s16 lanes, lane n
+        in bits 16n-16n+15, each sign-extended to 32 bits.
+      - F4: MOV, LDI (one f32 for every lane), SEL, FADD, FSUB, FMUL, FDIV,
+        FMIN, FMAX, FCLAMP, FABS, FNEG, FSQRT.
+      - FTOI.f4 (F4 to I4) and ITOF.f4 (I4 to F4), with CV_S32 or CV_U32.
+      - SEL picks a whole vector with a scalar predicate.
+    Lane movement: VSPLAT copies a scalar (an I register for I4, an F
+    register for F4) or one lane of a vector (the cond field) to every
+    lane; VEXTRACT copies lane cond to a scalar; VINSERT replaces lane
+    cond of its destination with a scalar and keeps the other lanes.
+    CUNPACK spreads an ARGB8888 I32 over the lanes of an I4 (A, R, G, B,
+    each 0-255) and CPACK packs the low 8 bits of each lane back.
 
 ***************************************************************************/
 
@@ -55,9 +82,9 @@ namespace puml {
 // generous register file costs only frame space; generators stay simple.
 constexpr int REG_I = 32;           // integer registers I0-I31 (32 or 64 bits)
 constexpr int REG_F = 32;           // scalar float registers F0-F31 (f32 or f64)
-constexpr int REG_V = 16;           // vector registers V0-V15 (c4/f4, reserved)
+constexpr int REG_V = 16;           // vector registers V0-V15 (four 32-bit lanes: I4 or F4)
 constexpr int REG_P = 16;           // predicate registers P0-P15
-constexpr int MAX_REGIONS = 8;      // memory regions per block
+constexpr int MAX_REGIONS = 16;     // memory regions per block
 constexpr int MAX_HELPERS = 16;     // C helpers per block
 
 
@@ -71,7 +98,8 @@ enum class type : u8
 	F32, F64,       // IEEE floats
 	P,              // predicate
 	C4,             // four u8 channels (reserved: packed colour ops)
-	F4,             // four f32 channels (reserved: vector colour ops)
+	F4,             // four f32 lanes in a V register
+	I4,             // four 32-bit integer lanes in a V register
 	NONE
 };
 
@@ -162,8 +190,8 @@ enum insel : u8
 	X(FTOI,     1, 1, 1, 1) \
 	X(ITOF,     1, 1, 1, 1) \
 	X(FCVT,     1, 1, 1, 1) \
-	X(FRCP,     1, 1, 0, 0)  /* reserved: table reciprocal (Voodoo, N64 RDP) */ \
-	X(FLOG2,    1, 1, 0, 0)  /* reserved: table log2 for LOD (Voodoo, Model 2) */ \
+	X(FRCP,     1, 1, 0, 0)  /* reserved: table reciprocal */ \
+	X(FLOG2,    1, 1, 0, 0)  /* reserved: table log2 for LOD (Model 2; Voodoo's fast_log2 is expanded from BITCAST, shifts and a table region) */ \
 	X(FEXP2,    1, 1, 0, 0)  /* reserved: fog curves (NV2A, Flipper) */ \
 	/* predicates */ \
 	X(PAND,     2, 1, 1, 1) \
@@ -174,24 +202,23 @@ enum insel : u8
 	X(LD,       2, 1, 1, 1) \
 	X(ST,       3, 0, 1, 1) \
 	X(STM,      3, 0, 0, 0)  /* reserved: masked store (write masks, PowerVR tile buffers) */ \
-	/* packed colour (reserved for the integer-colour families: Voodoo, N64, Saturn, Model 2/3) */ \
-	X(CUNPACK,  1, 1, 0, 0) \
-	X(CPACK,    1, 1, 0, 0) \
+	/* vector lanes (see the header comment) */ \
+	X(VSPLAT,   1, 1, 1, 1) \
+	X(VEXTRACT, 1, 1, 1, 1) \
+	X(VINSERT,  1, 1, 1, 1) \
+	X(CUNPACK,  1, 1, 1, 1)  /* I32 ARGB8888 -> I4 lanes A, R, G, B */ \
+	X(CPACK,    1, 1, 1, 1)  /* I4 lanes -> I32 ARGB8888, low 8 bits of each lane */ \
+	/* packed colour in one I32 (reserved for C4) */ \
 	X(CMUL8,    2, 1, 0, 0) \
 	X(CLERP8,   3, 1, 0, 0) \
 	X(CADDS,    2, 1, 0, 0) \
 	X(CSUBS,    2, 1, 0, 0) \
 	X(CMIN,     2, 1, 0, 0) \
 	X(CMAX,     2, 1, 0, 0) \
-	X(CBILERP,  3, 1, 1, 1)  /* bilinear: four ARGB8888 colours in Ia..Ia+3, u8 weights in Ib, Ic; exactly rgbaint_t::bilinear_filter */ \
+	X(CBILERP,  3, 1, 1, 1)  /* bilinear: four ARGB8888 colours in Ia..Ia+3, u8 weights in Ib, Ic; exactly rgbaint_t::bilinear_filter. Shared: Rage 128 (sample_level) and Voodoo 1/2 (fetch_texel's bilinear_filter_rgbaint, whose unsaturated lanes never exceed 255 and so equal these bytes) */ \
 	X(DITHER,   2, 1, 0, 0)  /* reserved: 4x4 ordered dither (Voodoo, Saturn, N64) */ \
-	/* vector float (reserved for the float-colour families: NV2A, Flipper, PS2 GS) */ \
-	X(F4ADD,    2, 1, 0, 0) \
-	X(F4MUL,    2, 1, 0, 0) \
-	X(F4DOT3,   2, 1, 0, 0) \
+	X(F4DOT3,   2, 1, 0, 0)  /* reserved: F4 dot products (NV2A, Flipper, PS2 GS) */ \
 	X(F4DOT4,   2, 1, 0, 0) \
-	X(F4SPLAT,  1, 1, 0, 0) \
-	X(F4EXTRACT,1, 1, 0, 0) \
 	/* texturing (reserved; Rage 128 calls its existing sampler through CALL) */ \
 	X(TFETCH,   3, 1, 0, 0) \
 	X(TBILERP,  3, 1, 0, 0) \
@@ -352,13 +379,14 @@ public:
 	builder(block &b) : m_block(b) { }
 
 	// registers
-	struct regmark { int i, f, p; };
+	struct regmark { int i, f, p, v; };
 	int alloc_i();
 	int alloc_f();
 	int alloc_p();
-	regmark mark() const { return regmark{ m_next_i, m_next_f, m_next_p }; }
-	regmark peak() const { return regmark{ m_peak_i, m_peak_f, m_peak_p }; }     // high-water marks
-	void release(const regmark &m) { m_next_i = m.i; m_next_f = m.f; m_next_p = m.p; }
+	int alloc_v();
+	regmark mark() const { return regmark{ m_next_i, m_next_f, m_next_p, m_next_v }; }
+	regmark peak() const { return regmark{ m_peak_i, m_peak_f, m_peak_p, m_peak_v }; }     // high-water marks
+	void release(const regmark &m) { m_next_i = m.i; m_next_f = m.f; m_next_p = m.p; m_next_v = m.v; }
 	bool overflow() const { return m_overflow; }
 
 	// declarations
@@ -402,6 +430,26 @@ public:
 	void itof(int dst, int src, conv c, type to = type::F32) { emit(op::ITOF, to, opnd::f(dst), opnd::i(src), opnd(), opnd(), c); }
 	void fcvt(int dst, int src, type to) { emit(op::FCVT, to, opnd::f(dst), opnd::f(src)); }
 
+	// vectors (t is I4 or F4; b may be a V register or, for I4, an immediate for every lane)
+	void vldi(int dst, s16 l0, s16 l1, s16 l2, s16 l3);
+	void vldi(int dst, s16 all) { vldi(dst, all, all, all, all); }
+	void vfldi(int dst, float v);
+	void vmov(int dst, int src, type t = type::I4) { emit(op::MOV, t, opnd::v(dst), opnd::v(src)); }
+	void vop(op o, int dst, int a, opnd b, type t = type::I4) { emit(o, t, opnd::v(dst), opnd::v(a), b); }
+	void vop1(op o, int dst, int a, type t = type::F4) { emit(o, t, opnd::v(dst), opnd::v(a)); }
+	void vsel(int dst, int p, int a, int b, type t = type::I4) { emit(op::SEL, t, opnd::v(dst), opnd::p(p), opnd::v(a), opnd::v(b)); }
+	void vsplat(int dst, int ireg) { emit(op::VSPLAT, type::I4, opnd::v(dst), opnd::i(ireg)); }
+	void vfsplat(int dst, int freg) { emit(op::VSPLAT, type::F4, opnd::v(dst), opnd::f(freg)); }
+	void vsplat_lane(int dst, int src, int lane, type t = type::I4) { emit(op::VSPLAT, t, opnd::v(dst), opnd::v(src), opnd(), opnd(), u8(lane)); }
+	void vextract(int ireg, int src, int lane) { emit(op::VEXTRACT, type::I4, opnd::i(ireg), opnd::v(src), opnd(), opnd(), u8(lane)); }
+	void vfextract(int freg, int src, int lane) { emit(op::VEXTRACT, type::F4, opnd::f(freg), opnd::v(src), opnd(), opnd(), u8(lane)); }
+	void vinsert(int dst, int lane, int ireg) { emit(op::VINSERT, type::I4, opnd::v(dst), opnd::i(ireg), opnd(), opnd(), u8(lane)); }
+	void vfinsert(int dst, int lane, int freg) { emit(op::VINSERT, type::F4, opnd::v(dst), opnd::f(freg), opnd(), opnd(), u8(lane)); }
+	void cunpack(int dst, int ireg) { emit(op::CUNPACK, type::I4, opnd::v(dst), opnd::i(ireg)); }
+	void cpack(int ireg, int src) { emit(op::CPACK, type::I4, opnd::i(ireg), opnd::v(src)); }
+	void vftoi(int dst, int src, conv c) { emit(op::FTOI, type::F4, opnd::v(dst), opnd::v(src), opnd(), opnd(), c); }
+	void vitof(int dst, int src, conv c) { emit(op::ITOF, type::F4, opnd::v(dst), opnd::v(src), opnd(), opnd(), c); }
+
 	// predicates
 	void pop(op o, int dst, int a, int b) { emit(o, type::P, opnd::p(dst), opnd::p(a), opnd::p(b)); }
 	void pnot(int dst, int a) { emit(op::PNOT, type::P, opnd::p(dst), opnd::p(a)); }
@@ -420,8 +468,8 @@ public:
 
 private:
 	block &m_block;
-	int m_next_i = 0, m_next_f = 0, m_next_p = 0;
-	int m_peak_i = 0, m_peak_f = 0, m_peak_p = 0;
+	int m_next_i = 0, m_next_f = 0, m_next_p = 0, m_next_v = 0;
+	int m_peak_i = 0, m_peak_f = 0, m_peak_p = 0, m_peak_v = 0;
 	bool m_overflow = false;
 };
 
@@ -460,6 +508,12 @@ struct capabilities
 
 		// GPGPU: reserved.  Never enabled unless a device asks for it and a
 		// GPGPU backend is compiled in (none is), so software stays the default.
+		// Candidates noted so far: Voodoo 1/2 fill-heavy scenes (scanlines are
+		// independent once the triangle is set up), but every pixel updates
+		// emulation-visible counters (pixels in/out, test failures), LFB reads
+		// and the CMDFIFO need the framebuffer back on the CPU, and status reads
+		// stall on the renderer, so a device would have to batch whole frames
+		// for it to pay off.  Not requested by any client.
 		GPGPU       = 1U << 31
 	};
 

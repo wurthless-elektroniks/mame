@@ -284,7 +284,7 @@ static void yosemite_pci_cards(device_slot_interface &device)
 void yosemite_state::pwrmacg3bw(machine_config &config)
 {
 	PPC750(config, m_maincpu, 300'000'000);
-	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_MACOS_CACHE_HACK);
+	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_MACOS_CACHE_HACK | PPCDRC_DEFER_CYCLE_EXITS);
 	m_maincpu->set_bus_frequency(BUS_CLOCK);
 	m_maincpu->set_tb_divisor(4); // the timebase counts bus clocks divided by 4
 	m_maincpu->set_addrmap(AS_PROGRAM, &yosemite_state::yosemite_map);

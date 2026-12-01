@@ -175,6 +175,7 @@ enum
 #define PPCDRC_MACOS_CACHE_HACK       0x0020        // HACK for Mac OS relying on data cache behavior; see ppccom_dcbz_check() for details
 #define PPCDRC_BUS_RETRY              0x0040        // honor cpu_device::retry_access() on aligned I/O instructions
 #define PPCDRC_BUS_ERROR              0x0080        // take a machine check exception when an access calls bus_error()
+#define PPCDRC_DEFER_CYCLE_EXITS      0x0100        // don't stop for running out of cycles after a load/store; wait for the next branch or sequence end
 
 // common sets of options
 #define PPCDRC_COMPATIBLE_OPTIONS   (PPCDRC_STRICT_VERIFY | PPCDRC_FLUSH_PC | PPCDRC_ACCURATE_SINGLES)
