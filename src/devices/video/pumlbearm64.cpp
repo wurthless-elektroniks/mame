@@ -27,8 +27,14 @@
     The rest live in the frame.  A helper call spills the mapped registers
     the helper reads, the caller-saved ones the block uses and the mapped V
     registers, and reloads the ones it writes, those caller-saved ones, the
-    V registers and the region pointers.  The frame holds every register
-    when the block returns, as with the C backend.
+    V registers and the region pointers.  On entry the frame supplies only
+    the registers a call may read before writing them, and on return only
+    those go back to it (PUML_ARM64_FULL_FRAME=1 loads and stores them all,
+    as the C backend leaves them, for harnesses that compare frames).
+    Compares keep their flags for the SELs, KILLs and KILLIFs that follow
+    them directly, and skip storing the predicate bit when nothing else reads
+    it.  KILLIF's counting sits after the function's return, so a pixel that
+    passes the test pays only for the branch.
 
 ***************************************************************************/
 
@@ -51,6 +57,11 @@ namespace puml {
 namespace {
 
 using namespace asmjit;
+
+// 1: every mapped register is loaded from the frame on entry and stored on return
+#ifndef PUML_ARM64_FULL_FRAME
+#define PUML_ARM64_FULL_FRAME 0
+#endif
 
 const a64::Gp REG_FRAME = a64::x24;
 const a64::Gp REG_CTX = a64::x25;
@@ -122,10 +133,10 @@ private:
 	void load_imm(const a64::Gp &r, u64 v);
 	a64::Gp isrc(const opnd &o, bool w64, u32 scratch);
 	a64::Gp idst(const opnd &o, bool w64, u32 scratch) { return native_i(o.index) ? gp(m_imap[o.index], w64) : gp(scratch, w64); }
-	void iwrite(const opnd &o, const a64::Gp &r) { if (!native_i(o.index)) a.str(r.x(), a64::Mem(REG_FRAME, frame_i(o.index))); }
+	void iwrite(const opnd &o, const a64::Gp &r) { if (!native_i(o.index)) a.str(r.x(), a64::Mem(REG_FRAME, frame_i(m_islot[o.index]))); }
 	a64::Vec fsrc(const opnd &o, bool w64, u32 scratch);
 	a64::Vec fdst(const opnd &o, bool w64, u32 scratch) { return native_f(o.index) ? fp(m_fmap[o.index], w64) : fp(scratch, w64); }
-	void fwrite(const opnd &o, const a64::Vec &r) { if (!native_f(o.index)) a.str(r, a64::Mem(REG_FRAME, frame_f(o.index))); }
+	void fwrite(const opnd &o, const a64::Vec &r) { if (!native_f(o.index)) a.str(r, a64::Mem(REG_FRAME, frame_f(m_fslot[o.index]))); }
 	bool native_v(int n) const { return m_vmap[n] >= 0; }
 	a64::Vec vsrc(const opnd &o, u32 scratch);
 	a64::Vec vdst(const opnd &o, u32 scratch) { return a64::v(native_v(o.index) ? u32(m_vmap[o.index]) : scratch); }
@@ -139,32 +150,55 @@ private:
 	void spill(u32 imask, u32 fmask, u32 vmask);
 	void reload(u32 imask, u32 fmask, u32 vmask);
 	void load_regions();
+	void find_live_in(const block &b);
+	void split_live_ranges(const block &b);
+	void emit_at(size_t n);
+	bool keeps_flags(const inst &i) const;
+	bool pred_needed(size_t n, int p) const;
+	a64::Gp isrc_z(const opnd &o, bool w64, u32 scratch);
 
 	void emit(const inst &i);
 	void emit_memory(const inst &i);
 	bool emit_vector(const inst &i);
 
 	a64::Assembler &a;
+	static constexpr int MAX_RANGES = 256;  // live ranges per register class
+	block m_rb;                         // the block, with I and F registers renamed to live ranges
 	const block &m_block;
-	int m_imap[REG_I], m_fmap[REG_F], m_vmap[REG_V];
+	int m_imap[MAX_RANGES], m_fmap[MAX_RANGES], m_vmap[REG_V];
+	u8 m_islot[MAX_RANGES], m_fslot[MAX_RANGES];    // a live range's frame slot (its original register)
+	s32 m_ilo[MAX_RANGES], m_ihi[MAX_RANGES], m_flo[MAX_RANGES], m_fhi[MAX_RANGES];     // instruction intervals
+	bool m_shared = false;              // host registers shared by live ranges that don't overlap
 	u32 m_save_i, m_save_f;             // mapped to caller-saved registers and used
 	u32 m_save_v;                       // mapped V registers (all caller-saved)
 	int m_rslot[MAX_REGIONS];           // x3-x6 slot holding a region's base, or -1
 	int m_mask_region;                  // region whose mask is in w7, or -1
+	u32 m_live_i, m_live_f, m_live_v, m_live_p;     // registers a call may read before writing them
+	size_t m_index = 0;                 // instruction being emitted
+	int m_flags_pred = -1;              // predicate the condition flags still hold, or -1
+	a64::CondCode m_flags_cond = a64::CondCode::kEQ;
 	std::vector<if_labels> m_ifs;
 	Label m_next;
+	struct kill_stub { Label label; int region; u32 offset; };
+	std::vector<kill_stub> m_kill_stubs;    // KILLIF's out-of-line counting
+	u32 m_pred_carried = 0;                 // predicates the pixel loop reads before writing them
 };
 
 
-emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
+emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_rb(b), m_block(m_rb)
 {
-	// The static map is per block: the most-used PUML registers get host
-	// registers, callee-saved first, so a generator's numbering doesn't matter.
-	// Uses in the pixel loop count far more than those in the span prologue.
-	u32 use_i[REG_I] = { }, use_f[REG_F] = { }, use_v[REG_V] = { };
+	// the frame's live-in registers come from the block as written; then each
+	// register's unrelated values become live ranges of their own
+	find_live_in(b);
+	split_live_ranges(b);
+
+	// The map is per block: the most-used live ranges get host registers,
+	// callee-saved first, so a generator's numbering doesn't matter.  Uses in
+	// the pixel loop count far more than those in the span prologue.
+	u32 use_i[MAX_RANGES] = { }, use_f[MAX_RANGES] = { }, use_v[REG_V] = { };
 	u32 use_r[MAX_REGIONS] = { }, use_m[MAX_REGIONS] = { };
 	bool in_loop = false;
-	for (const inst &i : b.code)
+	for (const inst &i : m_block.code)
 	{
 		if (i.opcode == op::PIXEL)
 			in_loop = true;
@@ -195,7 +229,7 @@ emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
 	{
 		std::vector<int> order;
 		for (int r = 0; r < MAX_REGIONS; r++)
-			if (b.regions[r].size && use_r[r])
+			if (m_block.regions[r].size && use_r[r])
 				order.push_back(r);
 		std::stable_sort(order.begin(), order.end(), [&use_r] (int x, int y) { return use_r[x] > use_r[y]; });
 		for (size_t n = 0; (n < order.size()) && (n < 4); n++)
@@ -214,7 +248,10 @@ emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
 			vcount++;
 	vcount = std::min(vcount, MAX_VMAP);
 	const size_t ncaller_f = std::size(CALLER_F) - vcount;
-	auto assign = [] (const u32 *use, int count, int *map, const u32 *callee, size_t ncallee, const u32 *caller, size_t ncaller) {
+	// Most used first.  With shared registers (blocks without helper calls), a
+	// host register takes every live range whose interval doesn't overlap the
+	// ones it already holds; otherwise each gets one of its own.
+	auto assign = [] (const u32 *use, int count, int *map, const s32 *lo, const s32 *hi, bool share, const u32 *callee, size_t ncallee, const u32 *caller, size_t ncaller) {
 		std::vector<int> order;
 		for (int n = 0; n < count; n++)
 		{
@@ -223,21 +260,32 @@ emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
 				order.push_back(n);
 		}
 		std::stable_sort(order.begin(), order.end(), [use] (int x, int y) { return use[x] > use[y]; });
-		size_t slot = 0;
+		std::vector<u32> hosts(callee, callee + ncallee);
+		if (caller)
+			hosts.insert(hosts.end(), caller, caller + ncaller);
+		std::vector<std::vector<int>> held(hosts.size());
 		for (int n : order)
-		{
-			if (slot < ncallee)
-				map[n] = callee[slot];
-			else if (slot < ncallee + ncaller)
-				map[n] = caller[slot - ncallee];
-			else
-				break;
-			slot++;
-		}
+			for (size_t h = 0; h < hosts.size(); h++)
+			{
+				bool free = held[h].empty();
+				if (!free && share && lo)
+				{
+					free = true;
+					for (int o : held[h])
+						if (!((hi[o] < lo[n]) || (hi[n] < lo[o])))
+							free = false;
+				}
+				if (free)
+				{
+					map[n] = int(hosts[h]);
+					held[h].push_back(n);
+					break;
+				}
+			}
 	};
-	assign(use_i, REG_I, m_imap, CALLEE_I, std::size(CALLEE_I), CALLER_I, std::size(CALLER_I));
-	assign(use_f, REG_F, m_fmap, CALLEE_F, std::size(CALLEE_F), CALLER_F, ncaller_f);
-	assign(use_v, REG_V, m_vmap, CALLER_F + ncaller_f, vcount, nullptr, 0);
+	assign(use_i, MAX_RANGES, m_imap, m_ilo, m_ihi, m_shared, CALLEE_I, std::size(CALLEE_I), CALLER_I, std::size(CALLER_I));
+	assign(use_f, MAX_RANGES, m_fmap, m_flo, m_fhi, m_shared, CALLEE_F, std::size(CALLEE_F), CALLER_F, ncaller_f);
+	assign(use_v, REG_V, m_vmap, nullptr, nullptr, false, CALLER_F + ncaller_f, vcount, nullptr, 0);
 	m_save_v = 0;
 	for (int n = 0; n < REG_V; n++)
 		if (m_vmap[n] >= 0)
@@ -246,16 +294,289 @@ emitter::emitter(a64::Assembler &a, const block &b) : a(a), m_block(b)
 	// caller-saved registers the block uses, which helper calls must preserve
 	m_save_i = m_save_f = 0;
 	auto note = [this] (const opnd &o) {
+		if (o.index >= 32)
+			return;         // live ranges only exist in blocks without helper calls
 		if ((o.kind == okind::IREG) && (m_imap[o.index] >= 0) && (std::find(std::begin(CALLER_I), std::end(CALLER_I), u32(m_imap[o.index])) != std::end(CALLER_I)))
 			m_save_i |= 1U << o.index;
 		if ((o.kind == okind::FREG) && (m_fmap[o.index] >= 0) && (std::find(std::begin(CALLER_F), std::end(CALLER_F), u32(m_fmap[o.index])) != std::end(CALLER_F)))
 			m_save_f |= 1U << o.index;
 	};
-	for (const inst &i : b.code)
+	for (const inst &i : m_block.code)
 	{
 		note(i.dst);
 		for (const opnd &o : i.src)
 			note(o);
+	}
+
+	// predicates the pixel loop may read before it writes them at the top
+	// level: they carry from one pixel to the next, so their bits are kept
+	bool body = false;
+	int depth = 0;
+	u32 written = 0;
+	for (const inst &i : m_block.code)
+	{
+		if (i.opcode == op::PIXEL)
+		{
+			body = true;
+			continue;
+		}
+		if (!body)
+			continue;
+		for (const opnd &o : i.src)
+			if ((o.kind == okind::PREG) && !BIT(written, o.index))
+				m_pred_carried |= 1U << o.index;
+		if (i.opcode == op::IF)
+			depth++;
+		if (i.opcode == op::ENDIF)
+			depth--;
+		if (!depth && info(i.opcode).dst && (i.dst.kind == okind::PREG))
+			written |= 1U << i.dst.index;
+	}
+}
+
+// Live ranges: the generators reuse register numbers for unrelated values,
+// and a register's later values needn't share a host register (or a frame
+// slot's traffic) with its earlier ones.  A write at the top level (not inside
+// IF/ELSE) that doesn't read the register starts a new live range; writes
+// inside IF/ELSE and read-modify-writes continue the current one.  Registers
+// are kept whole when they are live on entry, read in the pixel loop before
+// the loop writes them (loop-carried, or set by the span prologue), part of a
+// CBILERP quad (consecutive numbers), or in a block with helper calls (which
+// see registers by number).  Whole registers keep their numbers; new live
+// ranges are numbered from 32 and use their register's frame slot.
+void emitter::split_live_ranges(const block &b)
+{
+	for (int n = 0; n < MAX_RANGES; n++)
+	{
+		m_islot[n] = m_fslot[n] = u8(n & 31);
+		m_ilo[n] = m_flo[n] = 0x7fffffff;
+		m_ihi[n] = m_fhi[n] = -1;
+	}
+	const s32 count = s32(b.code.size());
+	s32 pixel = count;
+	bool call = false;
+	for (s32 n = 0; n < count; n++)
+	{
+		if (b.code[n].opcode == op::PIXEL)
+			pixel = n;
+		if (b.code[n].opcode == op::CALL)
+			call = true;
+	}
+	m_shared = !call && !PUML_ARM64_FULL_FRAME;
+
+	// which registers stay whole
+	u32 whole_i = m_live_i, whole_f = m_live_f;
+	auto reads = [] (const inst &i, okind k, int r) {
+		for (const opnd &o : i.src)
+			if ((o.kind == k) && (o.index == r))
+				return true;
+		if ((i.opcode == op::CBILERP) && (k == okind::IREG) && (r >= i.src[0].index) && (r < i.src[0].index + 4))
+			return true;
+		return false;
+	};
+	for (s32 n = 0; n < count; n++)
+		if (b.code[n].opcode == op::CBILERP)
+			for (int k = 0; k < 4; k++)
+				whole_i |= 1U << ((b.code[n].src[0].index + k) & 31);
+	{
+		u32 top_i = 0, top_f = 0;
+		int depth = 0;
+		for (s32 n = pixel + 1; n < count; n++)
+		{
+			const inst &i = b.code[n];
+			for (int r = 0; r < 32; r++)
+			{
+				if (reads(i, okind::IREG, r) && !BIT(top_i, r)) whole_i |= 1U << r;
+				if (reads(i, okind::FREG, r) && !BIT(top_f, r)) whole_f |= 1U << r;
+			}
+			if (i.opcode == op::IF) depth++;
+			if (i.opcode == op::ENDIF) depth--;
+			if (info(i.opcode).dst && !depth)
+			{
+				if (i.dst.kind == okind::IREG) top_i |= 1U << i.dst.index;
+				if (i.dst.kind == okind::FREG) top_f |= 1U << i.dst.index;
+			}
+		}
+	}
+	if (!m_shared)
+		whole_i = whole_f = ~0U;
+
+	// rename
+	int cur_i[32], cur_f[32];
+	for (int r = 0; r < 32; r++)
+	{
+		cur_i[r] = BIT(whole_i, r) ? r : -1;
+		cur_f[r] = BIT(whole_f, r) ? r : -1;
+	}
+	int next_i = 32, next_f = 32;
+	int depth = 0;
+	for (s32 n = 0; n < count; n++)
+	{
+		inst &i = m_rb.code[n];
+		const inst &orig = b.code[n];
+		auto touch = [&] (okind k, int id) {
+			s32 *const lo = (k == okind::IREG) ? m_ilo : m_flo, *const hi = (k == okind::IREG) ? m_ihi : m_fhi;
+			lo[id] = std::min(lo[id], n);
+			hi[id] = std::max(hi[id], n);
+		};
+		auto fresh = [&] (okind k, int r) {
+			int &next = (k == okind::IREG) ? next_i : next_f;
+			if (next >= MAX_RANGES)
+				return r;           // out of numbers: share the register's own (correct, just less free)
+			(k == okind::IREG ? m_islot : m_fslot)[next] = u8(r);
+			return next++;
+		};
+		for (int k = 0; k < 3; k++)
+		{
+			opnd &o = i.src[k];
+			if ((o.kind != okind::IREG) && (o.kind != okind::FREG))
+				continue;
+			int *const cur = (o.kind == okind::IREG) ? cur_i : cur_f;
+			if (cur[o.index] < 0)
+				cur[o.index] = fresh(o.kind, o.index);
+			const int id = cur[orig.src[k].index];
+			o.index = u8(id);
+			touch(o.kind, id);
+		}
+		if (orig.opcode == op::CBILERP)
+			for (int k = 1; k < 4; k++)
+				touch(okind::IREG, orig.src[0].index + k);
+		if (info(orig.opcode).dst && ((orig.dst.kind == okind::IREG) || (orig.dst.kind == okind::FREG)))
+		{
+			const okind k = orig.dst.kind;
+			const int r = orig.dst.index;
+			int *const cur = (k == okind::IREG) ? cur_i : cur_f;
+			const bool whole = BIT((k == okind::IREG) ? whole_i : whole_f, r);
+			if (!whole && (!depth || (cur[r] < 0)) && !reads(orig, k, r))
+				cur[r] = fresh(k, r);
+			else if (cur[r] < 0)
+				cur[r] = fresh(k, r);
+			i.dst.index = u8(cur[r]);
+			touch(k, cur[r]);
+		}
+		if (orig.opcode == op::IF) depth++;
+		if (orig.opcode == op::ENDIF) depth--;
+	}
+
+	// whole registers used in the pixel loop are live around it, and live-in
+	// ones from entry to return
+	for (int id = 0; id < 32; id++)
+	{
+		auto extend = [&] (s32 *lo, s32 *hi, u32 live) {
+			if (hi[id] < 0)
+				return;
+			if (hi[id] > pixel)
+			{
+				lo[id] = std::min(lo[id], pixel);
+				hi[id] = count;
+			}
+			if (BIT(live, id))
+			{
+				lo[id] = -1;
+				hi[id] = count;
+			}
+		};
+		extend(m_ilo, m_ihi, m_live_i);
+		extend(m_flo, m_fhi, m_live_f);
+	}
+}
+
+// The registers a call may read before it has written them, which are the
+// only ones whose values come from the frame on entry and must go back to it
+// on return (a caller that reuses its frame sees the same values the C
+// backend would leave there).  Everything else is scratch, so the entry
+// loads and exit stores cover only these.  A linear walk is enough: IF/ELSE
+// keep only what both paths write, the pixel loop starts from what the span
+// prologue wrote, a KILL only skips the rest of the pixel, and a helper's
+// writes are possible rather than certain.  PUML_ARM64_FULL_FRAME=1 keeps the
+// old behaviour (every mapped register loaded and stored), for harnesses that
+// compare whole frames against the C backend.
+void emitter::find_live_in(const block &b)
+{
+	m_live_i = m_live_f = m_live_v = m_live_p = 0;
+	if (PUML_ARM64_FULL_FRAME)
+	{
+		m_live_i = m_live_f = m_live_v = m_live_p = ~0U;
+		return;
+	}
+
+	struct regset { u32 i = 0, f = 0, v = 0, p = 0; };
+	regset written;
+	struct branch { regset before, then; bool had_else; };
+	std::vector<branch> stack;
+	auto read = [&] (const opnd &o) {
+		switch (o.kind)
+		{
+		case okind::IREG: if (!BIT(written.i, o.index)) m_live_i |= 1U << o.index; break;
+		case okind::FREG: if (!BIT(written.f, o.index)) m_live_f |= 1U << o.index; break;
+		case okind::VREG: if (!BIT(written.v, o.index)) m_live_v |= 1U << o.index; break;
+		case okind::PREG: if (!BIT(written.p, o.index)) m_live_p |= 1U << o.index; break;
+		default: break;
+		}
+	};
+	auto write = [&] (const opnd &o) {
+		switch (o.kind)
+		{
+		case okind::IREG: written.i |= 1U << o.index; break;
+		case okind::FREG: written.f |= 1U << o.index; break;
+		case okind::VREG: written.v |= 1U << o.index; break;
+		case okind::PREG: written.p |= 1U << o.index; break;
+		default: break;
+		}
+	};
+
+	for (const inst &i : b.code)
+	{
+		switch (i.opcode)
+		{
+		case op::IF:
+			read(i.src[0]);
+			stack.push_back(branch{ written, regset(), false });
+			continue;
+		case op::ELSE:
+			if (!stack.empty())
+			{
+				stack.back().then = written;
+				stack.back().had_else = true;
+				written = stack.back().before;
+			}
+			continue;
+		case op::ENDIF:
+			if (!stack.empty())
+			{
+				const branch &b = stack.back();
+				const regset other = b.had_else ? b.then : b.before;
+				written.i &= other.i; written.f &= other.f; written.v &= other.v; written.p &= other.p;
+				stack.pop_back();
+			}
+			continue;
+		case op::CALL:
+		{
+			// the helper reads its read sets from the frame and may write its write sets
+			const call_info &ci = b.calls[i.src[2].value];
+			m_live_i |= ci.read_i & ~written.i;
+			m_live_f |= ci.read_f & ~written.f;
+			continue;
+		}
+		case op::CBILERP:
+			// four colours in consecutive I registers from src[0]
+			for (int n = 0; n < 4; n++)
+				read(opnd::i(i.src[0].index + n));
+			read(i.src[1]);
+			read(i.src[2]);
+			write(i.dst);
+			continue;
+		case op::VINSERT:
+			// keeps the other lanes of its destination
+			read(i.dst);
+			break;
+		default:
+			break;
+		}
+		for (const opnd &o : i.src)
+			read(o);
+		if (info(i.opcode).dst)
+			write(i.dst);
 	}
 }
 
@@ -291,8 +612,17 @@ a64::Gp emitter::isrc(const opnd &o, bool w64, u32 scratch)
 	if (native_i(o.index))
 		return gp(m_imap[o.index], w64);
 	const a64::Gp r = gp(scratch, w64);
-	a.ldr(r, a64::Mem(REG_FRAME, frame_i(o.index)));
+	a.ldr(r, a64::Mem(REG_FRAME, frame_i(m_islot[o.index])));
 	return r;
+}
+
+// for operand positions where register 31 is the zero register (the second
+// source of shifted-register arithmetic and compares, either source of csel)
+a64::Gp emitter::isrc_z(const opnd &o, bool w64, u32 scratch)
+{
+	if (o.is_imm() && !(w64 ? o.value : u32(o.value)))
+		return w64 ? a64::xzr : a64::wzr;
+	return isrc(o, w64, scratch);
 }
 
 a64::Vec emitter::fsrc(const opnd &o, bool w64, u32 scratch)
@@ -300,7 +630,7 @@ a64::Vec emitter::fsrc(const opnd &o, bool w64, u32 scratch)
 	if (native_f(o.index))
 		return fp(m_fmap[o.index], w64);
 	const a64::Vec r = fp(scratch, w64);
-	a.ldr(r, a64::Mem(REG_FRAME, frame_f(o.index)));
+	a.ldr(r, a64::Mem(REG_FRAME, frame_f(m_fslot[o.index])));
 	return r;
 }
 
@@ -350,24 +680,40 @@ void emitter::load_regions()
 void emitter::generate()
 {
 	// prologue: x29/x30, x19-x28 and d8-d15
+	// callee-saved pairs: x23-x28 always (x24-x27 are the frame, context, X
+	// and predicate registers), x19-x22 and d8-d15 only when the map uses them
+	u32 used_x = (1U << 23) | (1U << 24) | (1U << 25) | (1U << 26) | (1U << 27) | (1U << 28), used_d = 0;
+	for (int n = 0; n < MAX_RANGES; n++)
+	{
+		if (native_i(n))
+			used_x |= 1U << m_imap[n];
+		if (native_f(n) && (m_fmap[n] >= 8) && (m_fmap[n] <= 15))
+			used_d |= 1U << m_fmap[n];
+	}
+	auto save_x = [used_x] (int n) { return BIT(used_x, 19 + n) || BIT(used_x, 20 + n); };
+	auto save_d = [used_d] (int n) { return BIT(used_d, 8 + n) || BIT(used_d, 9 + n); };
+
 	a.bind(a.new_named_label("entry"));
 	a.sub(a64::sp, a64::sp, 160);
 	a.stp(a64::x29, a64::x30, a64::Mem(a64::sp, 0));
 	for (int n = 0; n < 10; n += 2)
-		a.stp(a64::x(19 + n), a64::x(20 + n), a64::Mem(a64::sp, 16 + 8 * n));
+		if (save_x(n))
+			a.stp(a64::x(19 + n), a64::x(20 + n), a64::Mem(a64::sp, 16 + 8 * n));
 	for (int n = 0; n < 8; n += 2)
-		a.stp(a64::d(8 + n), a64::d(9 + n), a64::Mem(a64::sp, 96 + 8 * n));
+		if (save_d(n))
+			a.stp(a64::d(8 + n), a64::d(9 + n), a64::Mem(a64::sp, 96 + 8 * n));
 	a.mov(a64::x29, a64::sp);
 	a.mov(REG_CTX, a64::x0);
 	a.mov(REG_FRAME, a64::x1);
-	reload(~0U, ~0U, ~0U);
+	reload(m_live_i, m_live_f, m_live_v);
 	load_regions();
 	a.movz(REG_PRED, 0);
 	for (int n = 0; n < REG_P; n++)
-	{
-		a.ldrb(a64::w9, a64::Mem(REG_FRAME, frame_p(n)));
-		a.orr(REG_PRED, REG_PRED, a64::w9, a64::lsl(n));
-	}
+		if (BIT(m_live_p, n))
+		{
+			a.ldrb(a64::w9, a64::Mem(REG_FRAME, frame_p(n)));
+			a.orr(REG_PRED, REG_PRED, a64::w9, a64::lsl(n));
+		}
 	a.ldr(REG_X, a64::Mem(REG_CTX, offsetof(ctx, x0)));
 
 	Label loop = a.new_named_label("pixel");
@@ -376,7 +722,8 @@ void emitter::generate()
 
 	size_t n = 0;
 	for ( ; (n < m_block.code.size()) && (m_block.code[n].opcode != op::PIXEL); n++)
-		emit(m_block.code[n]);
+		emit_at(n);
+	m_flags_pred = -1;
 
 	// the pixel loop
 	a.ldr(a64::w9, a64::Mem(REG_CTX, offsetof(ctx, x1)));
@@ -384,28 +731,54 @@ void emitter::generate()
 	a.b(a64::CondCode::kGE, done);
 	a.bind(loop);
 	for (n++; n < m_block.code.size(); n++)
-		emit(m_block.code[n]);
+		emit_at(n);
 	a.bind(m_next);
 	a.ldr(a64::w9, a64::Mem(REG_CTX, offsetof(ctx, x1)));
 	a.add(REG_X, REG_X, 1);
 	a.cmp(REG_X, a64::w9);
 	a.b(a64::CondCode::kLT, loop);
 
-	// epilogue: the frame gets every register
+	// epilogue: the frame gets back the registers that came from it
 	a.bind(done);
-	spill(~0U, ~0U, ~0U);
+	spill(m_live_i, m_live_f, m_live_v);
 	for (int r = 0; r < REG_P; r++)
-	{
-		a.ubfx(a64::w9, REG_PRED, r, 1);
-		a.strb(a64::w9, a64::Mem(REG_FRAME, frame_p(r)));
-	}
+		if (BIT(m_live_p, r))
+		{
+			a.ubfx(a64::w9, REG_PRED, r, 1);
+			a.strb(a64::w9, a64::Mem(REG_FRAME, frame_p(r)));
+		}
 	for (int r = 0; r < 8; r += 2)
-		a.ldp(a64::d(8 + r), a64::d(9 + r), a64::Mem(a64::sp, 96 + 8 * r));
+		if (save_d(r))
+			a.ldp(a64::d(8 + r), a64::d(9 + r), a64::Mem(a64::sp, 96 + 8 * r));
 	for (int r = 0; r < 10; r += 2)
-		a.ldp(a64::x(19 + r), a64::x(20 + r), a64::Mem(a64::sp, 16 + 8 * r));
+		if (save_x(r))
+			a.ldp(a64::x(19 + r), a64::x(20 + r), a64::Mem(a64::sp, 16 + 8 * r));
 	a.ldp(a64::x29, a64::x30, a64::Mem(a64::sp, 0));
 	a.add(a64::sp, a64::sp, 160);
 	a.ret(a64::x30);
+
+	// KILLIF's counting: region[offset] += 1, then the next pixel
+	for (const kill_stub &s : m_kill_stubs)
+	{
+		a.bind(s.label);
+		a64::Gp base = a64::x11;
+		if (m_rslot[s.region] >= 0)
+			base = a64::x(REG_BASE0 + m_rslot[s.region]);
+		else
+			a.ldr(base, a64::Mem(REG_CTX, ctx_base(s.region)));
+		u32 offset = s.offset;
+		if ((offset & 3) || (offset >= 16384))
+		{
+			load_imm(a64::x10, offset);
+			a.add(a64::x11, base, a64::x10);
+			base = a64::x11;
+			offset = 0;
+		}
+		a.ldr(a64::w9, a64::Mem(base, offset));
+		a.add(a64::w9, a64::w9, 1);
+		a.str(a64::w9, a64::Mem(base, offset));
+		a.b(m_next);
+	}
 }
 
 void emitter::emit_memory(const inst &i)
@@ -521,6 +894,82 @@ a64::CondCode float_cond(u8 c)
 	}
 }
 
+// Flag tracking: after CMP, TST or FCMP the condition flags hold the
+// predicate just computed.  Instructions whose code doesn't touch the flags
+// keep them; a SEL, KILL or KILLIF on that predicate then uses the condition
+// directly.
+bool emitter::keeps_flags(const inst &i) const
+{
+	if ((i.t == type::I4) || (i.t == type::F4))
+		return i.opcode != op::SEL;
+	switch (i.opcode)
+	{
+	case op::NOP: case op::COMMENT: case op::ORDER: case op::KILL: case op::KILLIF: case op::INPUT:
+	case op::LDI: case op::MOV: case op::BITCAST:
+	case op::ADD: case op::SUB: case op::MUL: case op::AND: case op::OR: case op::XOR:
+	case op::SHL: case op::SHR: case op::SAR: case op::SEXT: case op::CLZ: case op::CSET:
+	case op::FADD: case op::FSUB: case op::FMUL: case op::FDIV: case op::FABS: case op::FNEG: case op::FSQRT:
+	case op::FTOI: case op::ITOF: case op::FCVT:
+	case op::PAND: case op::POR: case op::PXOR: case op::PNOT:
+	case op::LD: case op::ST:
+	case op::VSPLAT: case op::VEXTRACT: case op::VINSERT: case op::CUNPACK: case op::CPACK:
+		return true;
+	case op::SEL:
+		// only when it is fused with the compare; decided by the caller
+		return (i.t != type::P) && (i.src[0].index == m_flags_pred);
+	default:
+		return false;
+	}
+}
+
+// Whether the predicate written by the compare at n has to be stored in w27:
+// false only when, before anything else could read it, it is overwritten and
+// every read in between is a SEL, KILL or KILLIF that will use the flags.
+// IF, ELSE, ENDIF, CALL and the loop boundary end the search (the predicate
+// may be read on another path).  A predicate the next pixel or the caller may
+// read before writing it is always stored: a KILL can skip its overwrite.
+bool emitter::pred_needed(size_t n, int p) const
+{
+	if (BIT(m_pred_carried, p) || BIT(m_live_p, p))
+		return true;
+	bool flags = true;
+	for (size_t j = n + 1; j < m_block.code.size(); j++)
+	{
+		const inst &i = m_block.code[j];
+		if ((i.opcode == op::IF) || (i.opcode == op::ELSE) || (i.opcode == op::ENDIF) || (i.opcode == op::CALL) || (i.opcode == op::PIXEL))
+			return true;
+		bool reads = false;
+		for (const opnd &o : i.src)
+			if ((o.kind == okind::PREG) && (o.index == p))
+				reads = true;
+		const bool vector = (i.t == type::I4) || (i.t == type::F4);
+		const bool sel = (i.opcode == op::SEL) && (i.t != type::P) && !vector;
+		const bool kill = (i.opcode == op::KILL) || (i.opcode == op::KILLIF);
+		const bool fused = flags && (sel || kill) && (i.src[0].kind == okind::PREG) && (i.src[0].index == p);
+		if (reads && !fused)
+			return true;
+		if ((i.dst.kind == okind::PREG) && (i.dst.index == p) && info(i.opcode).dst)
+			return false;
+		// what keeps_flags decides for this instruction with p in the flags
+		if (!fused && (sel || (vector ? (i.opcode == op::SEL) : !keeps_flags(i))))
+			flags = false;
+	}
+	return true;
+}
+
+void emitter::emit_at(size_t n)
+{
+	const inst &i = m_block.code[n];
+	m_index = n;
+	const bool compare = (i.opcode == op::CMP) || (i.opcode == op::TST) || (i.opcode == op::FCMP);
+	const bool keep = !compare && keeps_flags(i);
+	emit(i);
+	if (compare)
+		return;
+	if (!keep || ((i.dst.kind == okind::PREG) && (i.dst.index == m_flags_pred)))
+		m_flags_pred = -1;
+}
+
 void emitter::emit(const inst &i)
 {
 	const type t = i.t;
@@ -556,8 +1005,22 @@ void emitter::emit(const inst &i)
 		m_ifs.pop_back();
 		break;
 	case op::KILL:
-		a.tbnz(REG_PRED, i.src[0].index, m_next);
+		if (i.src[0].index == m_flags_pred)
+			a.b(m_flags_cond, m_next);
+		else
+			a.tbnz(REG_PRED, i.src[0].index, m_next);
 		break;
+	case op::KILLIF:
+	{
+		// the pixel loop only branches; the counting is emitted after the return
+		const kill_stub stub{ a.new_label(), i.region, u32(i.src[1].value) };
+		if (i.src[0].index == m_flags_pred)
+			a.b(m_flags_cond, stub.label);
+		else
+			a.tbnz(REG_PRED, i.src[0].index, stub.label);
+		m_kill_stubs.push_back(stub);
+		break;
+	}
 	case op::INPUT:
 	{
 		const a64::Gp d = idst(i.dst, false, 11);
@@ -638,15 +1101,19 @@ void emitter::emit(const inst &i)
 		else if (i.dst.kind == okind::FREG)
 		{
 			const a64::Vec x = fsrc(i.src[1], true, 16), y = fsrc(i.src[2], true, 17), d = fdst(i.dst, true, 18);
-			ptest(i.src[0]);
-			a.fcsel(d, x, y, a64::CondCode::kNE);
+			const bool fused = i.src[0].index == m_flags_pred;
+			if (!fused)
+				ptest(i.src[0]);
+			a.fcsel(d, x, y, fused ? m_flags_cond : a64::CondCode::kNE);
 			fwrite(i.dst, d);
 		}
 		else
 		{
-			const a64::Gp x = isrc(i.src[1], w64, 9), y = isrc(i.src[2], w64, 10), d = idst(i.dst, w64, 11);
-			ptest(i.src[0]);
-			a.csel(d, x, y, a64::CondCode::kNE);
+			const a64::Gp x = isrc_z(i.src[1], w64, 9), y = isrc_z(i.src[2], w64, 10), d = idst(i.dst, w64, 11);
+			const bool fused = i.src[0].index == m_flags_pred;
+			if (!fused)
+				ptest(i.src[0]);
+			a.csel(d, x, y, fused ? m_flags_cond : a64::CondCode::kNE);
 			iwrite(i.dst, d);
 		}
 		break;
@@ -701,7 +1168,17 @@ void emitter::emit(const inst &i)
 			iwrite(i.dst, d);
 			break;
 		}
-		const a64::Gp y = isrc(i.src[1], w64, 10);
+		// signed min/max against zero: x & (x >> 31) and x & ~(x >> 31)
+		if (i.src[1].is_imm() && !(w64 ? i.src[1].value : u32(i.src[1].value)) && ((i.opcode == op::MINS) || (i.opcode == op::MAXS)))
+		{
+			if (i.opcode == op::MINS)
+				a.and_(d, x, x, a64::asr(bits - 1));
+			else
+				a.bic(d, x, x, a64::asr(bits - 1));
+			iwrite(i.dst, d);
+			break;
+		}
+		const a64::Gp y = isrc_z(i.src[1], w64, 10);
 		switch (i.opcode)
 		{
 		case op::ADD: a.add(d, x, y); break;
@@ -737,23 +1214,30 @@ void emitter::emit(const inst &i)
 	{
 		const a64::Gp x = isrc(i.src[0], w64, 9);
 		const u64 imm = i.src[1].is_imm() ? (w64 ? i.src[1].value : u32(i.src[1].value)) : 0;
+		a64::CondCode cc;
 		if (i.opcode == op::TST)
 		{
 			if (i.src[1].is_imm() && arm::Utils::is_logical_imm(imm, w64 ? 64 : 32))
 				a.tst(x, imm);
 			else
-				a.tst(x, isrc(i.src[1], w64, 10));
-			a.cset(a64::w12, a64::CondCode::kNE);
+				a.tst(x, isrc_z(i.src[1], w64, 10));
+			cc = a64::CondCode::kNE;
 		}
 		else
 		{
 			if (i.src[1].is_imm() && (imm < 4096))
 				a.cmp(x, unsigned(imm));
 			else
-				a.cmp(x, isrc(i.src[1], w64, 10));
-			a.cset(a64::w12, int_cond(i.cond));
+				a.cmp(x, isrc_z(i.src[1], w64, 10));
+			cc = int_cond(i.cond);
 		}
-		pstore(i.dst, a64::w12);
+		if (pred_needed(m_index, i.dst.index))
+		{
+			a.cset(a64::w12, cc);
+			pstore(i.dst, a64::w12);
+		}
+		m_flags_pred = i.dst.index;
+		m_flags_cond = cc;
 		break;
 	}
 	case op::CSET:
@@ -805,8 +1289,13 @@ void emitter::emit(const inst &i)
 	{
 		const a64::Vec x = fsrc(i.src[0], w64, 16), y = fsrc(i.src[1], w64, 17);
 		a.fcmp(x, y);
-		a.cset(a64::w12, float_cond(i.cond));
-		pstore(i.dst, a64::w12);
+		if (pred_needed(m_index, i.dst.index))
+		{
+			a.cset(a64::w12, float_cond(i.cond));
+			pstore(i.dst, a64::w12);
+		}
+		m_flags_pred = i.dst.index;
+		m_flags_cond = float_cond(i.cond);
 		break;
 	}
 	case op::FTOI:

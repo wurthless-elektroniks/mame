@@ -147,15 +147,15 @@ std::string block::disassemble(const inst &i) const
 	std::string args;
 	auto add = [&args] (const std::string &s) { if (!args.empty()) args += ", "; args += s; };
 
-	if ((i.opcode == op::LD) || (i.opcode == op::ST))
+	if ((i.opcode == op::LD) || (i.opcode == op::ST) || (i.opcode == op::KILLIF))
 	{
 		const opnd &val = (i.opcode == op::LD) ? i.dst : i.src[2];
 		std::string addr = regions[i.region].name.empty() ? strfmt("R%d", i.region) : regions[i.region].name;
 		addr += "[";
-		if (!i.src[0].is_none())
+		if (!i.src[0].is_none() && (i.opcode != op::KILLIF))
 			addr += format_opnd(i.src[0], type::I32) + "+";
 		const u32 off = u32(i.src[1].value);
-		const symbol *sym = i.src[0].is_none() ? find_symbol(i.region, off) : nullptr;
+		const symbol *sym = (i.src[0].is_none() || (i.opcode == op::KILLIF)) ? find_symbol(i.region, off) : nullptr;
 		if (sym)
 			addr += (off == sym->offset) ? sym->name : strfmt("%s+%u", sym->name.c_str(), off - sym->offset);
 		else
@@ -164,6 +164,11 @@ std::string block::disassemble(const inst &i) const
 		if (i.opcode == op::LD)
 		{
 			add(format_opnd(val, i.t));
+			add(addr);
+		}
+		else if (i.opcode == op::KILLIF)
+		{
+			add(format_opnd(i.src[0], type::P));
 			add(addr);
 		}
 		else
@@ -348,6 +353,12 @@ void builder::fld(int dst, int region, int reg, u32 offset, type t)
 	i.region = u8(region);
 }
 
+void builder::killif(int p, int region, u32 offset)
+{
+	inst &i = emit(op::KILLIF, type::P, opnd(), opnd::p(p), opnd::imm(offset));
+	i.region = u8(region);
+}
+
 void builder::st(int region, int reg, u32 offset, int src, msize sz)
 {
 	inst &i = emit(op::ST, (sz == SZ_U64) ? type::I64 : type::I32, opnd(), (reg < 0) ? opnd() : opnd::i(reg), opnd::imm(offset), opnd::i(src), sz);
@@ -464,6 +475,16 @@ std::string validate(const block &b)
 				return fail("KILL before PIXEL");
 			if (!want(i.src[0], okind::PREG, false))
 				return fail("KILL needs a predicate");
+			break;
+		case op::KILLIF:
+			if (order < 0)
+				return fail("KILLIF before ORDER (it stores)");
+			if (!want(i.src[0], okind::PREG, false))
+				return fail("KILLIF needs a predicate");
+			if ((i.region >= MAX_REGIONS) || !b.regions[i.region].size)
+				return fail("undeclared region");
+			if (!i.src[1].is_imm() || ((i.src[1].value + 4) > b.regions[i.region].size))
+				return fail("KILLIF's counter must be a constant offset inside the region");
 			break;
 		case op::CALL:
 			if ((i.src[0].value >= b.helpers.size()) || !b.helpers[i.src[0].value].fn)

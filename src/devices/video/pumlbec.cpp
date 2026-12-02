@@ -350,6 +350,14 @@ private:
 				if (p(0))
 					return;
 				break;
+			case op::KILLIF:
+				if (p(0))
+				{
+					u8 *const ptr = c.base[i.region] + u32(i.src[1].value);
+					store_le(ptr, 4, u32(load_le(ptr, 4) + 1));
+					return;
+				}
+				break;
 			case op::INPUT:
 			{
 				u32 v = 0;
