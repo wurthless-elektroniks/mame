@@ -613,6 +613,7 @@ private:
 
 	// DDC / I2C / GPIO
 	void build_edid() ATTR_COLD;
+	bool ddc_present();
 	void ddc_update();
 	void ddc_clock(int scl, int sda);
 	int monid_pins();

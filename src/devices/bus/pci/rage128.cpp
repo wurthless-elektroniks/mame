@@ -40,7 +40,9 @@
         - Shared 8-bit DAC with direct-colour gamma through the palette.
         - Interrupts: vertical blank, vertical line and vertical sync.
         - DDC: GPIO_MONID bit-banging and the I2C engine, talking to an
-          internally generated EDID that offers 640x480 only.
+          internally generated EDID: a 640x480-only VGA monitor, or the
+          modes of the 1999 Apple Studio Displays (15" LCD, 17" and 21"
+          CRT), selected with the Monitor configuration setting.
         - Overlay scaler: RGB, packed YUV 4:2:2 and planar YUV 4:2:0
           sources with graphics and video colour keys.
         - GUI engine: solid, pattern, mono expansion, screen-to-screen,
@@ -962,11 +964,15 @@ const tiny_rom_entry *ati_rage128_gl_pci_mac_device::device_rom_region() const
 }
 
 static INPUT_PORTS_START( rage128 )
+	// read at reset: the EDID is rebuilt then, so a change needs a reset to take effect
 	PORT_START("MONITOR")
-	PORT_CONFNAME( 0x03, 0x01, "Monitor" )
+	PORT_CONFNAME( 0x07, 0x04, "Monitor" )
 	PORT_CONFSETTING(    0x00, "None" )
 	PORT_CONFSETTING(    0x01, "VGA (DDC, 640x480 only)" )
 	PORT_CONFSETTING(    0x02, "VGA without DDC" )
+	PORT_CONFSETTING(    0x03, "Apple Studio Display 15\" LCD (1999, up to 1024x768)" )
+	PORT_CONFSETTING(    0x04, "Apple Studio Display 17\" CRT (1999, up to 1600x1200)" )
+	PORT_CONFSETTING(    0x05, "Apple Studio Display 21\" CRT (1999, up to 1600x1200)" )
 INPUT_PORTS_END
 
 ioport_constructor ati_rage128_device::device_input_ports() const
@@ -1070,8 +1076,6 @@ void ati_rage128_device::device_start()
 		m_puml_refused.clear();
 		m_puml_mismatches = 0;
 	}
-
-	build_edid();
 
 	save_item(NAME(m_regs));
 	save_item(NAME(m_pll));
@@ -1258,6 +1262,7 @@ void ati_rage128_device::device_reset()
 	m_ddc_read = false;
 	m_i2c_cntl0 = m_i2c_cntl1 = 0;
 	m_i2c_fifo_count = m_i2c_fifo_rd = 0;
+	build_edid();       // the monitor selection may have changed since the last reset
 
 	m_pm4_ucode_addr = m_pm4_ucode_raddr = 0;
 	m_tex_pal_index = 0;
@@ -2576,85 +2581,238 @@ void ati_rage128_device::draw_cursor(bitmap_rgb32 &bitmap, const rectangle &clip
     DDC monitor, GPIO_MONID and the I2C engine
 ***************************************************************************/
 
-// A generic EDID 1.3 block for a fixed-frequency VGA monitor that only accepts
-// 640x480; there is no specific monitor to copy.
+namespace {
+
+// Selectable DDC monitors.  Mode lists come from Apple's technical
+// specifications for each display; the timings are VESA DMT or Apple's own.
+// Real EDID dumps of these monitors haven't been found, so the identification
+// (manufacturer "MAM", product codes, names) is made up and only the timing
+// content follows the real displays.  GTF is not advertised, so a driver only
+// sees the modes listed here.
+
+struct edid_dtd
+{
+	u32 clock_khz;
+	u16 hactive, hfp, hsync, hbp;
+	u16 vactive, vfp, vsync, vbp;
+	bool hsync_pos, vsync_pos;
+};
+
+struct edid_monitor
+{
+	const char *name;           // display product name descriptor, up to 13 characters
+	u16 product;
+	u8 width_cm, height_cm;
+	u8 established[3];
+	u16 standard[8];            // standard timing codes; unused slots are 0x0101
+	edid_dtd dtd[2];            // dtd[0] is the preferred timing; clock 0 = unused
+	u8 vmin_hz, vmax_hz, hmin_khz, hmax_khz, max_clock_10mhz;
+};
+
+// EDID 1.3 standard timing code; aspect 1 = 4:3, 2 = 5:4
+constexpr u16 std_timing(int width, int aspect, int refresh)
+{
+	return u16(((width / 8 - 31) << 8) | (aspect << 6) | (refresh - 60));
+}
+
+// established timing bits, byte 35
+constexpr u8 EST_720x400_70  = 0x80;
+constexpr u8 EST_640x480_60  = 0x20;
+constexpr u8 EST_640x480_67  = 0x10;    // Apple Macintosh II
+constexpr u8 EST_640x480_72  = 0x08;
+constexpr u8 EST_640x480_75  = 0x04;
+constexpr u8 EST_800x600_56  = 0x02;
+constexpr u8 EST_800x600_60  = 0x01;
+// byte 36
+constexpr u8 EST_800x600_72  = 0x80;
+constexpr u8 EST_800x600_75  = 0x40;
+constexpr u8 EST_832x624_75  = 0x20;    // Apple Macintosh II
+constexpr u8 EST_1024x768_60 = 0x08;
+constexpr u8 EST_1024x768_70 = 0x04;
+constexpr u8 EST_1024x768_75 = 0x02;
+constexpr u8 EST_1280x1024_75 = 0x01;
+// byte 37
+constexpr u8 EST_1152x870_75 = 0x80;    // Apple Macintosh II
+
+constexpr u16 STD_UNUSED = 0x0101;
+
+//                               clock   hact  hfp hsync  hbp  vact vfp vsync vbp  +H     +V
+constexpr edid_dtd DTD_640x480_60   = {  25'175,  640,  16,  96,  48,  480, 10, 2, 33, false, false };    // VESA DMT
+constexpr edid_dtd DTD_1024x768_60  = {  65'000, 1024,  24, 136, 160,  768,  3, 6, 29, false, false };    // VESA DMT
+constexpr edid_dtd DTD_1024x768_75  = {  78'750, 1024,  16,  96, 176,  768,  1, 3, 28, true,  true  };    // VESA DMT
+constexpr edid_dtd DTD_1152x870_75  = { 100'000, 1152,  32, 128, 144,  870,  3, 3, 39, false, false };    // Apple 21"
+constexpr edid_dtd DTD_1600x1200_60 = { 162'000, 1600,  64, 192, 304, 1200,  1, 3, 46, true,  true  };    // VESA DMT
+constexpr edid_dtd DTD_1600x1200_85 = { 229'500, 1600,  64, 192, 304, 1200,  1, 3, 46, true,  true  };    // VESA DMT
+constexpr edid_dtd DTD_NONE = { };
+
+const edid_monitor EDID_MONITORS[] =
+{
+	// 1: generic fixed-frequency VGA monitor, 640x480 at 60, 72 and 75 Hz only.  The
+	// range limits are just wide enough for those modes (31.5-37.9 kHz), so that
+	// drivers deriving modes from them can't go above 640x480.
+	{
+		"MAME MONITOR", 0x0128, 32, 24,
+		{ EST_640x480_60 | EST_640x480_72 | EST_640x480_75, 0, 0 },
+		{ STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED },
+		{ DTD_640x480_60, DTD_NONE },
+		59, 76, 31, 38, 4
+	},
+
+	// 3: Apple Studio Display 15" LCD, January 1999 revision (M6356xx/B), VGA input.
+	// 1024x768 native at 60, 70 or 75 Hz; 832x624 at 75; 800x600 at 56, 72 or 75;
+	// 720x400 at 70; 640x480 at 60, 67, 72 or 75.  Apple's 1024x768@75 runs an
+	// 80 MHz clock, hence the clock limit.
+	{
+		"Studio 15 LCD", 0x0129, 31, 23,
+		{
+			EST_720x400_70 | EST_640x480_60 | EST_640x480_67 | EST_640x480_72 | EST_640x480_75 | EST_800x600_56,
+			EST_800x600_72 | EST_800x600_75 | EST_832x624_75 | EST_1024x768_60 | EST_1024x768_70 | EST_1024x768_75,
+			0
+		},
+		{ STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED },
+		{ DTD_1024x768_60, DTD_NONE },
+		56, 76, 31, 61, 8
+	},
+
+	// 4: Apple Studio Display 17" CRT (M6496, January 1999), 16" viewable Diamondtron,
+	// 30-85 kHz, 48-160 Hz.  640x480 at 60 and 67 Hz, 800x600 at 60 and 85, 832x624
+	// at 75, 1024x768 at 60 and 75, 1152x870 at 75, 1280x1024 at 75, 1600x1200 at 60.
+	{
+		"Studio 17 CRT", 0x012a, 33, 24,
+		{
+			EST_640x480_60 | EST_640x480_67 | EST_800x600_60,
+			EST_832x624_75 | EST_1024x768_60 | EST_1024x768_75 | EST_1280x1024_75,
+			EST_1152x870_75
+		},
+		{ std_timing(800, 1, 85), STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED, STD_UNUSED },
+		{ DTD_1024x768_75, DTD_1600x1200_60 },
+		48, 160, 30, 85, 17
+	},
+
+	// 5: Apple Studio Display 21" CRT (M4868, January 1999), 19.8" viewable Trinitron,
+	// 31.5-106 kHz (the vertical range isn't documented; the limits below cover the
+	// listed modes).  640x480 at 60, 67 and 85 Hz, 800x600 at 85, 832x624 at 75,
+	// 1024x768 at 75 and 85, 1152x870 at 75, 1280x1024 at 75 and 85, 1600x1200 at
+	// 75 and 85.
+	{
+		"Studio 21 CRT", 0x012b, 40, 30,
+		{
+			EST_640x480_60 | EST_640x480_67,
+			EST_832x624_75 | EST_1024x768_75 | EST_1280x1024_75,
+			EST_1152x870_75
+		},
+		{
+			std_timing(640, 1, 85), std_timing(800, 1, 85), std_timing(1024, 1, 85), std_timing(1280, 2, 85),
+			std_timing(1600, 1, 75), std_timing(1600, 1, 85), STD_UNUSED, STD_UNUSED
+		},
+		{ DTD_1152x870_75, DTD_1600x1200_85 },
+		50, 120, 31, 106, 23
+	},
+};
+
+void write_dtd(u8 *d, const edid_dtd &t, int width_mm, int height_mm)
+{
+	const int clk = (t.clock_khz + 5) / 10;
+	const int hb = t.hfp + t.hsync + t.hbp;
+	const int vb = t.vfp + t.vsync + t.vbp;
+	d[0] = clk & 0xff; d[1] = clk >> 8;
+	d[2] = t.hactive & 0xff; d[3] = hb & 0xff; d[4] = ((t.hactive >> 8) << 4) | (hb >> 8);
+	d[5] = t.vactive & 0xff; d[6] = vb & 0xff; d[7] = ((t.vactive >> 8) << 4) | (vb >> 8);
+	d[8] = t.hfp & 0xff; d[9] = t.hsync & 0xff;
+	d[10] = ((t.vfp & 0xf) << 4) | (t.vsync & 0xf);
+	d[11] = ((t.hfp >> 8) << 6) | ((t.hsync >> 8) << 4) | ((t.vfp >> 4) << 2) | (t.vsync >> 4);
+	d[12] = width_mm & 0xff; d[13] = height_mm & 0xff; d[14] = ((width_mm >> 8) << 4) | (height_mm >> 8);
+	d[15] = 0; d[16] = 0;
+	d[17] = 0x18 | (t.vsync_pos ? 0x04 : 0) | (t.hsync_pos ? 0x02 : 0);    // digital separate sync
+}
+
+} // anonymous namespace
+
+// monitor setting 1 and 3 upwards answer DDC
+bool ati_rage128_device::ddc_present()
+{
+	const u32 sel = m_monitor->read() & 7;
+	return sel == 1 || (sel >= 3 && sel < 3 + std::size(EDID_MONITORS) - 1);
+}
+
+// EDID 1.3 block for the selected monitor
 void ati_rage128_device::build_edid()
 {
 	u8 *const e = m_edid;
 	std::fill_n(e, 128, 0);
+	if (!ddc_present())
+		return;
+
+	const u32 sel = m_monitor->read() & 7;
+	const edid_monitor &m = EDID_MONITORS[(sel == 1) ? 0 : (sel - 2)];
 
 	constexpr u8 header[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
 	std::copy(std::begin(header), std::end(header), e);
 
-	// manufacturer "MAM" (compressed ASCII), product 0x0128, serial 1, week 1 of 2000
+	// manufacturer "MAM" (compressed ASCII), serial 1, week 1 of 2000
 	const u16 mfg = ((('M' - '@') << 10) | (('A' - '@') << 5) | ('M' - '@'));
 	e[8] = mfg >> 8;
 	e[9] = mfg & 0xff;
-	e[10] = 0x28; e[11] = 0x01;
+	e[10] = m.product & 0xff; e[11] = m.product >> 8;
 	e[12] = 0x01;
 	e[16] = 1;
 	e[17] = 2000 - 1990;
 	e[18] = 1; e[19] = 3;           // EDID 1.3
 	e[20] = 0x0e;                   // analog, 0.7/0.0 V, separate/composite sync supported
-	e[21] = 32; e[22] = 24;         // 32x24 cm
+	e[21] = m.width_cm; e[22] = m.height_cm;
 	e[23] = 120;                    // gamma 2.20
-	e[24] = 0xea;                   // DPMS standby/suspend/off, RGB colour, preferred timing in DTD 1
+	e[24] = 0xea;                   // DPMS standby/suspend/off, RGB colour, preferred timing in DTD 1, no GTF
 
 	// chromaticity (sRGB-like)
 	constexpr u8 chroma[10] = { 0x5e, 0xc0, 0xa4, 0x59, 0x4a, 0x98, 0x25, 0x20, 0x50, 0x54 };
 	std::copy(std::begin(chroma), std::end(chroma), &e[25]);
 
-	// established timings: 640x480 at 60, 72 and 75 Hz only
-	e[35] = 0x2c;
-	e[36] = 0x00;
-	e[37] = 0x00;
+	e[35] = m.established[0];
+	e[36] = m.established[1];
+	e[37] = m.established[2];
 
-	// standard timings: all unused
-	std::fill_n(&e[38], 16, 0x01);
-
-	// detailed timing 1: 640x480@60 Hz (VESA DMT), 25.175 MHz, H 800 total, V 525 total
+	for (int i = 0; i < 8; i++)
 	{
-		u8 *d = &e[54];
-		const int clk = 2518, ha = 640, hb = 160, va = 480, vb = 45, hso = 16, hsw = 96, vso = 10, vsw = 2;
-		d[0] = clk & 0xff; d[1] = clk >> 8;
-		d[2] = ha & 0xff; d[3] = hb & 0xff; d[4] = ((ha >> 8) << 4) | (hb >> 8);
-		d[5] = va & 0xff; d[6] = vb & 0xff; d[7] = ((va >> 8) << 4) | (vb >> 8);
-		d[8] = hso & 0xff; d[9] = hsw & 0xff;
-		d[10] = ((vso & 0xf) << 4) | (vsw & 0xf);
-		d[11] = ((hso >> 8) << 6) | ((hsw >> 8) << 4) | ((vso >> 4) << 2) | (vsw >> 4);
-		d[12] = 0x40; d[13] = 0x2c; d[14] = 0x21;     // 320x300 mm
-		d[15] = 0; d[16] = 0;
-		d[17] = 0x18;                                 // separate sync, -H -V
+		e[38 + i * 2] = m.standard[i] >> 8;
+		e[39 + i * 2] = m.standard[i] & 0xff;
 	}
 
-	// Range limits just wide enough for the three 640x480 modes (31.5-37.9 kHz),
-	// so that drivers deriving modes from them can't go above 640x480:
-	// 59-76 Hz vertical, 31-38 kHz horizontal, 40 MHz
+	// descriptors: one or two detailed timings, range limits, name, then dummies
+	int desc = 54;
+	for (const edid_dtd &t : m.dtd)
 	{
-		u8 *d = &e[72];
+		if (t.clock_khz)
+		{
+			write_dtd(&e[desc], t, m.width_cm * 10, m.height_cm * 10);
+			desc += 18;
+		}
+	}
+
+	{
+		u8 *d = &e[desc];
 		d[3] = 0xfd;
-		d[5] = 59; d[6] = 76; d[7] = 31; d[8] = 38; d[9] = 4;
-		d[10] = 0x00; d[11] = 0x0a;
+		d[5] = m.vmin_hz; d[6] = m.vmax_hz; d[7] = m.hmin_khz; d[8] = m.hmax_khz; d[9] = m.max_clock_10mhz;
+		d[10] = 0x00; d[11] = 0x0a;     // no secondary timing formula
 		for (int i = 12; i < 18; i++)
 			d[i] = 0x20;
+		desc += 18;
 	}
 
-	// monitor name
 	{
-		u8 *d = &e[90];
+		u8 *d = &e[desc];
 		d[3] = 0xfc;
-		constexpr char name[] = "MAME MONITOR";
 		int i = 0;
-		for (; name[i] && i < 13; i++)
-			d[5 + i] = name[i];
+		for (; m.name[i] && i < 13; i++)
+			d[5 + i] = m.name[i];
 		if (i < 13)
 			d[5 + i++] = 0x0a;
 		for (; i < 13; i++)
 			d[5 + i] = 0x20;
+		desc += 18;
 	}
 
-	// dummy descriptor
-	e[108 + 3] = 0x10;
+	for (; desc < 126; desc += 18)
+		e[desc + 3] = 0x10;
 
 	u8 sum = 0;
 	for (int i = 0; i < 127; i++)
@@ -2674,7 +2832,7 @@ int ati_rage128_device::monid_pins()
 		pins |= (driven ? BIT(r, i) : 1) << i;
 	}
 
-	if ((m_monitor->read() & 3) == 1)
+	if (ddc_present())
 	{
 		// VGA DDC: SDA on MONID1, SCL on MONID2
 		if (!m_ddc_sda_out)
@@ -2688,7 +2846,7 @@ void ati_rage128_device::ddc_update()
 	const u32 r = m_regs[GPIO_MONID / 4];
 	const int sda = BIT(r, 17) ? BIT(r, 1) : 1;
 	const int scl = BIT(r, 18) ? BIT(r, 2) : 1;
-	if ((m_monitor->read() & 3) == 1)
+	if (ddc_present())
 		ddc_clock(scl, sda);
 }
 
@@ -2820,7 +2978,7 @@ void ati_rage128_device::i2c_go()
 	const bool start = BIT(m_i2c_cntl0, 8);
 	const bool receive = BIT(m_i2c_cntl0, 10);
 	const u32 data_count = m_i2c_cntl1 & 0xf;
-	const bool present = (m_monitor->read() & 3) == 1;
+	const bool present = ddc_present();
 
 	m_i2c_cntl0 &= ~((1U << 12) | 0x3);
 
