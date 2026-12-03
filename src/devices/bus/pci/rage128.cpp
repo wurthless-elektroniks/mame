@@ -2012,6 +2012,25 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		gmc_w(val);
 		return;
 
+	// The first four registers of the 3D context block (DST_PITCH_OFFSET_C,
+	// DP_GUI_MASTER_CNTL_C, SC_TOP_LEFT_C, SC_BOTTOM_RIGHT_C) also load the 2D
+	// engine's destination, GUI master control and scissor.  The Mac OS X
+	// accelerator sets up its 2D blits through them alone: after its GUI soft
+	// reset it never writes DP_GUI_MASTER_CNTL, so without this every rectangle
+	// it draws has destination datatype 0.  The 3D state keeps reading its own
+	// copies; whether 2D writes reach the context registers isn't known, so they
+	// don't here.
+	case DST_PITCH_OFFSET_C:
+	case DP_GUI_MASTER_CNTL_C:
+	case SC_TOP_LEFT_C:
+	case SC_BOTTOM_RIGHT_C:
+	{
+		static constexpr u32 twins[4] = { DST_PITCH_OFFSET, DP_GUI_MASTER_CNTL, SC_TOP_LEFT, SC_BOTTOM_RIGHT };
+		m_regs[reg / 4] = val;
+		reg_w(twins[(reg - DST_PITCH_OFFSET_C) / 4], val, ~0U);
+		return;
+	}
+
 	case DP_CNTL:
 		// directions and Y major in m_dp_cntl; the rest (DST_LAST_PEL) in m_regs
 		m_regs[reg / 4] = val;
