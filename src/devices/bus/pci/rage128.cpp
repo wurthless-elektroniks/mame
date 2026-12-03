@@ -6087,7 +6087,7 @@ void ati_rage128_device::setup_raster_state()
 		m_zpitch_logged = m_regs[Z_PITCH_C / 4];
 		LOGTILE("3D destination %s: DST_PITCH_OFFSET_C %08x, Z_OFFSET_C %08x, Z_PITCH_C %08x (%u pixels%s)\n",
 				rs.dst_tiled ? "tiled" : "linear", dpo, m_regs[Z_OFFSET_C / 4], m_regs[Z_PITCH_C / 4],
-				(m_regs[Z_PITCH_C / 4] & 0xfffe) * 8, BIT(m_regs[Z_PITCH_C / 4], 16) ? ", tiled" : "");
+				(m_regs[Z_PITCH_C / 4] & 0x3ff) * 8, BIT(m_regs[Z_PITCH_C / 4], 16) ? ", tiled" : "");
 	}
 	rs.write_mask = m_regs[PLANE_3D_MASK_C / 4] & m_regs[DP_WRITE_MASK / 4];
 
@@ -6119,15 +6119,19 @@ void ati_rage128_device::setup_raster_state()
 	rs.z_func = BIT(zcntl, 4, 3);
 	// Z_STEN_CNTL_C Z_PIX_WIDTH (bits 2:1): 16-bit Z, 24-bit Z with 8-bit stencil
 	// above it, or 32 bits holding 24-bit Z in the upper three bytes.  Z_PITCH_C
-	// is in units of 8 pixels with bit 0 ignored, and bit 16 tiles the Z buffer.
-	// After 86Box.
+	// is in units of 8 pixels, and bit 16 tiles the Z buffer.  86Box ignores
+	// bit 0 of the pitch, but Mac OS X sets odd pitches (47 for a Chess window
+	// 374 pixels wide) and clears its Z buffer at that pitch.  Read at one unit
+	// less, the two pixels past the end of every cleared row land inside the
+	// window, 8 pixels further along on each row, keep a Z of 0 and reject
+	// everything drawn there; the real card shows no such holes.
 	const u32 zpitch = m_regs[Z_PITCH_C / 4];
 	rs.z_width = BIT(zcntl, 1, 2);
 	rs.z_bytes = (rs.z_width == 0) ? 2 : 4;
 	rs.z_max = (rs.z_width == 0) ? 0xffff : 0xff'ffff;
 	rs.z_shift = (rs.z_width == 2) ? 8 : 0;
 	rs.z_base = m_regs[Z_OFFSET_C / 4] & TEX_OFFSET_MASK;
-	rs.z_pitch = (zpitch & 0xfffe) * 8 * rs.z_bytes;
+	rs.z_pitch = (zpitch & 0x3ff) * 8 * rs.z_bytes;
 	rs.z_tiled = BIT(zpitch, 16);
 	rs.stencil = (texcntl & TEX_STENCIL_ENABLE) && (rs.z_width == 1);
 
