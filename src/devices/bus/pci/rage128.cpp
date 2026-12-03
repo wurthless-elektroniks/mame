@@ -3046,7 +3046,16 @@ void ati_rage128_device::gui_reset()
 
 // DP_GUI_MASTER_CNTL is an alias for fields of DP_DATATYPE and DP_MIX, plus
 // "load defaults" controls: a clear SRC/DST pitch-offset or clipping bit
-// reloads that state from the DEFAULT_* registers.
+// reloads that state from the DEFAULT_* registers.  CLR_CMP_CNTL_DIS,
+// AUX_CLIP_DIS and WR_MSK_DIS work the same way: when the GMC is written with
+// one set, the colour compare, the auxiliary scissors or the write mask are
+// loaded with their "off" values, and register writes after the GMC still
+// apply.  The VR/GL manual has WR_MSK_DIS "set" the write masks to 0xffffffff.
+// The Mac OS 9 accelerator depends on it: it highlights the text of an icon
+// name being edited with four fills, each sending a GMC with these bits set
+// and then the write mask and colour compare state they draw with.  The
+// compare mask going back to 0xffffffff with the compare is taken from that
+// sequence, which only swaps the two colours if it does.
 void ati_rage128_device::gmc_w(u32 data)
 {
 	m_gmc = data;
@@ -3057,6 +3066,16 @@ void ati_rage128_device::gmc_w(u32 data)
 			| (BIT(data, 12, 2) << 16)
 			| (BIT(data, 14) << 30);
 	m_dp_mix = (m_dp_mix & ~0x00ff'0700U) | (BIT(data, 24, 3) << 8) | (BIT(data, 16, 8) << 16);
+
+	if (data & GMC_CLR_CMP_CNTL_DIS)
+	{
+		m_regs[CLR_CMP_CNTL / 4] = 0;
+		m_regs[CLR_CMP_MASK / 4] = 0xffff'ffff;
+	}
+	if (data & GMC_AUX_CLIP_DIS)
+		m_regs[AUX_SC_CNTL / 4] = 0;
+	if (data & GMC_WR_MSK_DIS)
+		m_regs[DP_WRITE_MASK / 4] = 0xffff'ffff;
 
 	const u32 def_ofs = m_regs[DEFAULT_OFFSET / 4] & 0x03ff'ffff;
 	const u32 def_pitch = m_regs[DEFAULT_PITCH / 4] & 0x3ff;
@@ -3162,7 +3181,7 @@ bool ati_rage128_device::clip_test(int x, int y) const
 	if (x < 0 || y < 0)
 		return false;
 
-	if (!(m_gmc & GMC_AUX_CLIP_DIS))
+	if (m_regs[AUX_SC_CNTL / 4] & 0x15)
 	{
 		const u32 cntl = m_regs[AUX_SC_CNTL / 4];
 		bool any_or = false, or_hit = false;
@@ -3358,15 +3377,12 @@ void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_in
 	const u32 pitch = dst_pitch_bytes();
 	const u32 dst = read_pixel(m_dst_offset, pitch, bpp, x, y, m_dst_tile);
 
-	if (!(m_gmc & GMC_CLR_CMP_CNTL_DIS) && !color_compare_pass(src, dst))
+	if (!color_compare_pass(src, dst))
 		return;
 
 	u32 res = rop3(BIT(m_dp_mix, 16, 8), pat, src_valid ? src : m_regs[DP_SRC_FRGD_CLR / 4], dst);
-	if (!(m_gmc & GMC_WR_MSK_DIS))
-	{
-		const u32 wmask = m_regs[DP_WRITE_MASK / 4];
-		res = (res & wmask) | (dst & ~wmask);
-	}
+	const u32 wmask = m_regs[DP_WRITE_MASK / 4];
+	res = (res & wmask) | (dst & ~wmask);
 	write_pixel(m_dst_offset, pitch, bpp, x, y, res, m_dst_tile);
 }
 
@@ -3581,12 +3597,12 @@ bool ati_rage128_device::make_fill(int w, int h, int x_step, int y_step, u32 src
 	const int brush = BIT(m_dp_datatype, 8, 4);
 	if ((brush != BRUSH_SOLID_COLOR) && (brush != BRUSH_NONE))
 		return false;
-	if (!(m_gmc & GMC_AUX_CLIP_DIS) && (m_regs[AUX_SC_CNTL / 4] & 0x15))
+	if ((m_regs[AUX_SC_CNTL / 4] & 0x15))
 		return false;
 
 	// with the destination test off, the colour compare only sees the source
 	const u32 cmp = m_regs[CLR_CMP_CNTL / 4];
-	const bool compare = !(m_gmc & GMC_CLR_CMP_CNTL_DIS) && (cmp & 0x0707);
+	const bool compare = (cmp & 0x0707);
 	if (compare && (BIT(cmp, 8, 3) || (BIT(cmp, 0, 3) && !BIT(cmp, 24))))
 		return false;
 	if (compare && !color_compare_pass(src, 0))
@@ -3600,7 +3616,7 @@ bool ati_rage128_device::make_fill(int w, int h, int x_step, int y_step, u32 src
 	f.pat = (brush == BRUSH_SOLID_COLOR) ? m_regs[DP_BRUSH_FRGD_CLR / 4] : 0;
 	f.src = src;
 	const u32 pixel_mask = (f.bpp >= 4) ? ~0U : ((1U << (f.bpp * 8)) - 1);
-	f.wmask = ((m_gmc & GMC_WR_MSK_DIS) ? ~0U : m_regs[DP_WRITE_MASK / 4]) | ~pixel_mask;
+	f.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
 	f.uses_dst = ((f.rop >> 1) ^ f.rop) & 0x55;
 	f.read_dst = f.uses_dst || (f.wmask != ~0U);
 	f.value = rop3(f.rop, f.pat, src, 0);
@@ -3684,9 +3700,9 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 		return false;
 	if (((brush < BRUSH_8X8_COLOR) && (brush & 1)) || (uses_pat && !constant_pat))
 		return false;
-	if (!(m_gmc & GMC_AUX_CLIP_DIS) && (m_regs[AUX_SC_CNTL / 4] & 0x15))
+	if ((m_regs[AUX_SC_CNTL / 4] & 0x15))
 		return false;
-	if (!(m_gmc & GMC_CLR_CMP_CNTL_DIS) && (m_regs[CLR_CMP_CNTL / 4] & 0x0707))
+	if ((m_regs[CLR_CMP_CNTL / 4] & 0x0707))
 		return false;
 	const u32 dwords = u32((u64(w) * u64(h) * u64(bpp) + 3) / 4);
 	if (avail < dwords)
@@ -3707,7 +3723,7 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 	j.rop = rop;
 	j.pat = (brush == BRUSH_SOLID_COLOR) ? m_regs[DP_BRUSH_FRGD_CLR / 4] : 0;
 	const u32 pixel_mask = (bpp >= 4) ? ~0U : ((1U << (bpp * 8)) - 1);
-	j.wmask = ((m_gmc & GMC_WR_MSK_DIS) ? ~0U : m_regs[DP_WRITE_MASK / 4]) | ~pixel_mask;
+	j.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
 	j.read_dst = (((rop >> 1) ^ rop) & 0x55) || (j.wmask != ~0U);
 	j.x0 = m_dst_x;
 	j.y0 = m_dst_y;
@@ -3791,7 +3807,7 @@ bool ati_rage128_device::make_copy(int w, int h, int x_step, int y_step, copy_jo
 	const bool constant_pat = (brush == BRUSH_SOLID_COLOR) || (brush == BRUSH_NONE);
 	if (((brush < BRUSH_8X8_COLOR) && (brush & 1)) || (uses_pat && !constant_pat))
 		return false;
-	if (!(m_gmc & GMC_AUX_CLIP_DIS) && (m_regs[AUX_SC_CNTL / 4] & 0x15))
+	if ((m_regs[AUX_SC_CNTL / 4] & 0x15))
 		return false;
 
 	j.bpp = dst_bpp();
@@ -3804,8 +3820,8 @@ bool ati_rage128_device::make_copy(int w, int h, int x_step, int y_step, copy_jo
 	j.rop = rop;
 	j.pat = (brush == BRUSH_SOLID_COLOR) ? m_regs[DP_BRUSH_FRGD_CLR / 4] : 0;
 	const u32 pixel_mask = (j.bpp >= 4) ? ~0U : ((1U << (j.bpp * 8)) - 1);
-	j.wmask = ((m_gmc & GMC_WR_MSK_DIS) ? ~0U : m_regs[DP_WRITE_MASK / 4]) | ~pixel_mask;
-	j.compare = !(m_gmc & GMC_CLR_CMP_CNTL_DIS) && (m_regs[CLR_CMP_CNTL / 4] & 0x0707);
+	j.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
+	j.compare = (m_regs[CLR_CMP_CNTL / 4] & 0x0707);
 	const bool uses_dst = ((rop >> 1) ^ rop) & 0x55;
 	j.read_dst = uses_dst || j.compare || (j.wmask != ~0U);
 	j.dst_x = m_dst_x;
@@ -4174,10 +4190,10 @@ void ati_rage128_device::scale_block(const u32 *b)
 	const int brush = BIT(m_dp_datatype, 8, 4);
 	const u32 pixel_mask = (j.bpp >= 4) ? ~0U : ((1U << (j.bpp * 8)) - 1);
 	j.fast = (BIT(m_dp_mix, 16, 8) == 0xcc)
-			&& ((m_gmc & GMC_AUX_CLIP_DIS) || !(m_regs[AUX_SC_CNTL / 4] & 0x15))
+			&& !(m_regs[AUX_SC_CNTL / 4] & 0x15)
 			&& !((brush < BRUSH_8X8_COLOR) && (brush & 1));
-	j.compare = !(m_gmc & GMC_CLR_CMP_CNTL_DIS) && (m_regs[CLR_CMP_CNTL / 4] & 0x0707);
-	j.wmask = ((m_gmc & GMC_WR_MSK_DIS) ? ~0U : m_regs[DP_WRITE_MASK / 4]) | ~pixel_mask;
+	j.compare = (m_regs[CLR_CMP_CNTL / 4] & 0x0707);
+	j.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
 	j.clip_l = std::max<s32>(m_sc_left, 0);
 	j.clip_r = m_sc_right;
 	j.clip_t = std::max<s32>(m_sc_top, 0);
