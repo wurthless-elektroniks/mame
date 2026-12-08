@@ -448,8 +448,8 @@ private:
 		BM_PTR                  // ring read pointer writeback
 	};
 
-	static constexpr u32 MMIO_SIZE = 0x4000;       // register file
-	static constexpr u32 REG_BAR_SIZE = 0x8000;    // BAR2 decode, the registers twice; see the TODO list
+	static constexpr u32 MMIO_SIZE = 0x2000;       // register file
+	static constexpr u32 REG_BAR_SIZE = 0x4000;    // BAR2: the register file twice
 	static constexpr u32 PACKET_MAX = 0x4000;
 	static constexpr u32 I2C_FIFO_SIZE = 16;
 	static constexpr u32 GART_CACHE_SIZE = 64;
@@ -578,6 +578,8 @@ private:
 	// register access
 	u32 mmio_r(offs_t offset, u32 mem_mask = ~0);
 	void mmio_w(offs_t offset, u32 data, u32 mem_mask = ~0);
+	u32 host_reg_r(u32 reg, u32 mem_mask);
+	void host_reg_w(u32 reg, u32 data, u32 mem_mask);
 	u32 reg_r(u32 reg, u32 mem_mask);
 	void reg_w(u32 reg, u32 data, u32 mem_mask);
 	u32 config_mirror_r(u32 reg);
@@ -586,7 +588,7 @@ private:
 	u32 fb_r(offs_t offset, u32 mem_mask = ~0);
 	void fb_w(offs_t offset, u32 data, u32 mem_mask = ~0);
 	u32 aperture_r(u32 byte_addr, bool surfaces);
-	void aperture_w(u32 byte_addr, u32 data, u32 mem_mask, bool surfaces);
+	void aperture_w(u32 byte_addr, u32 data, u32 mem_mask, bool surfaces, bool swapper = true);
 	u32 surface_xlate(u32 addr) const;
 	void update_surfaces();
 	void fb_map(address_map &map) ATTR_COLD;

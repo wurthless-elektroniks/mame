@@ -24,10 +24,11 @@
                 (CONFIG_CNTL bits 1:0 and 3:2).
         BAR1    256 byte I/O window onto MMIO 0x00-0xff, including the
                 MM_INDEX/MM_DATA pair that reaches every register.
-        BAR2    Register aperture: 16 KiB of registers, decoded as 32 KiB
-                with the registers again in the upper half (see TODO).
-                PCI config space is mirrored at 0xf00, read-only apart from
-                the command register.
+        BAR2    16 KiB: the 8 KiB register file twice, as register apertures
+                0 and 1 (CONFIG_REG_1_BASE points at the second).  PCI config
+                space is mirrored read-only at 0xf00.  CONFIG_CNTL
+                APER_REG_ENDIAN byte-swaps every register access, through
+                either aperture or BAR1.
         ROM     Option ROM: x86 VGA BIOS on PC boards; Open Firmware
                 FCode with the Mac OS "ndrv" embedded on Mac boards.  The
                 Apple OEM GL ROM image is 74 KiB, so that board decodes at
@@ -111,6 +112,7 @@
             - CI4 nibble order
             - chip revisions: the Win9x driver only knows Rage 128 GL/VR
               revisions 2 and 3, but the Apple card reports revision 0
+              (confirmed on hardware for the Apple card)
             - HOST_BIG_ENDIAN_EN swapping colour host data per pixel and
               leaving mono host data alone
             - the CNTL_TRANS_BITBLT payload: CLR_CMP_CNTL, CLR_CMP_CLR_SRC and
@@ -125,11 +127,6 @@
               deciding whether the final point is drawn
             - memory-source rectangles ignoring SRC_X/SRC_Y and the source
               scissor when the ROP doesn't use the source
-            - the size of BAR2 and what lives at its offset 0x4000.  On the
-              Beige G3 a Mac OS 9 driver writes PIO FIFO packets to 0x5000 and
-              host data to HOST_DATA0-7 at 0x57c0-0x57dc, byte-reversed like
-              its other register writes, so the upper half is taken to repeat
-              the registers unswapped
             - the name of TEX_CNTL_C bit 13, taken from the Rage Pro's
               TEX_AMASK_AEN.  Its effect (texels with alpha 0 aren't drawn)
               matches real hardware for Nanosaur's leaves; Unreal's masked
@@ -146,6 +143,18 @@
         - Unreal under RAVE has other renderer problems of its own, such as
           missing fog; compare with real hardware before treating one as an
           emulation bug.
+
+    Checked on a real Apple OEM Rage 128 GL PCI card (1002:5245 rev 00):
+        - BAR sizes; config mirror contents and read-only behaviour; the PM
+          capability (D1, no D2); CONFIG_APER_* and CONFIG_REG_* values
+        - register aperture 1 at BAR2 + 0x2000, and APER_REG_ENDIAN swapping
+          both register apertures and BAR1
+        - MM_INDEX picking registers by its low 13 bits; MM_DATA into VRAM
+          swapping reads through the aperture's swapper but not writes
+        - linear aperture endian modes 0-3 (3 is modes 1 and 2 at once, ORed)
+        - PLL byte access through CLOCK_CNTL_DATA, power-on PLL control
+          bytes, AGP_PLL_CNTL and MEM_SDRAM_MODE_REG
+        - the PLL reference crystal (29.498 MHz, FEI CXO-52B)
 
     Hardware references used:
         - XFree86/X.Org r128 driver (r128_reg.h is derived from ATI's
@@ -272,6 +281,7 @@ enum : u32
 	CONFIG_REG_APER_SIZE    = 0x0110,
 	CONFIG_MEMSIZE_EMBEDDED = 0x0114,
 	MEM_CNTL                = 0x0140,
+	MEM_SDRAM_MODE_REG      = 0x0158,
 	AGP_BASE                = 0x0170,
 	AGP_CNTL                = 0x0174,
 	AGP_APER_OFFSET         = 0x0178,
@@ -494,7 +504,8 @@ enum : int
 	PLL_MCLK_CNTL           = 0x0f,
 	PLL_P2PLL_CNTL          = 0x2a,
 	PLL_P2PLL_REF_DIV       = 0x2b,
-	PLL_P2PLL_DIV_0         = 0x2c
+	PLL_P2PLL_DIV_0         = 0x2c,
+	PLL_AGP_PLL_CNTL        = 0x10
 };
 
 // GEN_INT_CNTL / GEN_INT_STATUS
@@ -558,15 +569,22 @@ constexpr u32 BM_GLOBAL_FORCE_TO_PCI = 1U << 23;
 // GUI DMA descriptor command word
 constexpr u32 BM_CMD_EOL = 1U << 31;
 
-// PLL reference: the 29.50 MHz value drivers assume when no BIOS PLL block is found.
+// PLL reference crystal: 29.498 MHz on the Apple OEM Rage 128 GL (FEI CXO-52B oscillator).
+// Drivers round it to the 29.50 MHz they assume when no BIOS PLL block is found;
 // ATI's NT miniport falls back to reference divider 64 and a 118-236 MHz VCO for it.
-constexpr u32 REF_CLOCK = 29'500'000;
+constexpr u32 REF_CLOCK = 29'498'000;
 constexpr u32 REF_DIV_DEFAULT = 0x40;
 constexpr double VCO_MIN = 118'000'000.0, VCO_MAX = 236'000'000.0;
 
 // Card address of the AGP/GART window.  Linux (R128_AGP_OFFSET) and Mac OS X both
 // put GART memory at 32 MiB in the card's address space.
 constexpr u32 AGP_WINDOW_BASE = 0x0200'0000;
+
+// PPLL_CNTL, XPLL_CNTL and MPLL_CNTL low byte: reset and sleep are set at power-on.
+// Bits 5:3 read back as zero on a real card whatever is written.
+constexpr u32 PLL_CNTL_RESET = 1U << 0;
+constexpr u32 PLL_CNTL_SLEEP = 1U << 1;
+constexpr u32 PLL_CNTL_NOREAD = 0x38;
 
 // PPLL post divider encoding; value 5 is reserved (assumed /16 as on later ATI parts)
 constexpr int PLL_POST_DIV[8] = { 1, 2, 4, 8, 3, 16, 6, 12 };
@@ -625,6 +643,8 @@ inline u32 aperture_swap(u32 data, int mode)
 	{
 	case 1: return ((data & 0x00ff'00ff) << 8) | ((data >> 8) & 0x00ff'00ff);
 	case 2: return swapendian_int32(data);
+	// both swappers at once, outputs ORed: lane n gets bytes n ^ 1 and 3 - n
+	case 3: return ((data & 0x00ff'00ff) << 8) | ((data >> 8) & 0x00ff'00ff) | swapendian_int32(data);
 	default: return data;
 	}
 }
@@ -1229,9 +1249,16 @@ void ati_rage128_device::device_reset()
 	m_regs[DEFAULT_SC_BOTTOM_RIGHT / 4] = 0x1fff'1fff;
 	m_regs[GPIO_MONID / 4] = 0;
 
-	// PLL defaults resembling a BIOS-initialised card, so that drivers which
-	// read the dividers back (Linux on PowerPC does) get sane numbers.  The
+	m_regs[MEM_SDRAM_MODE_REG / 4] = 0x0030'0000;   // as read from a real card at power-on
+
+	// The PLL control registers power up asleep and held in reset, as on a real
+	// card.  The dividers resemble a BIOS-initialised card instead, so that
+	// drivers which read them back (Linux on PowerPC does) get sane numbers.  The
 	// reference divider is the one ATI's NT miniport uses for a 29.5 MHz crystal.
+	m_pll[PLL_PPLL_CNTL] = PLL_CNTL_RESET | PLL_CNTL_SLEEP;
+	m_pll[PLL_XPLL_CNTL] = PLL_CNTL_RESET | PLL_CNTL_SLEEP;
+	m_pll[PLL_MPLL_CNTL] = PLL_CNTL_RESET | PLL_CNTL_SLEEP;
+	m_pll[PLL_AGP_PLL_CNTL] = 0x0c77'0000;
 	m_pll[PLL_PPLL_REF_DIV] = REF_DIV_DEFAULT;
 	m_pll[PLL_PPLL_DIV_3] = 0x0003'01b5;     // VCO 201.4 MHz / 8 = 25.18 MHz
 	m_pll[PLL_VCLK_ECP_CNTL] = 0x0000'0003;  // VCLK from PPLL, ECP divider 1
@@ -1329,7 +1356,7 @@ u32 ati_rage128_device::config_mirror_r(u32 reg)
 	case 0x50: return (m_chip_flags & CHIP_AGP) ? (0x02 | (0x5c << 8) | (0x10 << 16)) : 0;
 	case 0x54: return (m_chip_flags & CHIP_AGP) ? ((0x1fU << 24) | (1U << 9) | ((m_chip_flags & CHIP_AGP4X) ? 0x7 : 0x3)) : 0;
 	case 0x58: return (m_chip_flags & CHIP_AGP) ? m_agp_command : 0;
-	case 0x5c: return 0x01 | (0x0602U << 16);      // PM, end of list, v1.1, D1 and D2 supported
+	case 0x5c: return 0x01 | (0x0202U << 16);      // PM, end of list, v1.1, D1 supported (not D2)
 	case 0x60: return m_pmcsr;
 	default: return 0;
 	}
@@ -1349,6 +1376,7 @@ void ati_rage128_device::mmio_map(address_map &map)
 {
 	map(0x0000, REG_BAR_SIZE - 1).rw(FUNC(ati_rage128_device::mmio_r), FUNC(ati_rage128_device::mmio_w));
 	map(0x03b0, 0x03df).m(m_vga, FUNC(ati_rage128_vga_device::io_map));
+	map(MMIO_SIZE + 0x03b0, MMIO_SIZE + 0x03df).m(m_vga, FUNC(ati_rage128_vga_device::io_map));
 }
 
 // BAR1 mirrors the first 256 bytes of the register aperture
@@ -1411,14 +1439,16 @@ u32 ati_rage128_device::aperture_r(u32 byte_addr, bool surfaces)
 	return aperture_swap(get_u32le(&m_vram[addr]), swap);
 }
 
-void ati_rage128_device::aperture_w(u32 byte_addr, u32 data, u32 mem_mask, bool surfaces)
+void ati_rage128_device::aperture_w(u32 byte_addr, u32 data, u32 mem_mask, bool surfaces, bool swapper)
 {
-	const int swap = BIT(m_regs[CONFIG_CNTL / 4], BIT(byte_addr, 25) ? 2 : 0, 2);
+	const int swap = swapper ? BIT(m_regs[CONFIG_CNTL / 4], BIT(byte_addr, 25) ? 2 : 0, 2) : 0;
 	u32 addr = byte_addr & m_vram_mask & ~3U;
 	if (surfaces && m_surf_on)
 		addr = surface_xlate(addr);
 	wait_for_vram_write(addr);
-	data = aperture_swap(data, swap);
+	// Mode 3 ORs lanes together.  A real card ORs in whatever is on the byte
+	// lanes outside the access too (usually zero, not always); take it as zero.
+	data = aperture_swap(data & mem_mask, swap);
 	mem_mask = aperture_swap(mem_mask, swap);
 	u32 v = get_u32le(&m_vram[addr]);
 	COMBINE_DATA(&v);
@@ -1459,12 +1489,29 @@ void ati_rage128_device::update_surfaces()
 
 u32 ati_rage128_device::mmio_r(offs_t offset, u32 mem_mask)
 {
-	return reg_r(offset << 2, mem_mask);
+	return host_reg_r(offset << 2, mem_mask);
 }
 
 void ati_rage128_device::mmio_w(offs_t offset, u32 data, u32 mem_mask)
 {
-	reg_w(offset << 2, data, mem_mask);
+	host_reg_w(offset << 2, data, mem_mask);
+}
+
+// Register accesses from the bus (both register apertures and BAR1) go through
+// the APER_REG_ENDIAN swapper; MM_DATA's indirect accesses don't swap again.
+u32 ati_rage128_device::host_reg_r(u32 reg, u32 mem_mask)
+{
+	if (!BIT(m_regs[CONFIG_CNTL / 4], 4))
+		return reg_r(reg, mem_mask);
+	return swapendian_int32(reg_r(reg, swapendian_int32(mem_mask)));
+}
+
+void ati_rage128_device::host_reg_w(u32 reg, u32 data, u32 mem_mask)
+{
+	if (!BIT(m_regs[CONFIG_CNTL / 4], 4))
+		reg_w(reg, data, mem_mask);
+	else
+		reg_w(reg, swapendian_int32(data), swapendian_int32(mem_mask));
 }
 
 /***************************************************************************
@@ -1488,12 +1535,15 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 
 	case MM_DATA:
 	{
+		// the register index wraps at the register file, so MM_INDEX can
+		// point at itself (it reads back) or at MM_DATA (not known; 0 here)
 		const u32 index = m_regs[MM_INDEX / 4];
 		if (BIT(index, 31))
 			return aperture_r(index & 0x7fff'ffff, false);
-		if ((index & ~3) == MM_DATA || (index & ~3) == MM_INDEX)
+		const u32 target = index & (MMIO_SIZE - 1) & ~3;
+		if (target == MM_DATA)
 			return 0;
-		return reg_r(index & 0x7fff'fffc, mem_mask);
+		return reg_r(target, mem_mask);
 	}
 
 	case CLOCK_CNTL_DATA:
@@ -1573,7 +1623,7 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return 0x200'0000;
 
 	case CONFIG_REG_1_BASE:
-		return bank_infos[2].adr & ~(REG_BAR_SIZE - 1);
+		return (bank_infos[2].adr & ~(REG_BAR_SIZE - 1)) + MMIO_SIZE;
 
 	case CONFIG_REG_APER_SIZE:
 		return MMIO_SIZE;
@@ -1680,14 +1730,11 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 {
 	reg &= (MMIO_SIZE - 1) & ~3;
 
-	// The configuration mirror is read-only apart from the command register:
-	// Mac OS X sets bus master enable through MMIO 0xf04.
+	// The configuration mirror is read-only, command register included: the
+	// Mac OS X kext's bus master enable through MMIO 0xf04 does nothing on a
+	// real card.
 	if (reg >= PCI_MIRROR && reg < PCI_MIRROR + 0x100)
-	{
-		if ((reg == PCI_MIRROR + 0x04) && ACCESSING_BITS_0_15)
-			command_w(0, u16(data), u16(mem_mask));
 		return;
-	}
 
 	const u32 old = m_regs[reg / 4];
 	u32 val = old;
@@ -1720,18 +1767,28 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 	{
 	case MM_DATA:
 	{
+		// VRAM writes through MM_DATA skip the aperture swapper, though reads use it
 		const u32 index = m_regs[MM_INDEX / 4];
+		const u32 target = index & (MMIO_SIZE - 1) & ~3;
 		if (BIT(index, 31))
-			aperture_w(index & 0x7fff'ffff, data, mem_mask, false);
-		else if ((index & ~3) != MM_DATA && (index & ~3) != MM_INDEX)
-			reg_w(index & 0x7fff'fffc, data, mem_mask);
+			aperture_w(index & 0x7fff'ffff, data, mem_mask, false, false);
+		else if (target != MM_DATA && target != MM_INDEX)
+			reg_w(target, data, mem_mask);
 		return;
 	}
 
 	case CLOCK_CNTL_DATA:
+		// A window onto the selected PLL register: a partial write leaves the
+		// register's other bytes alone.  The Mac Open Firmware driver writes the
+		// PLL registers a byte at a time.
 		m_regs[reg / 4] = val;
 		if (BIT(m_regs[CLOCK_CNTL_INDEX / 4], 7))
-			pll_w(m_regs[CLOCK_CNTL_INDEX / 4] & 0x3f, val);
+		{
+			const int index = m_regs[CLOCK_CNTL_INDEX / 4] & 0x3f;
+			u32 pll = pll_r(index);
+			COMBINE_DATA(&pll);
+			pll_w(index, pll);
+		}
 		return;
 
 	case CLOCK_CNTL_INDEX:
@@ -2133,6 +2190,12 @@ void ati_rage128_device::pll_w(int index, u32 data)
 	case PLL_P2PLL_REF_DIV:
 		// atomic updates complete immediately, so the update bit never reads back as set
 		m_pll[index] = data & ~0x8000;
+		break;
+
+	case PLL_PPLL_CNTL:
+	case PLL_XPLL_CNTL:
+	case PLL_MPLL_CNTL:
+		m_pll[index] = data & ~PLL_CNTL_NOREAD;
 		break;
 
 	default:
