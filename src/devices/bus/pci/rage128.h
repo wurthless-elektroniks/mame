@@ -622,6 +622,7 @@ private:
 	void i2c_go();
 
 	// GUI engine
+	void gui_power_on();
 	void gui_reset();
 	void gmc_w(u32 data);
 	u32 gmc_r() const;
@@ -633,6 +634,8 @@ private:
 	bool clip_test(int x, int y) const;
 	bool pattern_pixel(int x, int y, u32 &color, int line_index) const;
 	bool color_compare_pass(u32 src, u32 dst) const;
+	bool color_compare_active() const;
+	bool color_compare_reads_source() const;
 	void plot(int x, int y, u32 src, bool src_valid, int line_index);
 	void gui_trigger_rect();
 	bool make_fill(int w, int h, int x_step, int y_step, u32 src, fill_job &f, bool &draws);

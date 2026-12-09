@@ -1299,7 +1299,7 @@ void ati_rage128_device::device_reset()
 	gart_flush();
 	update_surfaces();
 
-	gui_reset();
+	gui_power_on();
 	m_vline_timer->adjust(attotime::never);
 	update_irq();
 }
@@ -1629,7 +1629,7 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return MMIO_SIZE;
 
 	case PC_NGUI_CTLSTAT:
-		// flushes complete instantly
+		// flushes complete instantly; the status bits 31:24 aren't stored (reg_w)
 		return m_regs[reg / 4] & ~0x8000'00ffU;
 
 	case PC_GUI_CTLSTAT:
@@ -1688,16 +1688,20 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return (m_regs[reg / 4] & ~0xffU) | m_tex_pal_index;
 
 	case DST_OFFSET:            return m_dst_offset;
-	case DST_PITCH:             return m_dst_pitch;
+	case DST_PITCH:             return m_dst_pitch | (m_regs[reg / 4] & 0x7'0000);
 	case SRC_OFFSET:            return m_src_offset;
 	case SRC_PITCH:             return m_src_pitch;
-	case DST_PITCH_OFFSET:      return (m_dst_offset >> 5) | (m_dst_pitch << 21) | (m_dst_tile ? 0x8000'0000 : 0);
-	case SRC_PITCH_OFFSET:      return (m_src_offset >> 5) | (m_src_pitch << 21) | (m_src_tile ? 0x8000'0000 : 0);
+	// DST_PITCH_OFFSET, SRC_PITCH_OFFSET, DST_Y_X, SC_TOP_LEFT and SC_BOTTOM_RIGHT only
+	// load the separate registers they're made of: on a real card they read 0, even
+	// straight after a write (pcipoke, rage128_2d.py).  The other combined forms
+	// (DST_X_Y, SRC_Y_X, the HEIGHT_WIDTH registers, ...) haven't been checked.
+	case DST_PITCH_OFFSET:      return 0;
+	case SRC_PITCH_OFFSET:      return 0;
 	case DST_X:                 return m_dst_x & 0x3fff;
 	case DST_Y:                 return m_dst_y & 0x3fff;
 	case SRC_X:                 return m_src_x & 0x3fff;
 	case SRC_Y:                 return m_src_y & 0x3fff;
-	case DST_Y_X:               return (u32(m_dst_y & 0xffff) << 16) | (m_dst_x & 0xffff);
+	case DST_Y_X:               return 0;
 	case DST_X_Y:               return (u32(m_dst_x & 0xffff) << 16) | (m_dst_y & 0xffff);
 	case SRC_Y_X:               return (u32(m_src_y & 0xffff) << 16) | (m_src_x & 0xffff);
 	case SRC_X_Y:               return (u32(m_src_x & 0xffff) << 16) | (m_src_y & 0xffff);
@@ -1709,8 +1713,8 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 	case SC_RIGHT:              return m_sc_right & 0x3fff;
 	case SC_TOP:                return m_sc_top & 0x3fff;
 	case SC_BOTTOM:             return m_sc_bottom & 0x3fff;
-	case SC_TOP_LEFT:           return (u32(m_sc_top & 0xffff) << 16) | (m_sc_left & 0xffff);
-	case SC_BOTTOM_RIGHT:       return (u32(m_sc_bottom & 0xffff) << 16) | (m_sc_right & 0xffff);
+	case SC_TOP_LEFT:           return 0;
+	case SC_BOTTOM_RIGHT:       return 0;
 	case SRC_SC_RIGHT:          return m_src_sc_right & 0x3fff;
 	case SRC_SC_BOTTOM:         return m_src_sc_bottom & 0x3fff;
 	case SRC_SC_BOTTOM_RIGHT:   return (u32(m_src_sc_bottom & 0xffff) << 16) | (m_src_sc_right & 0xffff);
@@ -1991,8 +1995,14 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		return;
 
 	// GUI engine
-	case DST_OFFSET:            m_dst_offset = val & 0x03ff'ffff; return;
-	case DST_PITCH:             m_dst_pitch = val & 0x3ff; return;
+	// On a real card DST_OFFSET and DEFAULT_OFFSET keep bits 25:4 only, DST_PITCH
+	// bits 9:0 and 18:16 and DEFAULT_PITCH bits 9:0 and 16 (what the high pitch
+	// bits do isn't known).  A fill with DEFAULT_OFFSET 0x8004 lands at 0x8000.
+	case DST_OFFSET:            m_dst_offset = val & 0x03ff'fff0; return;
+	case DST_PITCH:
+		m_dst_pitch = val & 0x3ff;
+		m_regs[reg / 4] = val & 0x7'0000;
+		return;
 	case SRC_OFFSET:            m_src_offset = val & 0x03ff'ffff; return;
 	case SRC_PITCH:             m_src_pitch = val & 0x3ff; return;
 	case DST_PITCH_OFFSET:
@@ -2089,8 +2099,9 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 	}
 
 	case DP_CNTL:
-		// directions and Y major in m_dp_cntl; the rest (DST_LAST_PEL) in m_regs
-		m_regs[reg / 4] = val;
+		// directions and Y major in m_dp_cntl; the rest (DST_LAST_PEL) in m_regs.
+		// A real card keeps bits 8:0, 15 and 17:16.
+		m_regs[reg / 4] = val & 0x0003'81ff;
 		m_dp_cntl = val & 0x7;
 		return;
 
@@ -2098,16 +2109,39 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		m_dp_cntl = (BIT(val, 31) << 0) | (BIT(val, 15) << 1) | (BIT(val, 2) << 2);
 		return;
 
+	// the bits a real card keeps (pcipoke, rage128_2d.py)
 	case DP_DATATYPE:
-		m_dp_datatype = val;
+		m_dp_datatype = val & 0xe003'0f0f;
 		return;
 
 	case DP_MIX:
-		m_dp_mix = val;
+		m_dp_mix = val & 0x00ff'0700;
+		return;
+
+	case DEFAULT_OFFSET:
+		m_regs[reg / 4] = val & 0x03ff'fff0;
 		return;
 
 	case DEFAULT_PITCH:
-		m_regs[reg / 4] = val & 0x3ff;
+		m_regs[reg / 4] = val & 0x0001'03ff;
+		return;
+
+	case DEFAULT_SC_BOTTOM_RIGHT:
+		m_regs[reg / 4] = val & 0x3fff'3fff;
+		return;
+
+	case CLR_CMP_CNTL:
+		m_regs[reg / 4] = val & 0x0300'0707;
+		return;
+
+	case AUX_SC_CNTL:
+		m_regs[reg / 4] = val & 0x3f;
+		return;
+
+	// bits 31:24 are status (DIRTY, BUSY...), not stored from a write
+	case PC_NGUI_CTLSTAT:
+	case PC_GUI_CTLSTAT:
+		m_regs[reg / 4] = val & 0x00ff'ffff;
 		return;
 
 	case WAIT_UNTIL:
@@ -3107,7 +3141,8 @@ void ati_rage128_device::i2c_go()
     written, so the FIFO always reports free and the engine idle.
 ***************************************************************************/
 
-void ati_rage128_device::gui_reset()
+// Power-on state of the 2D engine's registers (not measured on a card).
+void ati_rage128_device::gui_power_on()
 {
 	m_dst_offset = m_dst_pitch = m_src_offset = m_src_pitch = 0;
 	m_dst_tile = m_src_tile = false;
@@ -3120,6 +3155,17 @@ void ati_rage128_device::gui_reset()
 	m_dp_cntl = 3;
 	m_dp_datatype = 0;
 	m_dp_mix = 0;
+	gui_reset();
+}
+
+// GEN_RESET_CNTL SOFT_RESET_GUI.  On a real card it changes no register that
+// reads back: GMC, DP_DATATYPE, DP_MIX, DP_CNTL, the DEFAULT_* registers,
+// scissors, destination offset/pitch and position, colours, write mask,
+// compare and aux scissors all survive it (pcipoke, rage128_2d.py
+// r128_engine_reset).  Only state that can't be read goes: a host data
+// transfer in progress and the packet parser.
+void ati_rage128_device::gui_reset()
+{
 	m_host = host_xfer();
 	m_host.active = false;
 	m_packet_count = 0;
@@ -3142,11 +3188,13 @@ void ati_rage128_device::gmc_w(u32 data)
 {
 	m_gmc = data;
 
-	m_dp_datatype = (m_dp_datatype & ~0x4003'0f0fU)
+	// on a real card bit 15 (CONVERSION_TEMP) goes to DP_DATATYPE bit 31 too
+	m_dp_datatype = (m_dp_datatype & ~0xc003'0f0fU)
 			| BIT(data, 8, 4)
 			| (BIT(data, 4, 4) << 8)
 			| (BIT(data, 12, 2) << 16)
-			| (BIT(data, 14) << 30);
+			| (BIT(data, 14) << 30)
+			| (BIT(data, 15) << 31);
 	m_dp_mix = (m_dp_mix & ~0x00ff'0700U) | (BIT(data, 24, 3) << 8) | (BIT(data, 16, 8) << 16);
 
 	if (data & GMC_CLR_CMP_CNTL_DIS)
@@ -3194,11 +3242,13 @@ void ati_rage128_device::gmc_w(u32 data)
 
 u32 ati_rage128_device::gmc_r() const
 {
-	return (m_gmc & 0xf800'800fU)
+	// a real card reads bit 31 (LD_BRUSH_Y_X) as 0 and bit 15 from DP_DATATYPE bit 31
+	return (m_gmc & 0x7800'000fU)
 			| (BIT(m_dp_datatype, 8, 4) << 4)
 			| (BIT(m_dp_datatype, 0, 4) << 8)
 			| (BIT(m_dp_datatype, 16, 2) << 12)
 			| (BIT(m_dp_datatype, 30) << 14)
+			| (BIT(m_dp_datatype, 31) << 15)
 			| (BIT(m_dp_mix, 16, 8) << 16)
 			| (BIT(m_dp_mix, 8, 3) << 24);
 }
@@ -3383,32 +3433,65 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index)
 	return true;
 }
 
-// CLR_CMP_CNTL functions select when the pixel is written:
-// 0 always, 1 never, 4 when equal to the compare colour, 5 when different
+// Colour compare, as measured on a real card (pcipoke, rage128_2d_fill.py
+// r128_fill_color_compare).  CLR_CMP_SRC (bits 25:24) chooses the tests: 0 the
+// destination function only, 1 the source function only, 2 both, 3 none.  The
+// source function tests the source pixel; a fill with a memory source reads it
+// for this even when its ROP doesn't use it.  Functions: 0 draws always, 1 never,
+// 4 where the value equals the compare colour, 5 where it differs; 2, 3, 6 and 7
+// draw always as a source function and never as a destination function.  Only
+// the pixel's bits are compared.  The Mac OS 9 accelerator's TRANS_BITBLT sends
+// 0x01000005: source function only, draw where the source isn't the key.
 bool ati_rage128_device::color_compare_pass(u32 src, u32 dst) const
 {
 	const u32 cntl = m_regs[CLR_CMP_CNTL / 4];
-	const u32 mask = m_regs[CLR_CMP_MASK / 4];
+	const int bpp = dst_bpp();
+	const u32 mask = m_regs[CLR_CMP_MASK / 4] & (((bpp >= 4) || !bpp) ? ~0U : ((1U << (bpp * 8)) - 1));
 
-	auto test = [mask] (int fn, u32 value, u32 ref) -> bool {
+	auto test = [mask] (int fn, u32 value, u32 ref, bool other) -> bool {
 		switch (fn)
 		{
 		case 0: return true;
 		case 1: return false;
 		case 4: return (value & mask) == (ref & mask);
 		case 5: return (value & mask) != (ref & mask);
-		default: return true;
+		default: return other;
 		}
 	};
 
-	const int fn_src = cntl & 7;
-	const int fn_dst = (cntl >> 8) & 7;
-	bool pass = true;
-	if (fn_src)
-		pass = BIT(cntl, 24) ? test(fn_src, src, m_regs[CLR_CMP_CLR_SRC / 4]) : test(fn_src, dst, m_regs[CLR_CMP_CLR_SRC / 4]);
-	if (pass && fn_dst)
-		pass = test(fn_dst, dst, m_regs[CLR_CMP_CLR_DST / 4]);
-	return pass;
+	const bool src_ok = test(BIT(cntl, 0, 3), src, m_regs[CLR_CMP_CLR_SRC / 4], true);
+	const bool dst_ok = test(BIT(cntl, 8, 3), dst, m_regs[CLR_CMP_CLR_DST / 4], false);
+	switch (BIT(cntl, 24, 2))
+	{
+	case 0: return dst_ok;
+	case 1: return src_ok;
+	case 2: return src_ok && dst_ok;
+	default: return true;
+	}
+}
+
+// whether the colour compare can leave a pixel alone
+bool ati_rage128_device::color_compare_active() const
+{
+	const u32 cntl = m_regs[CLR_CMP_CNTL / 4];
+	const int src_fn = BIT(cntl, 0, 3);
+	const bool src_active = (src_fn == 1) || (src_fn == 4) || (src_fn == 5);
+	const bool dst_active = BIT(cntl, 8, 3) != 0;
+	switch (BIT(cntl, 24, 2))
+	{
+	case 0: return dst_active;
+	case 1: return src_active;
+	case 2: return src_active || dst_active;
+	default: return false;
+	}
+}
+
+// whether the colour compare tests the source pixel
+bool ati_rage128_device::color_compare_reads_source() const
+{
+	const u32 cntl = m_regs[CLR_CMP_CNTL / 4];
+	const int src_fn = BIT(cntl, 0, 3);
+	return ((src_fn == 1) || (src_fn == 4) || (src_fn == 5)) && ((BIT(cntl, 24, 2) == 1) || (BIT(cntl, 24, 2) == 2));
 }
 
 // ROP3: bit (P<<2 | S<<1 | D) of the code gives the result
@@ -3468,6 +3551,10 @@ void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_in
 	write_pixel(m_dst_offset, pitch, bpp, x, y, res, m_dst_tile);
 }
 
+// A rectangle leaves DST_X and DST_Y where they were: a real card doesn't move
+// DST_Y down past the rectangle as the mach64 does (pcipoke, rage128_2d.py, solid
+// fills; blits are taken to match until they're checked).  Host data transfers
+// and lines still leave the position after their last pixel here.
 void ati_rage128_device::gui_trigger_rect()
 {
 	const int w = m_dst_width, h = m_dst_height;
@@ -3520,7 +3607,6 @@ void ati_rage128_device::gui_trigger_rect()
 					do_fill(f, 0, 1);
 				}
 			}
-			m_dst_y += h * y_step;
 			return;
 		}
 	}
@@ -3556,6 +3642,14 @@ void ati_rage128_device::gui_trigger_rect()
 	// and ROP 0xf0 (PATCOPY), leaving SRC_X/SRC_Y wherever the last blit finished;
 	// clipping those against SRC_SC_BOTTOM_RIGHT cut the following fills short.
 	const bool from_memory = (source == SRC_SOURCE_MEMORY) && rop_uses_source(BIT(m_dp_mix, 16, 8));
+
+	// A colour compare that tests the source reads it from memory too, ROP or not
+	// (a real card does, in step with the destination).  Read only for the compare,
+	// it isn't clipped against the source scissor here; whether a card clips it
+	// hasn't been checked.
+	const bool compare_source = (source == SRC_SOURCE_MEMORY) && !from_memory && color_compare_reads_source();
+	if (compare_source)
+		wait_for_render();
 
 	// A copy of at least a quarter of the screen into the lines shown is a copy
 	// to the screen; one whose source the last 3D state drew into presents a frame.
@@ -3620,7 +3714,6 @@ void ati_rage128_device::gui_trigger_rect()
 			if (VERBOSE & LOG_PERF)
 				m_perf_queued++;
 			queue_copy(job, src_lo, src_hi, dst_lo, dst_hi);
-			m_dst_y += h * y_step;
 			return;
 		}
 	}
@@ -3630,10 +3723,7 @@ void ati_rage128_device::gui_trigger_rect()
 	const u32 mono_pitch_bits = m_src_pitch * 8 * 8;
 
 	if (from_memory && (src_dtype == 3) && copy_rect(w, h, x_step, y_step))
-	{
-		m_dst_y += h * y_step;
 		return;
-	}
 
 	for (int row = 0; row < h; row++)
 	{
@@ -3644,9 +3734,9 @@ void ati_rage128_device::gui_trigger_rect()
 			const int dx = m_dst_x + col * x_step;
 			const int sx = m_src_x + col * x_step;
 			u32 src = fg;
-			if (from_memory)
+			if (from_memory || compare_source)
 			{
-				if (sx < 0 || sy < 0 || sx > m_src_sc_right || sy > m_src_sc_bottom)
+				if (from_memory && (sx < 0 || sy < 0 || sx > m_src_sc_right || sy > m_src_sc_bottom))
 					continue;
 				if (src_dtype == 3)
 					src = read_pixel(m_src_offset, spitch, bpp, sx, sy, m_src_tile);
@@ -3661,11 +3751,9 @@ void ati_rage128_device::gui_trigger_rect()
 					src = bit ? fg : bg;
 				}
 			}
-			plot(dx, dy, src, from_memory, -1);
+			plot(dx, dy, src, from_memory || compare_source, -1);
 		}
 	}
-
-	m_dst_y += h * y_step;
 }
 
 // A rectangle whose source and pattern are the same for every pixel, with no
@@ -3682,13 +3770,9 @@ bool ati_rage128_device::make_fill(int w, int h, int x_step, int y_step, u32 src
 	if ((m_regs[AUX_SC_CNTL / 4] & 0x15))
 		return false;
 
-	// with the destination test off, the colour compare only sees the source
-	const u32 cmp = m_regs[CLR_CMP_CNTL / 4];
-	const bool compare = (cmp & 0x0707);
-	if (compare && (BIT(cmp, 8, 3) || (BIT(cmp, 0, 3) && !BIT(cmp, 24))))
+	// a colour compare tests each pixel's destination or memory source: plot() does it
+	if (color_compare_active())
 		return false;
-	if (compare && !color_compare_pass(src, 0))
-		return true;
 
 	f.bpp = dst_bpp();
 	f.pitch = dst_pitch_bytes();
@@ -3784,7 +3868,7 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 		return false;
 	if ((m_regs[AUX_SC_CNTL / 4] & 0x15))
 		return false;
-	if ((m_regs[CLR_CMP_CNTL / 4] & 0x0707))
+	if (color_compare_active())
 		return false;
 	const u32 dwords = u32((u64(w) * u64(h) * u64(bpp) + 3) / 4);
 	if (avail < dwords)
@@ -3903,7 +3987,7 @@ bool ati_rage128_device::make_copy(int w, int h, int x_step, int y_step, copy_jo
 	j.pat = (brush == BRUSH_SOLID_COLOR) ? m_regs[DP_BRUSH_FRGD_CLR / 4] : 0;
 	const u32 pixel_mask = (j.bpp >= 4) ? ~0U : ((1U << (j.bpp * 8)) - 1);
 	j.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
-	j.compare = (m_regs[CLR_CMP_CNTL / 4] & 0x0707);
+	j.compare = color_compare_active();
 	const bool uses_dst = ((rop >> 1) ^ rop) & 0x55;
 	j.read_dst = uses_dst || j.compare || (j.wmask != ~0U);
 	j.dst_x = m_dst_x;
@@ -4274,7 +4358,7 @@ void ati_rage128_device::scale_block(const u32 *b)
 	j.fast = (BIT(m_dp_mix, 16, 8) == 0xcc)
 			&& !(m_regs[AUX_SC_CNTL / 4] & 0x15)
 			&& !((brush < BRUSH_8X8_COLOR) && (brush & 1));
-	j.compare = (m_regs[CLR_CMP_CNTL / 4] & 0x0707);
+	j.compare = color_compare_active();
 	j.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
 	j.clip_l = std::max<s32>(m_sc_left, 0);
 	j.clip_r = m_sc_right;
