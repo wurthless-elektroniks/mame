@@ -135,6 +135,7 @@ private:
 		s32 x_step, y_step;
 		u32 byte_acc;           // byte accumulator for 24bpp colour transfers
 		u8 byte_count;
+		u8 ring_pos;            // next host data buffer slot, from 0 per transfer
 		u32 span_lo, span_hi;   // VRAM the rectangle can reach, for waiting on 3D
 	};
 
@@ -508,6 +509,7 @@ private:
 	u32 m_dp_datatype;
 	u32 m_dp_mix;
 	host_xfer m_host;
+	u32 m_host_ring[8];         // the engine's host data buffer, kept between transfers
 
 	// CCE / PM4
 	u32 m_pm4_microcode[256][2];
@@ -648,6 +650,7 @@ private:
 	void queue_copy(const copy_job &j, u32 src_lo, u32 src_hi, u32 dst_lo, u32 dst_hi);
 	void gui_trigger_line();
 	void host_data_w(u32 data, bool last);
+	void host_data_decode(u32 data);
 	void host_pixel(u32 src, bool draw = true);
 	static u32 rop3(u8 rop, u32 p, u32 s, u32 d);
 	void scaler_blit();

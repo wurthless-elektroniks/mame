@@ -113,8 +113,6 @@
             - chip revisions: the Win9x driver only knows Rage 128 GL/VR
               revisions 2 and 3, but the Apple card reports revision 0
               (confirmed on hardware for the Apple card)
-            - HOST_BIG_ENDIAN_EN swapping colour host data per pixel and
-              leaving mono host data alone
             - the CNTL_TRANS_BITBLT payload: CLR_CMP_CNTL, CLR_CMP_CLR_SRC and
               CLR_CMP_CLR_DST between the GMC state and the blits
             - CNTL packet brush operands: one colour for FG_LA mono brushes and
@@ -1073,6 +1071,7 @@ void ati_rage128_device::device_start()
 	m_chain_busy = false;
 	m_probe_frame = 0;
 	m_host.span_lo = m_host.span_hi = 0;
+	std::fill(std::begin(m_host_ring), std::end(m_host_ring), 0);
 	m_perf_prims = m_perf_batches = m_perf_waits = m_perf_sync = 0;
 	m_perf_wait_ticks = 0;
 	m_perf_second = 0;
@@ -1166,6 +1165,8 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_host.y_step));
 	save_item(NAME(m_host.byte_acc));
 	save_item(NAME(m_host.byte_count));
+	save_item(NAME(m_host.ring_pos));
+	save_item(NAME(m_host_ring));
 	save_item(NAME(m_pm4_microcode));
 	save_item(NAME(m_pm4_ucode_addr));
 	save_item(NAME(m_pm4_ucode_raddr));
@@ -3574,9 +3575,9 @@ void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_in
 }
 
 // A rectangle leaves DST_X and DST_Y where they were: a real card doesn't move
-// DST_Y down past the rectangle as the mach64 does (pcipoke, rage128_2d.py, solid
-// fills; blits are taken to match until they're checked).  Host data transfers
-// and lines still leave the position after their last pixel here.
+// DST_Y down past the rectangle as the mach64 does, for fills, blits and host
+// data alike (pcipoke, rage128_2d.py, rage128_2d_blit.py, rage128_2d_host.py).
+// Lines still leave the position after their last pixel here.
 void ati_rage128_device::gui_trigger_rect()
 {
 	const int w = m_dst_width, h = m_dst_height;
@@ -3640,6 +3641,11 @@ void ati_rage128_device::gui_trigger_rect()
 	rows_span(m_dst_offset, dst_pitch_bytes(), bpp, std::max<s32>(dst_y0, m_sc_top), std::min<s32>(dst_y0 + h - 1, m_sc_bottom), m_sc_right, dst_lo, dst_hi);
 	wait_for_vram_span(dst_lo, dst_hi, true);
 
+	// Host data on a real card (pcipoke, rage128_2d_host.py): bottom to top works as
+	// modelled here, but right to left comes out scrambled (the engine writes
+	// aligned 16-byte blocks right to left, the data left to right within each,
+	// with stray values in between), so it's left as the plain reverse walk;
+	// drivers send host data left to right.
 	if (source == SRC_SOURCE_HOST_DATA || source == SRC_SOURCE_HOST_DATA_BYTE_ALIGNED)
 	{
 		m_host.span_lo = dst_lo;
@@ -3656,6 +3662,7 @@ void ati_rage128_device::gui_trigger_rect()
 		m_host.y_step = y_step;
 		m_host.byte_acc = 0;
 		m_host.byte_count = 0;
+		m_host.ring_pos = 0;
 		return;
 	}
 
@@ -3929,8 +3936,9 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 	batch.is_host = true;
 	kick_render();
 
-	// where the engine leaves the destination after the last row
-	m_dst_y = m_dst_y + h;
+	// the last dwords stay in the engine's host data buffer (see host_data_w())
+	for (u32 i = (dwords > 8) ? (dwords - 8) : 0; i < dwords; i++)
+		m_host_ring[i & 7] = data[i];
 	return true;
 }
 
@@ -4144,13 +4152,29 @@ void ati_rage128_device::host_pixel(u32 src, bool draw)
 		m_host.x = m_host.start_x;
 		m_host.y += m_host.y_step;
 		if (++m_host.row >= m_host.height)
-		{
 			m_host.active = false;
-			m_dst_y = m_host.y;
-		}
 	}
 }
 
+// Host data as a real card takes it (pcipoke, rage128_2d_host.py): every
+// HOST_DATAn register feeds one stream for the whole rectangle, rows unpadded,
+// and data beyond the rectangle is dropped.  The engine keeps the dwords in an
+// 8-entry buffer, filled from entry 0 by each transfer and kept between
+// transfers.  HOST_DATA_LAST doesn't cut a short transfer off: the engine
+// finishes the rectangle by going round that buffer again, so with fewer than
+// 8 dwords sent it draws entries left over from an earlier transfer.
+// Not modelled: those leftovers appear in the form the earlier transfer stored
+// them (colour dwords replayed in an MSB-first mono transfer come out with each
+// byte's bits reversed, an LSB-first one leaves them alone, so the bit order is
+// applied on the way in); and without HOST_DATA_LAST the card draws the data
+// in whole 4-dword units, colour and mono alike, starting only once 8 dwords or
+// all of the rectangle's data are in (4, 12, 16, 48, 52 and 104 dwords
+// completed; 5, 6, 9, 21, 39 and 65 hung, and 6 of a mono rectangle's 12 drew
+// nothing), leaving the engine waiting when the data ends partway through a
+// unit, where this draws every dword as it arrives.  A GUI soft reset clears
+// that wait; if the engine had stopped partway through a row, it loses the
+// aligned 16 bytes of VRAM holding the last pixel drawn (a pixel cache line,
+// apparently).
 void ati_rage128_device::host_data_w(u32 data, bool last)
 {
 	wait_for_vram_span(m_host.span_lo, m_host.span_hi, true);
@@ -4161,15 +4185,30 @@ void ati_rage128_device::host_data_w(u32 data, bool last)
 		return;
 	}
 
+	m_host_ring[m_host.ring_pos++ & 7] = data;
+	host_data_decode(data);
+
+	if (last && m_host.active)
+	{
+		LOGENGINE("HOST_DATA_LAST with %d pixels to go: finishing from the host data buffer\n",
+				(m_host.height - m_host.row) * m_host.width - m_host.col);
+		while (m_host.active)
+			host_data_decode(m_host_ring[m_host.ring_pos++ & 7]);
+	}
+}
+
+// one dword of host data; every dword draws at least one pixel while active
+void ati_rage128_device::host_data_decode(u32 data)
+{
 	if (m_host.mono)
 	{
 		const bool lsb_first = BIT(m_dp_datatype, 30);
 		const bool transparent = BIT(m_dp_datatype, 16, 2) == 1;
 		const u32 fg = m_regs[DP_SRC_FRGD_CLR / 4], bg = m_regs[DP_SRC_BKGD_CLR / 4];
 
-		// Mono data is a byte stream in memory order whatever HOST_BIG_ENDIAN_EN says:
-		// the Mac OS 9 accelerator sends the same unswapped glyph and icon bitmaps at
-		// 8 bpp (bit clear) and at 16 and 32 bpp (bit set).
+		// Mono data is a byte stream in memory order whatever HOST_BIG_ENDIAN_EN says
+		// (real card; the Mac OS 9 accelerator sends the same unswapped glyph and icon
+		// bitmaps at 8 bpp with the bit clear and at 16 and 32 bpp with it set).
 		for (int byte = 0; byte < 4 && m_host.active; byte++)
 		{
 			const u8 b = u8(data >> (byte * 8));
@@ -4187,10 +4226,10 @@ void ati_rage128_device::host_data_w(u32 data, bool last)
 	}
 	else
 	{
-		// HOST_BIG_ENDIAN_EN swaps colour data within each pixel.  The Mac OS 9
-		// accelerator copies big-endian pixels into its command buffers unswapped and
-		// sets the bit at 16 and 32 bpp only.
-		// TODO: what it does at 24 bpp
+		// HOST_BIG_ENDIAN_EN swaps colour data within each pixel, as a real card does
+		// at 8 (nothing), 16 and 32 bpp.  The Mac OS 9 accelerator copies big-endian
+		// pixels into its command buffers unswapped and sets the bit at 16 and 32 bpp.
+		// TODO: what it does at 24 bpp (24 bpp host data without it matches the card)
 		const int bpp = dst_bpp();
 		if (m_dp_datatype & DP_HOST_BIG_ENDIAN_EN)
 			data = aperture_swap(data, (bpp == 2) ? 1 : (bpp == 4) ? 2 : 0);
@@ -4221,12 +4260,6 @@ void ati_rage128_device::host_data_w(u32 data, bool last)
 			host_pixel(data);
 			break;
 		}
-	}
-
-	if (last && m_host.active)
-	{
-		m_host.active = false;
-		m_dst_y = m_host.y + (m_host.col ? m_host.y_step : 0);
 	}
 }
 
