@@ -537,11 +537,15 @@ enum : u32
 	SRC_SOURCE_HOST_DATA_BYTE_ALIGNED = 4
 };
 
-// brush types
+// brush types; WxH is width x height: 1X8 is a column, one pixel per row, and
+// 8X1 a row (a real card, pcipoke rage128_2d_brush.py; the manual lists neither
+// 2, 3 nor 11)
 enum : u32
 {
 	BRUSH_8X8_MONO_FG_BG    = 0,
 	BRUSH_8X8_MONO_FG_LA    = 1,
+	BRUSH_8X1_MONO_FG_BG    = 2,
+	BRUSH_8X1_MONO_FG_LA    = 3,
 	BRUSH_1X8_MONO_FG_BG    = 4,
 	BRUSH_1X8_MONO_FG_LA    = 5,
 	BRUSH_32X1_MONO_FG_BG   = 6,
@@ -549,6 +553,7 @@ enum : u32
 	BRUSH_32X32_MONO_FG_BG  = 8,
 	BRUSH_32X32_MONO_FG_LA  = 9,
 	BRUSH_8X8_COLOR         = 10,
+	BRUSH_8X1_COLOR         = 11,
 	BRUSH_1X8_COLOR         = 12,
 	BRUSH_SOLID_COLOR       = 13,
 	BRUSH_NONE              = 15
@@ -3258,17 +3263,21 @@ int ati_rage128_device::dst_bpp() const
 	return DTYPE_BYTES[m_dp_datatype & 0xf];
 }
 
-// pitch is in units of 8 pixels; 24 bpp surfaces are programmed in units of 8 bytes
+// Pitch is in units of 8 pixels; 24 bpp surfaces are programmed in units of 8
+// bytes.  A real card rounds the pitch down to a multiple of 16 bytes, for the
+// source, the destination and DEFAULT_PITCH alike: 3 or 5 units at 8 bpp (24 or
+// 40 bytes) draw at 16 or 32 bytes per row (pcipoke, rage128_2d_blit.py; 24 bpp
+// hasn't been checked).
 u32 ati_rage128_device::dst_pitch_bytes() const
 {
 	const int bpp = dst_bpp();
-	return (bpp == 3) ? m_dst_pitch * 8 : m_dst_pitch * 8 * bpp;
+	return ((bpp == 3) ? m_dst_pitch * 8 : m_dst_pitch * 8 * bpp) & ~15U;
 }
 
 u32 ati_rage128_device::src_pitch_bytes() const
 {
 	const int bpp = dst_bpp();
-	return (bpp == 3) ? m_src_pitch * 8 : m_src_pitch * 8 * bpp;
+	return ((bpp == 3) ? m_src_pitch * 8 : m_src_pitch * 8 * bpp) & ~15U;
 }
 
 // 24-bit pixels can straddle a tile column, so they're addressed a byte at a time
@@ -3357,6 +3366,12 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index)
 		return lsb_first ? BIT(byte, col) : BIT(byte, ~col & 7);
 	};
 
+	// The 32-pixel brushes go MSB or LSB first within each byte too, as the 8x8
+	// does: MSB first, pixel i is bit 7 - (i & 7) of byte i >> 3 (a real card).
+	auto mono_dword_bit = [lsb_first] (u32 d, int idx) -> bool {
+		return lsb_first ? BIT(d, idx) : BIT(d, (idx & ~7) | (~idx & 7));
+	};
+
 	int bit = -1;
 	switch (type)
 	{
@@ -3377,34 +3392,35 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index)
 		break;
 	}
 
+	case BRUSH_8X1_MONO_FG_BG:
+	case BRUSH_8X1_MONO_FG_LA:
+		bit = mono_byte_bit(u8(data[0]), (x + bx) & 7);
+		break;
+
 	case BRUSH_1X8_MONO_FG_BG:
 	case BRUSH_1X8_MONO_FG_LA:
-		bit = mono_byte_bit(u8(data[0]), (x + bx) & 7);
+		bit = mono_byte_bit(u8(data[0]), (y + by) & 7);
 		break;
 
 	case BRUSH_32X1_MONO_FG_BG:
 	case BRUSH_32X1_MONO_FG_LA:
-	{
-		const int idx = ((line_index >= 0) ? (line_index + bx) : (x + bx)) & 31;
-		bit = lsb_first ? BIT(data[0], idx) : BIT(data[0], 31 - idx);
+		bit = mono_dword_bit(data[0], ((line_index >= 0) ? (line_index + bx) : (x + bx)) & 31);
 		break;
-	}
 
 	case BRUSH_32X32_MONO_FG_BG:
 	case BRUSH_32X32_MONO_FG_LA:
-	{
-		const u32 d = data[(y + by) & 31];
-		const int idx = (x + bx) & 31;
-		bit = lsb_first ? BIT(d, idx) : BIT(d, 31 - idx);
+		bit = mono_dword_bit(data[(y + by) & 31], (x + bx) & 31);
 		break;
-	}
 
 	case BRUSH_8X8_COLOR:
+	case BRUSH_8X1_COLOR:
 	case BRUSH_1X8_COLOR:
 	{
+		// colour brush pixels are packed at the destination depth: 8x8 row by row,
+		// 8x1 across (every row), 1x8 down (one pixel per row)
 		const int bpp = std::max(1, dst_bpp());
-		const int row = (type == BRUSH_1X8_COLOR) ? 0 : ((y + by) & 7);
-		const int col = (x + bx) & 7;
+		const int row = (type == BRUSH_8X8_COLOR) ? ((y + by) & 7) : 0;
+		const int col = (type == BRUSH_1X8_COLOR) ? ((y + by) & 7) : ((x + bx) & 7);
 		u32 c = 0;
 		for (int i = 0; i < bpp; i++)
 		{
@@ -3417,6 +3433,12 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index)
 	}
 
 	default:
+		// Codes 14 and 15 draw the same on a real card (measured at 32 bpp with the
+		// origin at 0): the dword-per-row brush data for the screen row, ORed with
+		// the 8x8 colour brush pixel in that row counted from the rectangle's left
+		// edge, as if two decoders drove the bus at once.  Nothing is known to use
+		// either directly (15 is the PM4 parser's "no brush"), so neither is
+		// emulated: 14 draws the foreground colour here, 15 draws 0 (above).
 		color = m_regs[DP_BRUSH_FRGD_CLR / 4];
 		return true;
 	}
@@ -4852,6 +4874,8 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		{
 		case BRUSH_8X8_MONO_FG_BG:
 		case BRUSH_8X8_MONO_FG_LA:
+		case BRUSH_8X1_MONO_FG_BG:          // 8x1 packets not seen; assumed to match 1x8
+		case BRUSH_8X1_MONO_FG_LA:
 		case BRUSH_1X8_MONO_FG_BG:
 		case BRUSH_1X8_MONO_FG_LA:
 		case BRUSH_32X1_MONO_FG_BG:
@@ -4875,6 +4899,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 				m_regs[BRUSH_DATA0 / 4 + i] = next();
 			break;
 		}
+		case BRUSH_8X1_COLOR:               // not seen in packets; assumed to match 1x8
 		case BRUSH_1X8_COLOR:
 		{
 			const int n = 2 * std::max(1, dst_bpp());
