@@ -135,7 +135,15 @@ private:
 		s32 x_step, y_step;
 		u32 byte_acc;           // byte accumulator for 24bpp colour transfers
 		u8 byte_count;
-		u8 ring_pos;            // next host data buffer slot, from 0 per transfer
+		u32 ring_pos;           // dwords taken in this transfer; the next buffer slot is ring_pos & 7
+		u32 need;               // dwords the rectangle takes
+		u32 pend[8];            // dwords waiting to be drawn in a whole 4-dword unit
+		u8 npend;
+		bool started;           // drawing has started (mono waits for 8 dwords or all of them)
+		bool packet;            // started by a CCE packet rather than the registers
+		bool blk_valid;
+		u32 blk;                // the aligned 16 bytes holding the last pixel drawn...
+		u8 blk_data[16];        // ...and what they held before this transfer
 		u32 span_lo, span_hi;   // VRAM the rectangle can reach, for waiting on 3D
 	};
 
@@ -500,6 +508,7 @@ private:
 	// GUI engine state
 	u32 m_dst_offset, m_dst_pitch, m_src_offset, m_src_pitch;
 	bool m_dst_tile, m_src_tile;
+	s32 m_rect_left;            // the current rectangle's left edge, for 24 bpp 32-pixel brushes
 	s32 m_dst_x, m_dst_y, m_src_x, m_src_y;
 	u32 m_dst_width, m_dst_height;
 	s32 m_sc_left, m_sc_right, m_sc_top, m_sc_bottom;
@@ -635,10 +644,11 @@ private:
 	void write_pixel(u32 base, u32 pitch, int bpp, int x, int y, u32 data, bool tiled = false);
 	bool clip_test(int x, int y) const;
 	bool pattern_pixel(int x, int y, u32 &color, int line_ptr) const;
-	bool color_compare_pass(u32 src, u32 dst) const;
+	u32 color_compare_keep(u32 src, u32 dst) const;
+	u32 host_stored(u32 data) const;
 	bool color_compare_active() const;
 	bool color_compare_reads_source() const;
-	void plot(int x, int y, u32 src, bool src_valid, int line_ptr);
+	void plot(int x, int y, u32 src, bool src_valid, int line_ptr, u32 keep = ~0U);
 	void gui_trigger_rect();
 	bool make_fill(int w, int h, int x_step, int y_step, u32 src, fill_job &f, bool &draws);
 	void do_fill(const fill_job &f, int band, int bands);

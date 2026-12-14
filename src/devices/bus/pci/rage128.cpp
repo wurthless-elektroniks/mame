@@ -1141,6 +1141,7 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_src_offset));
 	save_item(NAME(m_src_pitch));
 	save_item(NAME(m_dst_tile));
+	save_item(NAME(m_rect_left));
 	save_item(NAME(m_src_tile));
 	save_item(NAME(m_dst_x));
 	save_item(NAME(m_dst_y));
@@ -1174,6 +1175,14 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_host.byte_acc));
 	save_item(NAME(m_host.byte_count));
 	save_item(NAME(m_host.ring_pos));
+	save_item(NAME(m_host.need));
+	save_item(NAME(m_host.pend));
+	save_item(NAME(m_host.npend));
+	save_item(NAME(m_host.started));
+	save_item(NAME(m_host.packet));
+	save_item(NAME(m_host.blk_valid));
+	save_item(NAME(m_host.blk));
+	save_item(NAME(m_host.blk_data));
 	save_item(NAME(m_host_ring));
 	save_item(NAME(m_pm4_microcode));
 	save_item(NAME(m_pm4_ucode_addr));
@@ -1650,7 +1659,13 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return m_regs[reg / 4] & ~0x8000'00ffU;
 
 	case GUI_STAT:
-		// the engine executes immediately; report 64 free FIFO slots and idle
+		// The engine executes immediately, so report 64 free FIFO slots and idle,
+		// except while a host data rectangle started through the registers waits
+		// for data (see host_data_w()).  A real card then reads 0xac000040, and
+		// 0xad000040 before a mono transfer has started drawing (pcipoke,
+		// rage128_2d_host.py r128_host_stream).
+		if ((m_host.active || m_host.npend) && !m_host.packet)
+			return 0xac00'0040 | (m_host.started ? 0 : 0x0100'0000);
 		return 64;
 
 	case PM4_FIFO_FREE:
@@ -3207,6 +3222,7 @@ void ati_rage128_device::gui_power_on()
 {
 	m_dst_offset = m_dst_pitch = m_src_offset = m_src_pitch = 0;
 	m_dst_tile = m_src_tile = false;
+	m_rect_left = 0;
 	m_dst_x = m_dst_y = m_src_x = m_src_y = 0;
 	m_dst_width = m_dst_height = 0;
 	m_sc_left = m_sc_top = 0;
@@ -3227,6 +3243,14 @@ void ati_rage128_device::gui_power_on()
 // transfer in progress and the packet parser.
 void ati_rage128_device::gui_reset()
 {
+	// A transfer stopped partway through a row loses the aligned 16 bytes of VRAM
+	// holding the last pixel drawn: the pixel cache line, apparently, not yet
+	// written back (pcipoke, rage128_2d_host.py; stopped at a row's end, nothing).
+	if (m_host.active && m_host.col && m_host.blk_valid)
+	{
+		wait_for_vram_span(m_host.blk, m_host.blk + 16, true);
+		std::copy_n(m_host.blk_data, 16, &m_vram[m_host.blk]);
+	}
 	m_host = host_xfer();
 	m_host.active = false;
 	m_packet_count = 0;
@@ -3435,7 +3459,10 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_ptr) c
 	const int by = (brush_yx >> 8) & 0x1f;
 	const u32 *const data = &m_regs[BRUSH_DATA0 / 4];
 	const bool line = line_ptr >= 0;
-	const int col = line ? line_ptr : (x + bx);
+	// At 24 bpp the columns count from the rectangle's left edge rounded down to 8
+	// pixels, plus BRUSH_Y_X's X; at other depths from the screen's left edge.  Only
+	// the 32-pixel brushes can tell (pcipoke, rage128_2d_24bpp.py r128_24_brush).
+	const int col = line ? line_ptr : (x + bx - ((dst_bpp() == 3) ? (m_rect_left & ~7) : 0));
 	const int row = line ? by : (y + by);
 
 	auto mono_byte_bit = [lsb_first] (u8 byte, int col) -> bool {
@@ -3493,15 +3520,18 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_ptr) c
 	case BRUSH_1X8_COLOR:
 	{
 		// colour brush pixels are packed at the destination depth: 8x8 row by row,
-		// 8x1 across (every row), 1x8 down (one pixel per row)
+		// 8x1 across (every row), 1x8 down (one pixel per row).  At 24 bpp each takes
+		// 4 bytes, the low 3 used, as at 32 bpp (a real card: pcipoke,
+		// rage128_2d_24bpp.py r128_24_brush)
 		const int bpp = std::max(1, dst_bpp());
+		const int stride = (bpp == 3) ? 4 : bpp;
 		const int crow = (type == BRUSH_8X8_COLOR) ? (row & 7) : 0;
 		const int ccol = (type == BRUSH_1X8_COLOR) ? (row & 7) : (col & 7);
 		u32 c = 0;
 		for (int i = 0; i < bpp; i++)
 		{
 			// brush data registers are little-endian dwords
-			const int ofs = (crow * 8 + ccol) * bpp + i;
+			const int ofs = (crow * 8 + ccol) * stride + i;
 			c |= u32(u8(data[ofs >> 2] >> ((ofs & 3) * 8))) << (i * 8);
 		}
 		color = c;
@@ -3540,32 +3570,49 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_ptr) c
 // draw always as a source function and never as a destination function.  Only
 // the pixel's bits are compared.  The Mac OS 9 accelerator's TRANS_BITBLT sends
 // 0x01000005: source function only, draw where the source isn't the key.
-bool ati_rage128_device::color_compare_pass(u32 src, u32 dst) const
+// At 24 bpp each byte is compared, and kept or written, on its own: the byte
+// against the same byte of the compare colour under the same byte of the mask
+// (pcipoke, rage128_2d_24bpp.py r128_24_fill; destination function measured,
+// the source function assumed to work the same way).
+// Returns the bits of the pixel that may be written: all, none, or at 24 bpp
+// whole bytes.
+u32 ati_rage128_device::color_compare_keep(u32 src, u32 dst) const
 {
 	const u32 cntl = m_regs[CLR_CMP_CNTL / 4];
 	const int bpp = dst_bpp();
-	const u32 mask = m_regs[CLR_CMP_MASK / 4] & (((bpp >= 4) || !bpp) ? ~0U : ((1U << (bpp * 8)) - 1));
 
-	auto test = [mask] (int fn, u32 value, u32 ref, bool other) -> bool {
-		switch (fn)
+	auto pass = [this, cntl] (u32 src, u32 dst, u32 lanes) -> bool {
+		const u32 mask = m_regs[CLR_CMP_MASK / 4] & lanes;
+		auto test = [mask] (int fn, u32 value, u32 ref, bool other) -> bool {
+			switch (fn)
+			{
+			case 0: return true;
+			case 1: return false;
+			case 4: return (value & mask) == (ref & mask);
+			case 5: return (value & mask) != (ref & mask);
+			default: return other;
+			}
+		};
+		const bool src_ok = test(BIT(cntl, 0, 3), src, m_regs[CLR_CMP_CLR_SRC / 4], true);
+		const bool dst_ok = test(BIT(cntl, 8, 3), dst, m_regs[CLR_CMP_CLR_DST / 4], false);
+		switch (BIT(cntl, 24, 2))
 		{
-		case 0: return true;
-		case 1: return false;
-		case 4: return (value & mask) == (ref & mask);
-		case 5: return (value & mask) != (ref & mask);
-		default: return other;
+		case 0: return dst_ok;
+		case 1: return src_ok;
+		case 2: return src_ok && dst_ok;
+		default: return true;
 		}
 	};
 
-	const bool src_ok = test(BIT(cntl, 0, 3), src, m_regs[CLR_CMP_CLR_SRC / 4], true);
-	const bool dst_ok = test(BIT(cntl, 8, 3), dst, m_regs[CLR_CMP_CLR_DST / 4], false);
-	switch (BIT(cntl, 24, 2))
+	if (bpp == 3)
 	{
-	case 0: return dst_ok;
-	case 1: return src_ok;
-	case 2: return src_ok && dst_ok;
-	default: return true;
+		u32 keep = 0;
+		for (int i = 0; i < 3; i++)
+			if (pass(src, dst, 0xffU << (i * 8)))
+				keep |= 0xffU << (i * 8);
+		return keep;
 	}
+	return pass(src, dst, ((bpp >= 4) || !bpp) ? ~0U : ((1U << (bpp * 8)) - 1)) ? ~0U : 0;
 }
 
 // whether the colour compare can leave a pixel alone
@@ -3625,7 +3672,8 @@ u32 ati_rage128_device::rop3(u8 rop, u32 p, u32 s, u32 d)
 	}
 }
 
-void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_ptr)
+// keep: the bits of the pixel that may change (24 bpp mono sources leave single bytes)
+void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_ptr, u32 keep)
 {
 	if (!clip_test(x, y))
 		return;
@@ -3640,11 +3688,12 @@ void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_pt
 	const u32 pitch = dst_pitch_bytes();
 	const u32 dst = read_pixel(m_dst_offset, pitch, bpp, x, y, m_dst_tile);
 
-	if (!color_compare_pass(src, dst))
+	keep &= color_compare_keep(src, dst);
+	if (!keep)
 		return;
 
 	u32 res = rop3(BIT(m_dp_mix, 16, 8), pat, src_valid ? src : m_regs[DP_SRC_FRGD_CLR / 4], dst);
-	const u32 wmask = m_regs[DP_WRITE_MASK / 4];
+	const u32 wmask = m_regs[DP_WRITE_MASK / 4] & keep;
 	res = (res & wmask) | (dst & ~wmask);
 	write_pixel(m_dst_offset, pitch, bpp, x, y, res, m_dst_tile);
 }
@@ -3668,6 +3717,7 @@ void ati_rage128_device::gui_trigger_rect()
 				(m_host.height - m_host.row) * m_host.width - m_host.col);
 		m_host.active = false;
 	}
+	m_host.npend = 0;
 
 	if (!w || !h)
 		return;
@@ -3676,6 +3726,7 @@ void ati_rage128_device::gui_trigger_rect()
 		LOGUNIMPL("rectangle with unsupported destination datatype %d\n", m_dp_datatype & 0xf);
 		return;
 	}
+	m_rect_left = (x_step > 0) ? m_dst_x : (m_dst_x - w + 1);
 
 	LOGENGINE("rect %dx%d at %d,%d src %d,%d%s source %d dtype %d rop %02x dir %d/%d\n", w, h, m_dst_x, m_dst_y,
 			m_src_x, m_src_y, rop_uses_source(BIT(m_dp_mix, 16, 8)) ? "" : " (unused)", source, m_dp_datatype & 0xf,
@@ -3738,6 +3789,13 @@ void ati_rage128_device::gui_trigger_rect()
 		m_host.byte_acc = 0;
 		m_host.byte_count = 0;
 		m_host.ring_pos = 0;
+		m_host.need = !m_host.mono ? u32((u64(w) * u64(h) * u64(bpp) + 3) / 4)
+				: m_host.byte_aligned ? u32((u64((w + 7) / 8) * u64(h) + 3) / 4)
+				: u32((u64(w) * u64(h) + 31) / 32);
+		m_host.npend = 0;
+		m_host.started = false;
+		m_host.packet = false;
+		m_host.blk_valid = false;
 		return;
 	}
 
@@ -3778,7 +3836,8 @@ void ati_rage128_device::gui_trigger_rect()
 		if (src_dtype == 3)
 			rows_span(m_src_offset, src_pitch_bytes(), bpp, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom), m_src_sc_right, src_lo, src_hi);
 		else
-			rows_span(m_src_offset, m_src_pitch & ~15U, 1, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom), (m_src_sc_right + 7) / 8, src_lo, src_hi);
+			rows_span(m_src_offset, m_src_pitch & ~15U, 1, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom),
+					((m_src_sc_right + 1) * ((bpp == 3) ? 3 : 1) + 7) / 8, src_lo, src_hi);
 
 		// A present whose source and destination don't overlap, and whose rows stay
 		// inside the pitch, goes to the render threads behind the frame (see
@@ -3832,7 +3891,10 @@ void ati_rage128_device::gui_trigger_rect()
 	// that aren't emulated: a row that continues past its first aligned 16-byte
 	// destination block, with SRC_X = 0 or a destination not on a 16-byte
 	// boundary, gets only the last byte or two of that block; a source scissor
-	// that clips the row garbles it; right to left is scrambled.
+	// that clips the row garbles it; right to left is scrambled.  At 24 bpp every
+	// destination byte takes a bit of its own, from bit 3 * x of the row on, and
+	// draws that byte of the foreground or background colour (pcipoke,
+	// rage128_2d_24bpp.py r128_24_mono, left to right only).
 	const u32 mono_pitch_bits = (m_src_pitch & ~15U) * 8;
 
 	if (from_memory && (src_dtype == 3) && copy_rect(w, h, x_step, y_step))
@@ -3847,12 +3909,29 @@ void ati_rage128_device::gui_trigger_rect()
 			const int dx = m_dst_x + col * x_step;
 			const int sx = m_src_x + col * x_step;
 			u32 src = fg;
+			u32 keep = ~0U;
 			if (from_memory || compare_source)
 			{
 				if (from_memory && (sx < 0 || sy < 0 || sx > m_src_sc_right || sy > m_src_sc_bottom))
 					continue;
 				if (src_dtype == 3)
 					src = read_pixel(m_src_offset, spitch, bpp, sx, sy, m_src_tile);
+				else if (bpp == 3)
+				{
+					// monochrome source at 24 bpp: a bit per byte
+					src = 0;
+					keep = 0;
+					for (int i = 0; i < 3; i++)
+					{
+						const u32 bitpos = u32(sy) * mono_pitch_bits + u32(sx) * 3 + i;
+						const bool bit = BIT(m_vram[(m_src_offset + (bitpos >> 3)) & m_vram_mask], bitpos & 7);
+						src |= (bit ? fg : bg) & (0xffU << (i * 8));
+						if (bit || src_dtype != 1)
+							keep |= 0xffU << (i * 8);
+					}
+					if (!keep)
+						continue;
+				}
 				else
 				{
 					// monochrome source expanded through the source colours
@@ -3864,7 +3943,7 @@ void ati_rage128_device::gui_trigger_rect()
 					src = bit ? fg : bg;
 				}
 			}
-			plot(dx, dy, src, from_memory || compare_source, -1);
+			plot(dx, dy, src, from_memory || compare_source, -1, keep);
 		}
 	}
 }
@@ -3987,8 +4066,8 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 	if (avail < dwords)
 		return false;
 
-	if (m_host.active)
-		m_host.active = false;
+	m_host.active = false;
+	m_host.npend = 0;
 	LOGENGINE("host blit %dx%d at %d,%d queued, dtype %d rop %02x\n", w, h, m_dst_x, m_dst_y, m_dp_datatype & 0xf, rop);
 
 	kick_render();
@@ -4156,9 +4235,10 @@ void ati_rage128_device::copy_rows(const copy_job &j, int band, int bands)
 			if (j.read_dst)
 			{
 				const u32 dst = read_pixel(j.dst_base, j.pitch, j.bpp, dx, dy, j.dst_tiled);
-				if (j.compare && !color_compare_pass(src, dst))
+				const u32 keep = j.compare ? color_compare_keep(src, dst) : ~0U;
+				if (!keep)
 					continue;
-				res = (rop3(j.rop, j.pat, src, dst) & j.wmask) | (dst & ~j.wmask);
+				res = (rop3(j.rop, j.pat, src, dst) & j.wmask & keep) | (dst & ~(j.wmask & keep));
 			}
 			else if (j.rop != 0xcc)
 				res = rop3(j.rop, j.pat, src, 0);
@@ -4308,7 +4388,22 @@ void ati_rage128_device::host_pixel(u32 src, bool draw)
 		return;
 
 	if (draw)
+	{
+		// what a soft reset would lose if the transfer stopped here (gui_reset())
+		if (clip_test(m_host.x, m_host.y))
+		{
+			const int bpp = dst_bpp();
+			const u32 blk = (m_dst_offset + surface_offset(u32(m_host.x) * bpp, u32(m_host.y), dst_pitch_bytes(), m_dst_tile))
+					& m_vram_mask & ~15U;
+			if (!m_host.blk_valid || (blk != m_host.blk))
+			{
+				m_host.blk = blk;
+				m_host.blk_valid = true;
+				std::copy_n(&m_vram[blk], 16, m_host.blk_data);
+			}
+		}
 		plot(m_host.x, m_host.y, src, true, -1);
+	}
 
 	m_host.x += m_host.x_step;
 	if (++m_host.col >= m_host.width)
@@ -4325,21 +4420,29 @@ void ati_rage128_device::host_pixel(u32 src, bool draw)
 // HOST_DATAn register feeds one stream for the whole rectangle, rows unpadded,
 // and data beyond the rectangle is dropped.  The engine keeps the dwords in an
 // 8-entry buffer, filled from entry 0 by each transfer and kept between
-// transfers.  HOST_DATA_LAST doesn't cut a short transfer off: the engine
-// finishes the rectangle by going round that buffer again, so with fewer than
-// 8 dwords sent it draws entries left over from an earlier transfer.
-// Not modelled: those leftovers appear in the form the earlier transfer stored
-// them (colour dwords replayed in an MSB-first mono transfer come out with each
-// byte's bits reversed, an LSB-first one leaves them alone, so the bit order is
-// applied on the way in); and without HOST_DATA_LAST the card draws the data
-// in whole 4-dword units, colour and mono alike, starting only once 8 dwords or
-// all of the rectangle's data are in (4, 12, 16, 48, 52 and 104 dwords
-// completed; 5, 6, 9, 21, 39 and 65 hung, and 6 of a mono rectangle's 12 drew
-// nothing), leaving the engine waiting when the data ends partway through a
-// unit, where this draws every dword as it arrives.  A GUI soft reset clears
-// that wait; if the engine had stopped partway through a row, it loses the
-// aligned 16 bytes of VRAM holding the last pixel drawn (a pixel cache line,
-// apparently).
+// transfers, in the form the bit order leaves them: MSB-first mono data goes in
+// with each byte's bits reversed.  It draws in whole 4-dword units, counted
+// from the transfer's start: mono data only once 8 dwords or all of the
+// rectangle's data are in (6 of a rectangle's 12 drew nothing), colour data at
+// once (6 of 20 drew the first 4).  Data that ends partway through a unit
+// leaves the engine busy waiting for the rest, even when the rectangle has
+// every pixel it needs (4, 12, 16, 48, 52 and 104 dwords completed; 5, 6, 9,
+// 21, 39 and 65 hung).  HOST_DATA_LAST draws whatever is waiting, then, if the
+// rectangle isn't finished, goes round the buffer again, so with fewer than 8
+// dwords sent it replays entries an earlier transfer left (through this
+// transfer's bit order: colour dwords replayed MSB first come out with their
+// bytes' bits reversed).  A GUI soft reset ends the wait (gui_reset()).
+// Drivers send exactly the data a rectangle needs or end with HOST_DATA_LAST,
+// so none of this shows normally.
+u32 ati_rage128_device::host_stored(u32 data) const
+{
+	if (!m_host.mono || BIT(m_dp_datatype, 30))
+		return data;
+	data = ((data >> 1) & 0x5555'5555) | ((data & 0x5555'5555) << 1);
+	data = ((data >> 2) & 0x3333'3333) | ((data & 0x3333'3333) << 2);
+	return ((data >> 4) & 0x0f0f'0f0f) | ((data & 0x0f0f'0f0f) << 4);
+}
+
 void ati_rage128_device::host_data_w(u32 data, bool last)
 {
 	wait_for_vram_span(m_host.span_lo, m_host.span_hi, true);
@@ -4347,18 +4450,33 @@ void ati_rage128_device::host_data_w(u32 data, bool last)
 	if (!m_host.active)
 	{
 		LOGENGINE("host data %08x with no transfer in progress\n", data);
+		if (last)
+			m_host.npend = 0;
 		return;
 	}
 
-	m_host_ring[m_host.ring_pos++ & 7] = data;
-	host_data_decode(data);
-
-	if (last && m_host.active)
+	m_host_ring[m_host.ring_pos++ & 7] = host_stored(data);
+	m_host.pend[m_host.npend++] = data;
+	if (!m_host.started && (!m_host.mono || (m_host.ring_pos >= 8) || (m_host.ring_pos >= m_host.need)))
+		m_host.started = true;
+	while (m_host.started && (m_host.npend >= 4))
 	{
-		LOGENGINE("HOST_DATA_LAST with %d pixels to go: finishing from the host data buffer\n",
-				(m_host.height - m_host.row) * m_host.width - m_host.col);
+		for (int i = 0; i < 4; i++)
+			host_data_decode(m_host.pend[i]);
+		m_host.npend -= 4;
+		std::copy_n(&m_host.pend[4], m_host.npend, &m_host.pend[0]);
+	}
+
+	if (last)
+	{
+		for (int i = 0; i < m_host.npend; i++)
+			host_data_decode(m_host.pend[i]);
+		m_host.npend = 0;
+		if (m_host.active)
+			LOGENGINE("HOST_DATA_LAST with %d pixels to go: finishing from the host data buffer\n",
+					(m_host.height - m_host.row) * m_host.width - m_host.col);
 		while (m_host.active)
-			host_data_decode(m_host_ring[m_host.ring_pos++ & 7]);
+			host_data_decode(host_stored(m_host_ring[m_host.ring_pos++ & 7]));
 	}
 }
 
@@ -4559,8 +4677,8 @@ void ati_rage128_device::scale_block(const u32 *b)
 			j.w, j.h, j.dst_x, j.dst_y, j.dtype, BIT(m_dp_mix, 16, 8));
 	if (!j.w || !j.h || !j.bpp || !TEXEL_BITS[j.src_fmt] || !j.src_pitch)
 		return;
-	if (m_host.active)
-		m_host.active = false;
+	m_host.active = false;
+	m_host.npend = 0;
 
 	// a source in the destination's own format is copied without conversion
 	j.raw = j.replicate && !j.blend && (j.src_fmt == j.dtype) && (TEXEL_BITS[j.src_fmt] == j.bpp * 8);
@@ -4665,9 +4783,10 @@ void ati_rage128_device::scale_rows(const scale_job &j, int first, int last)
 		if (j.compare || (j.wmask != ~0U))
 		{
 			const u32 dst = read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile);
-			if (j.compare && !color_compare_pass(color, dst))
+			const u32 keep = j.compare ? color_compare_keep(color, dst) : ~0U;
+			if (!keep)
 				return;
-			color = (color & j.wmask) | (dst & ~j.wmask);
+			color = (color & j.wmask & keep) | (dst & ~(j.wmask & keep));
 		}
 		write_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, color, j.dst_tile);
 	};
@@ -5228,6 +5347,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		if (!DEBUG_NO_QUEUED_2D && queue_host_blit(data + idx, avail))
 			break;
 		gui_trigger_rect();
+		m_host.packet = true;
 		for (u32 i = 0; i < avail; i++)
 			host_data_w(next(), i == avail - 1);
 		break;
