@@ -516,6 +516,7 @@ constexpr u32 GMC_SRC_PITCH_OFFSET_CNTL = 1U << 0;
 constexpr u32 GMC_DST_PITCH_OFFSET_CNTL = 1U << 1;
 constexpr u32 GMC_SRC_CLIPPING          = 1U << 2;
 constexpr u32 GMC_DST_CLIPPING          = 1U << 3;
+constexpr u32 GMC_3D_FCN_EN             = 1U << 27;
 constexpr u32 GMC_CLR_CMP_CNTL_DIS      = 1U << 28;
 constexpr u32 GMC_AUX_CLIP_DIS          = 1U << 29;
 constexpr u32 GMC_WR_MSK_DIS            = 1U << 30;
@@ -526,6 +527,8 @@ constexpr u32 DP_HOST_BIG_ENDIAN_EN = 1U << 29;
 
 // DP_CNTL
 constexpr u32 DP_DST_LAST_PEL = 1U << 5;
+constexpr u32 DP_BRES_SIGN    = 1U << 8;
+constexpr u32 DP_POLY_LINE    = 1U << 15;
 
 // DP_SRC_SOURCE
 enum : u32
@@ -638,6 +641,11 @@ constexpr bool PRESENT_QUEUE = RAGE128_PRESENT_QUEUE;
 // signed fields packed as 16:16 in coordinate registers
 inline s32 lo16s(u32 v) { return s16(v & 0xffff); }
 inline s32 hi16s(u32 v) { return s16(v >> 16); }
+
+// Scissor edges (main, source, default and aux) are 14-bit signed on a real
+// card: 0x3fff is -1, so a scissor right edge of 0x3fff clips everything
+// (pcipoke, rage128_2d_line.py and rage128_2d_gmc.py).
+inline s32 sc14(u32 v) { return util::sext(v, 14); }
 
 // byte swap for the big-endian apertures
 inline u32 aperture_swap(u32 data, int mode)
@@ -1725,6 +1733,15 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 	case SRC_SC_BOTTOM:         return m_src_sc_bottom & 0x3fff;
 	case SRC_SC_BOTTOM_RIGHT:   return (u32(m_src_sc_bottom & 0xffff) << 16) | (m_src_sc_right & 0xffff);
 	case DP_GUI_MASTER_CNTL:    return gmc_r();
+
+	// the 3D context copies of 2D registers are write-only; the bits these two
+	// keep (pcipoke, rage128_2d_gmc.py r128_gmc_readback)
+	case DST_PITCH_OFFSET_C:
+	case DP_GUI_MASTER_CNTL_C:
+	case SC_TOP_LEFT_C:
+	case SC_BOTTOM_RIGHT_C:     return 0;
+	case MISC_3D_STATE_CNTL_REG: return m_regs[reg / 4] & 0xc7ff'73ff;
+	case Z_STEN_CNTL_C:         return m_regs[reg / 4] & 0x0777'7076;
 	case DP_CNTL:               return (m_regs[reg / 4] & ~0x7U) | m_dp_cntl;
 	case DP_DATATYPE:           return m_dp_datatype;
 	case DP_MIX:                return m_dp_mix;
@@ -2065,24 +2082,53 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		gui_trigger_rect();
 		return;
 
+	// Writing either length register draws a line.  DST_BRES_LNTH keeps bits
+	// 13:0; DST_BRES_LNTH_SUB is the length in 1/16 pixel (bits 17:0, 14.4) and
+	// loads DST_BRES_LNTH with its whole part (pcipoke, rage128_2d_line.py).
 	case DST_BRES_LNTH:
-	case DST_BRES_LNTH_SUB:
-		m_regs[reg / 4] = val;
+		m_regs[reg / 4] = val & 0x3fff;
 		gui_trigger_line();
 		return;
 
-	case SC_LEFT:               m_sc_left = s16(val & 0xffff); return;
-	case SC_RIGHT:              m_sc_right = s16(val & 0xffff); return;
-	case SC_TOP:                m_sc_top = s16(val & 0xffff); return;
-	case SC_BOTTOM:             m_sc_bottom = s16(val & 0xffff); return;
-	case SC_TOP_LEFT:           m_sc_top = hi16s(val); m_sc_left = lo16s(val); return;
-	case SC_BOTTOM_RIGHT:       m_sc_bottom = hi16s(val); m_sc_right = lo16s(val); return;
-	case SRC_SC_RIGHT:          m_src_sc_right = s16(val & 0xffff); return;
-	case SRC_SC_BOTTOM:         m_src_sc_bottom = s16(val & 0xffff); return;
-	case SRC_SC_BOTTOM_RIGHT:   m_src_sc_bottom = hi16s(val); m_src_sc_right = lo16s(val); return;
+	case DST_BRES_LNTH_SUB:
+		m_regs[reg / 4] = val & 0x3'ffff;
+		m_regs[DST_BRES_LNTH / 4] = (val >> 4) & 0x3fff;
+		gui_trigger_line();
+		return;
 
+	// the bits a real card keeps (pcipoke, rage128_2d_line.py r128_line_regs)
+	case DST_BRES_ERR:
+	case DST_BRES_INC:
+	case DST_BRES_DEC:
+		m_regs[reg / 4] = val & 0xf'ffff;
+		return;
+
+	case BRUSH_Y_X:
+		m_regs[reg / 4] = val & 0x1f'1f1f;
+		return;
+
+	case BRUSH_SCALE:
+		m_regs[reg / 4] = val & 0xffff;
+		return;
+
+	case SC_LEFT:               m_sc_left = sc14(val); return;
+	case SC_RIGHT:              m_sc_right = sc14(val); return;
+	case SC_TOP:                m_sc_top = sc14(val); return;
+	case SC_BOTTOM:             m_sc_bottom = sc14(val); return;
+	case SC_TOP_LEFT:           m_sc_top = sc14(val >> 16); m_sc_left = sc14(val); return;
+	case SC_BOTTOM_RIGHT:       m_sc_bottom = sc14(val >> 16); m_sc_right = sc14(val); return;
+	case SRC_SC_RIGHT:          m_src_sc_right = sc14(val); return;
+	case SRC_SC_BOTTOM:         m_src_sc_bottom = sc14(val); return;
+	case SRC_SC_BOTTOM_RIGHT:   m_src_sc_bottom = sc14(val >> 16); m_src_sc_right = sc14(val); return;
+
+	// A GMC write, or one to DP_GUI_MASTER_CNTL_C, also sets DP_CNTL's DST_X_DIR,
+	// DST_Y_DIR and POLY_LINE (pcipoke, rage128_2d_line.py r128_line_dp_cntl,
+	// rage128_2d_gmc.py r128_gmc_c_copies).  Kept out of gmc_w(): CCE packets
+	// set the directions themselves.
 	case DP_GUI_MASTER_CNTL:
 		gmc_w(val);
+		m_dp_cntl |= 3;
+		m_regs[DP_CNTL / 4] |= DP_POLY_LINE;
 		return;
 
 	// The first four registers of the 3D context block (DST_PITCH_OFFSET_C,
@@ -2092,7 +2138,9 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 	// reset it never writes DP_GUI_MASTER_CNTL, so without this every rectangle
 	// it draws has destination datatype 0.  The 3D state keeps reading its own
 	// copies; whether 2D writes reach the context registers isn't known, so they
-	// don't here.
+	// don't here.  On a real card the copies load their twins with every side
+	// effect, DP_GUI_MASTER_CNTL_C's DP_CNTL bits included, whatever SCALE_3D_FN
+	// is, and read 0 (pcipoke, rage128_2d_gmc.py r128_gmc_c_copies).
 	case DST_PITCH_OFFSET_C:
 	case DP_GUI_MASTER_CNTL_C:
 	case SC_TOP_LEFT_C:
@@ -2142,6 +2190,13 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 
 	case AUX_SC_CNTL:
 		m_regs[reg / 4] = val & 0x3f;
+		return;
+
+	// the aux scissor rectangles keep 14 bits (pcipoke, rage128_2d_gmc.py)
+	case AUX1_SC_LEFT + 0x00: case AUX1_SC_LEFT + 0x04: case AUX1_SC_LEFT + 0x08: case AUX1_SC_LEFT + 0x0c:
+	case AUX1_SC_LEFT + 0x10: case AUX1_SC_LEFT + 0x14: case AUX1_SC_LEFT + 0x18: case AUX1_SC_LEFT + 0x1c:
+	case AUX1_SC_LEFT + 0x20: case AUX1_SC_LEFT + 0x24: case AUX1_SC_LEFT + 0x28: case AUX1_SC_LEFT + 0x2c:
+		m_regs[reg / 4] = val & 0x3fff;
 		return;
 
 	// bits 31:24 are status (DIRTY, BUSY...), not stored from a write
@@ -3203,15 +3258,23 @@ void ati_rage128_device::gmc_w(u32 data)
 			| (BIT(data, 15) << 31);
 	m_dp_mix = (m_dp_mix & ~0x00ff'0700U) | (BIT(data, 24, 3) << 8) | (BIT(data, 16, 8) << 16);
 
+	// Bits 27-30 load registers at the time of the write; writes after the GMC
+	// still apply (pcipoke, rage128_2d_gmc.py r128_gmc_dis, r128_gmc_dis_draw,
+	// r128_gmc_3d_fcn): bit 28 clears all of CLR_CMP_CNTL (CLR_CMP_SRC too),
+	// bit 29 clears the aux scissor enables (bits 0, 2, 4; the mode bits and
+	// rectangles stay), bit 30 sets DP_WRITE_MASK and CLR_CMP_MASK to all ones,
+	// and bit 27 clear clears MISC_3D_STATE_CNTL_REG SCALE_3D_FN (bits 9:8).
 	if (data & GMC_CLR_CMP_CNTL_DIS)
-	{
 		m_regs[CLR_CMP_CNTL / 4] = 0;
+	if (data & GMC_AUX_CLIP_DIS)
+		m_regs[AUX_SC_CNTL / 4] &= ~0x15U;
+	if (data & GMC_WR_MSK_DIS)
+	{
+		m_regs[DP_WRITE_MASK / 4] = 0xffff'ffff;
 		m_regs[CLR_CMP_MASK / 4] = 0xffff'ffff;
 	}
-	if (data & GMC_AUX_CLIP_DIS)
-		m_regs[AUX_SC_CNTL / 4] = 0;
-	if (data & GMC_WR_MSK_DIS)
-		m_regs[DP_WRITE_MASK / 4] = 0xffff'ffff;
+	if (!(data & GMC_3D_FCN_EN))
+		m_regs[MISC_3D_STATE_CNTL_REG / 4] &= ~0x300U;
 
 	const u32 def_ofs = m_regs[DEFAULT_OFFSET / 4] & 0x03ff'ffff;
 	const u32 def_pitch = m_regs[DEFAULT_PITCH / 4] & 0x3ff;
@@ -3229,17 +3292,19 @@ void ati_rage128_device::gmc_w(u32 data)
 		m_dst_pitch = def_pitch;
 		m_dst_tile = false;
 	}
+	// the default scissor loads all 14 bits of each edge (pcipoke,
+	// rage128_2d_gmc.py r128_gmc_defaults)
 	if (!(data & GMC_SRC_CLIPPING))
 	{
-		m_src_sc_right = def_br & 0x1fff;
-		m_src_sc_bottom = (def_br >> 16) & 0x1fff;
+		m_src_sc_right = sc14(def_br);
+		m_src_sc_bottom = sc14(def_br >> 16);
 	}
 	if (!(data & GMC_DST_CLIPPING))
 	{
 		m_sc_left = 0;
 		m_sc_top = 0;
-		m_sc_right = def_br & 0x1fff;
-		m_sc_bottom = (def_br >> 16) & 0x1fff;
+		m_sc_right = sc14(def_br);
+		m_sc_bottom = sc14(def_br >> 16);
 	}
 
 	LOGENGINE("GMC = %08x: brush %d dst %d src %d rop %02x source %d\n", data,
@@ -3332,8 +3397,8 @@ bool ati_rage128_device::clip_test(int x, int y) const
 			if (!BIT(cntl, i * 2))
 				continue;
 			const u32 base = (AUX1_SC_LEFT + i * 0x10) / 4;
-			const s32 l = s16(m_regs[base + 0]), r = s16(m_regs[base + 1]);
-			const s32 t = s16(m_regs[base + 2]), b = s16(m_regs[base + 3]);
+			const s32 l = sc14(m_regs[base + 0]), r = sc14(m_regs[base + 1]);
+			const s32 t = sc14(m_regs[base + 2]), b = sc14(m_regs[base + 3]);
 			const bool inside = (x >= l) && (x <= r) && (y >= t) && (y <= b);
 			if (BIT(cntl, i * 2 + 1))
 			{
@@ -3354,7 +3419,14 @@ bool ati_rage128_device::clip_test(int x, int y) const
 }
 
 // Returns false if the pattern leaves this pixel alone (transparent mono brush bit).
-bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index) const
+//
+// Rectangles align every brush to the screen plus the BRUSH_Y_X origin.  Lines
+// (line_ptr >= 0) read every brush along the line instead (pcipoke,
+// rage128_2d_line.py r128_line_pattern): the column is the line pattern
+// pointer, which starts at BRUSH_Y_X bits 20:16 and counts one per pixel
+// (taken mod 8 or mod 32 for the brush's width), and the row is BRUSH_Y alone,
+// never the screen position.  So 1x8 brushes draw one constant pixel on a line.
+bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_ptr) const
 {
 	const u32 type = BIT(m_dp_datatype, 8, 4);
 	const bool lsb_first = BIT(m_dp_datatype, 30);
@@ -3362,6 +3434,9 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index)
 	const int bx = brush_yx & 0x1f;
 	const int by = (brush_yx >> 8) & 0x1f;
 	const u32 *const data = &m_regs[BRUSH_DATA0 / 4];
+	const bool line = line_ptr >= 0;
+	const int col = line ? line_ptr : (x + bx);
+	const int row = line ? by : (y + by);
 
 	auto mono_byte_bit = [lsb_first] (u8 byte, int col) -> bool {
 		return lsb_first ? BIT(byte, col) : BIT(byte, ~col & 7);
@@ -3387,30 +3462,30 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index)
 	case BRUSH_8X8_MONO_FG_BG:
 	case BRUSH_8X8_MONO_FG_LA:
 	{
-		const int row = (y + by) & 7, col = (x + bx) & 7;
-		const u8 byte = u8(data[row >> 2] >> ((row & 3) * 8));
-		bit = mono_byte_bit(byte, col);
+		const int r = row & 7;
+		const u8 byte = u8(data[r >> 2] >> ((r & 3) * 8));
+		bit = mono_byte_bit(byte, col & 7);
 		break;
 	}
 
 	case BRUSH_8X1_MONO_FG_BG:
 	case BRUSH_8X1_MONO_FG_LA:
-		bit = mono_byte_bit(u8(data[0]), (x + bx) & 7);
+		bit = mono_byte_bit(u8(data[0]), col & 7);
 		break;
 
 	case BRUSH_1X8_MONO_FG_BG:
 	case BRUSH_1X8_MONO_FG_LA:
-		bit = mono_byte_bit(u8(data[0]), (y + by) & 7);
+		bit = mono_byte_bit(u8(data[0]), row & 7);
 		break;
 
 	case BRUSH_32X1_MONO_FG_BG:
 	case BRUSH_32X1_MONO_FG_LA:
-		bit = mono_dword_bit(data[0], ((line_index >= 0) ? (line_index + bx) : (x + bx)) & 31);
+		bit = mono_dword_bit(data[0], col & 31);
 		break;
 
 	case BRUSH_32X32_MONO_FG_BG:
 	case BRUSH_32X32_MONO_FG_LA:
-		bit = mono_dword_bit(data[(y + by) & 31], (x + bx) & 31);
+		bit = mono_dword_bit(data[row & 31], col & 31);
 		break;
 
 	case BRUSH_8X8_COLOR:
@@ -3420,13 +3495,13 @@ bool ati_rage128_device::pattern_pixel(int x, int y, u32 &color, int line_index)
 		// colour brush pixels are packed at the destination depth: 8x8 row by row,
 		// 8x1 across (every row), 1x8 down (one pixel per row)
 		const int bpp = std::max(1, dst_bpp());
-		const int row = (type == BRUSH_8X8_COLOR) ? ((y + by) & 7) : 0;
-		const int col = (type == BRUSH_1X8_COLOR) ? ((y + by) & 7) : ((x + bx) & 7);
+		const int crow = (type == BRUSH_8X8_COLOR) ? (row & 7) : 0;
+		const int ccol = (type == BRUSH_1X8_COLOR) ? (row & 7) : (col & 7);
 		u32 c = 0;
 		for (int i = 0; i < bpp; i++)
 		{
 			// brush data registers are little-endian dwords
-			const int ofs = (row * 8 + col) * bpp + i;
+			const int ofs = (crow * 8 + ccol) * bpp + i;
 			c |= u32(u8(data[ofs >> 2] >> ((ofs & 3) * 8))) << (i * 8);
 		}
 		color = c;
@@ -3550,13 +3625,13 @@ u32 ati_rage128_device::rop3(u8 rop, u32 p, u32 s, u32 d)
 	}
 }
 
-void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_index)
+void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_ptr)
 {
 	if (!clip_test(x, y))
 		return;
 
 	u32 pat;
-	if (!pattern_pixel(x, y, pat, line_index))
+	if (!pattern_pixel(x, y, pat, line_ptr))
 		return;
 
 	const int bpp = dst_bpp();
@@ -3703,7 +3778,7 @@ void ati_rage128_device::gui_trigger_rect()
 		if (src_dtype == 3)
 			rows_span(m_src_offset, src_pitch_bytes(), bpp, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom), m_src_sc_right, src_lo, src_hi);
 		else
-			rows_span(m_src_offset, m_src_pitch * 8, 1, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom), (m_src_sc_right + 7) / 8, src_lo, src_hi);
+			rows_span(m_src_offset, m_src_pitch & ~15U, 1, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom), (m_src_sc_right + 7) / 8, src_lo, src_hi);
 
 		// A present whose source and destination don't overlap, and whose rows stay
 		// inside the pitch, goes to the render threads behind the frame (see
@@ -3747,9 +3822,18 @@ void ati_rage128_device::gui_trigger_rect()
 		}
 	}
 	const u32 fg = m_regs[DP_SRC_FRGD_CLR / 4], bg = m_regs[DP_SRC_BKGD_CLR / 4];
-	const bool lsb_first = BIT(m_dp_datatype, 30);
 	const u32 spitch = src_pitch_bytes();
-	const u32 mono_pitch_bits = m_src_pitch * 8 * 8;
+	// A mono source in memory, as a real card reads it (pcipoke,
+	// rage128_2d_mono.py, runs 20261214-085220 and -085649): a source row is
+	// SRC_PITCH bytes (8 pixels per pitch unit at 1 bpp), rounded down to 16 like
+	// every pitch; pixel x is bit x of the row, LSB first in each byte whatever
+	// BYTE_PIX_ORDER says (that bit applies to host data only).  ATI's guide calls
+	// mono expansion from the frame buffer unsupported, and the card has defects
+	// that aren't emulated: a row that continues past its first aligned 16-byte
+	// destination block, with SRC_X = 0 or a destination not on a 16-byte
+	// boundary, gets only the last byte or two of that block; a source scissor
+	// that clips the row garbles it; right to left is scrambled.
+	const u32 mono_pitch_bits = (m_src_pitch & ~15U) * 8;
 
 	if (from_memory && (src_dtype == 3) && copy_rect(w, h, x_step, y_step))
 		return;
@@ -3774,7 +3858,7 @@ void ati_rage128_device::gui_trigger_rect()
 					// monochrome source expanded through the source colours
 					const u32 bitpos = u32(sy) * mono_pitch_bits + u32(sx);
 					const u8 byte = m_vram[(m_src_offset + (bitpos >> 3)) & m_vram_mask];
-					const bool bit = lsb_first ? BIT(byte, bitpos & 7) : BIT(byte, ~bitpos & 7);
+					const bool bit = BIT(byte, bitpos & 7);
 					if (!bit && src_dtype == 1)
 						continue;
 					src = bit ? fg : bg;
@@ -4095,34 +4179,85 @@ void ati_rage128_device::queue_copy(const copy_job &j, u32 src_lo, u32 src_hi, u
 	kick_render();
 }
 
+// A Bresenham line started by a DST_BRES_LNTH or DST_BRES_LNTH_SUB write, as a
+// real card draws it (pcipoke, rage128_2d_line.py, run 20261214-075137):
+//  - DST_BRES_ERR, DST_BRES_INC and DST_BRES_DEC are 20-bit signed.  For each
+//    of the LNTH pixels: plot, step the major axis, add INC; if the error is
+//    then positive, or zero (see below), step the minor axis and add DEC.
+//    That reproduces every line drawn with ATI's set-up (ERR = -major,
+//    INC = 2 * minor, DEC = -2 * major, LNTH = major + 1).
+//  - A zero error steps the minor axis, except with DP_CNTL BRES_SIGN set on
+//    X-major lines going down and Y-major lines going right.
+//  - Afterwards DST_X/DST_Y hold the position after the last pixel, and
+//    DST_BRES_ERR the error then plus INC (the card adds INC once before the
+//    first pixel and tests the sum).
+//  - DST_LAST_PEL draws one more pixel at that end position, without moving.
+//  - A ROP using S reads the memory source pixel at SRC_X/SRC_Y, the same one
+//    for the whole line (with DP_SRC_SOURCE = memory).
+//  - Brushes are read along the line (pattern_pixel()).  Afterwards BRUSH_Y_X
+//    bits 20:16 are reloaded from BRUSH_X (bits 4:0).  With DP_CNTL POLY_LINE
+//    set, the mono brushes that use the pointer keep it instead (codes 0-3 mod
+//    8, 6-9 mod 32; the DST_LAST_PEL pixel counts), so the next line's pattern
+//    carries on; codes 4 (1x8 mono), 10-12 (colour) and 13 (solid) leave
+//    bits 20:16 at 0 (5 not checked, taken to match 4).
+// Not emulated: the card's behaviour with values ATI's set-up never writes (a
+// positive starting error moves the first pixel, a positive DEC keeps stepping
+// the minor axis, all-zero ERR/INC/DEC never steps).  A length with bit 13 set
+// (0x2000-0x3fff) left DST_X/DST_Y alone on the card and is taken to draw
+// nothing.
 void ati_rage128_device::gui_trigger_line()
 {
 	wait_for_render();
 
-	const u32 lnth = m_regs[DST_BRES_LNTH / 4];
-	const int len = lnth & 0xffff;
-	s32 err = util::sext(m_regs[DST_BRES_ERR / 4], 18);
-	const s32 inc = util::sext(m_regs[DST_BRES_INC / 4], 18);
-	const s32 dec = util::sext(m_regs[DST_BRES_DEC / 4], 18);
+	const int len = m_regs[DST_BRES_LNTH / 4] & 0x3fff;
+	s32 err = util::sext(m_regs[DST_BRES_ERR / 4], 20);
+	const s32 inc = util::sext(m_regs[DST_BRES_INC / 4], 20);
+	const s32 dec = util::sext(m_regs[DST_BRES_DEC / 4], 20);
+	const u32 cntl = m_regs[DP_CNTL / 4];
 	const int x_step = BIT(m_dp_cntl, 0) ? 1 : -1;
 	const int y_step = BIT(m_dp_cntl, 1) ? 1 : -1;
 	const bool y_major = BIT(m_dp_cntl, 2);
+	const bool zero_steps = !(cntl & DP_BRES_SIGN) || (y_major ? (x_step < 0) : (y_step < 0));
 
 	LOGENGINE("line from %d,%d len %d err %d inc %d dec %d %s-major\n", m_dst_x, m_dst_y, len, err, inc, dec, y_major ? "y" : "x");
 
-	if (!dst_bpp())
+	if (!dst_bpp() || BIT(len, 13))
 		return;
 
+	// the source pixel, if the ROP or the colour compare reads one
+	const u32 source = BIT(m_dp_mix, 8, 3);
+	const bool from_memory = (source == SRC_SOURCE_MEMORY)
+			&& (rop_uses_source(BIT(m_dp_mix, 16, 8)) || color_compare_reads_source());
+	u32 src = m_regs[DP_SRC_FRGD_CLR / 4];
+	if (from_memory)
+	{
+		const int bpp = dst_bpp();
+		const u32 src_dtype = BIT(m_dp_datatype, 16, 2);
+		if (src_dtype == 3)
+			src = read_pixel(m_src_offset, src_pitch_bytes(), bpp, m_src_x, m_src_y, m_src_tile);
+		else
+		{
+			// monochrome source expanded through the source colours, as for
+			// rectangles (not checked on lines)
+			const u32 bitpos = u32(m_src_y) * ((m_src_pitch & ~15U) * 8) + u32(m_src_x);
+			const u8 byte = m_vram[(m_src_offset + (bitpos >> 3)) & m_vram_mask];
+			const bool bit = BIT(byte, bitpos & 7);
+			src = bit ? m_regs[DP_SRC_FRGD_CLR / 4] : m_regs[DP_SRC_BKGD_CLR / 4];
+		}
+	}
+
+	const u32 brush_yx = m_regs[BRUSH_Y_X / 4];
+	const int ptr = BIT(brush_yx, 16, 5);
 	int x = m_dst_x, y = m_dst_y;
 	for (int i = 0; i < len; i++)
 	{
-		plot(x, y, m_regs[DP_SRC_FRGD_CLR / 4], false, i);
+		plot(x, y, src, from_memory, ptr + i);
 		if (y_major)
 			y += y_step;
 		else
 			x += x_step;
 		err += inc;
-		if (err >= 0)
+		if ((err > 0) || ((err == 0) && zero_steps))
 		{
 			if (y_major)
 				x += x_step;
@@ -4131,9 +4266,39 @@ void ati_rage128_device::gui_trigger_line()
 			err += dec;
 		}
 	}
+	if (cntl & DP_DST_LAST_PEL)
+		plot(x, y, src, from_memory, ptr + len);
+
 	m_dst_x = x;
 	m_dst_y = y;
-	m_regs[DST_BRES_ERR / 4] = u32(err) & 0x3'ffff;
+	m_regs[DST_BRES_ERR / 4] = u32(err + inc) & 0xf'ffff;
+
+	// the line pattern pointer for the next line
+	const u32 type = BIT(m_dp_datatype, 8, 4);
+	int next = brush_yx & 0x1f;
+	if (cntl & DP_POLY_LINE)
+	{
+		const int count = ptr + len + ((cntl & DP_DST_LAST_PEL) ? 1 : 0);
+		switch (type)
+		{
+		case BRUSH_8X8_MONO_FG_BG:
+		case BRUSH_8X8_MONO_FG_LA:
+		case BRUSH_8X1_MONO_FG_BG:
+		case BRUSH_8X1_MONO_FG_LA:
+			next = count & 7;
+			break;
+		case BRUSH_32X1_MONO_FG_BG:
+		case BRUSH_32X1_MONO_FG_LA:
+		case BRUSH_32X32_MONO_FG_BG:
+		case BRUSH_32X32_MONO_FG_LA:
+			next = count & 31;
+			break;
+		default:
+			next = 0;
+			break;
+		}
+	}
+	m_regs[BRUSH_Y_X / 4] = (brush_yx & ~0x1f'0000U) | (u32(next) << 16);
 }
 
 // one pixel of a host data transfer; advances the walker
@@ -5091,7 +5256,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 				// the last point of each segment is drawn by the next one
 				if (x == x1 && y == y1)
 					break;
-				plot(x, y, m_regs[DP_SRC_FRGD_CLR / 4], false, i);
+				plot(x, y, m_regs[DP_SRC_FRGD_CLR / 4], false, BIT(m_regs[BRUSH_Y_X / 4], 16, 5) + i);
 				const int e2 = err * 2;
 				if (e2 > -dy)
 				{
@@ -5108,7 +5273,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 			y0 = y1;
 		}
 		if (m_regs[DP_CNTL / 4] & DP_DST_LAST_PEL)
-			plot(x0, y0, m_regs[DP_SRC_FRGD_CLR / 4], false, 0);
+			plot(x0, y0, m_regs[DP_SRC_FRGD_CLR / 4], false, BIT(m_regs[BRUSH_Y_X / 4], 16, 5));
 		break;
 	}
 
@@ -6306,7 +6471,7 @@ void ati_rage128_device::setup_raster_state()
 	rs.aux_cntl = m_regs[AUX_SC_CNTL / 4] & 0x3f;
 	for (int i = 0; i < 3; i++)
 		for (int j = 0; j < 4; j++)
-			rs.aux[i][j] = s16(m_regs[(AUX1_SC_LEFT + i * 0x10) / 4 + j]);
+			rs.aux[i][j] = sc14(m_regs[(AUX1_SC_LEFT + i * 0x10) / 4 + j]);
 
 	// Polygon stipple: a 32x32 "leave alone" mono brush in the 3D context's GUI
 	// master control, as Mesa's r128 driver selects it.  Mac OS 9 rewrites the

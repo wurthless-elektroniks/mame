@@ -634,11 +634,11 @@ private:
 	u32 read_pixel(u32 base, u32 pitch, int bpp, int x, int y, bool tiled = false) const;
 	void write_pixel(u32 base, u32 pitch, int bpp, int x, int y, u32 data, bool tiled = false);
 	bool clip_test(int x, int y) const;
-	bool pattern_pixel(int x, int y, u32 &color, int line_index) const;
+	bool pattern_pixel(int x, int y, u32 &color, int line_ptr) const;
 	bool color_compare_pass(u32 src, u32 dst) const;
 	bool color_compare_active() const;
 	bool color_compare_reads_source() const;
-	void plot(int x, int y, u32 src, bool src_valid, int line_index);
+	void plot(int x, int y, u32 src, bool src_valid, int line_ptr);
 	void gui_trigger_rect();
 	bool make_fill(int w, int h, int x_step, int y_step, u32 src, fill_job &f, bool &draws);
 	void do_fill(const fill_job &f, int band, int bands);
