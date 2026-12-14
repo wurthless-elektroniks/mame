@@ -37,7 +37,8 @@ TODO:
   + cybrcycc speed dial should be more to the left
   + most of it is zsort related, there's plenty more, but need clearly visible cases with PCB evidence
 - improve ss22 spot, used in dirtdash, alpines highscore entry, testmode screen#14 - not understood well:
-  + does not work at all in alpines (uses spot_factor, not spotram, should show a spotlight with darkened background)
+  + alpines uses spot_factor without spotram: emulated as text palette f light levels darkening the polygons,
+    maybe the same unit as spotram (unverified on dirtdash)
   + should be done before global fade, see dirtdash when starting at jungle level
   + should not apply to some of the sprites in dirtdash jungle level (eg. time/position)
   + should not apply to some of the polygons either? see dirtdash jungle level moon
@@ -3722,7 +3723,6 @@ void namcos22_state::machine_start()
 	save_item(NAME(m_rowscroll));
 	save_item(NAME(m_lastrow));
 	save_item(NAME(m_rs_frame));
-	save_item(NAME(m_spot_factor));
 	save_item(NAME(m_text_palbase));
 	save_item(NAME(m_bg_palbase));
 	save_item(NAME(m_camera_zoom));
@@ -3750,8 +3750,10 @@ void namcos22s_state::machine_start()
 {
 	namcos22_state::machine_start();
 
+	save_item(NAME(m_spot_enabled));
 	save_item(NAME(m_spotram_enable));
 	save_item(NAME(m_spotram_address));
+	save_item(NAME(m_spot_factor));
 	save_item(NAME(m_mcu_iocontrol));
 	save_item(NAME(m_mcu_outdata));
 	save_item(NAME(m_chipselect));
