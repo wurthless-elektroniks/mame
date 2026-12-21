@@ -26,8 +26,12 @@
 */
 
 #include "emu.h"
-#include "screen.h"
 #include "atirage.h"
+#include "atirage_render.h"
+
+#include "screen.h"
+
+#include <algorithm>
 
 #define LOG_REGISTERS   (1U << 1)
 #define LOG_CRTC        (1U << 2)
@@ -68,8 +72,15 @@ static constexpr u32 DST_WIDTH          = 0x110 >> 2;
 static constexpr u32 DST_HEIGHT         = 0x114 >> 2;
 static constexpr u32 DST_HEIGHT_WIDTH   = 0x118 >> 2;
 static constexpr u32 DST_X_WIDTH        = 0x11c >> 2;
+static constexpr u32 DST_BRES_LNTH      = 0x120 >> 2;
+static constexpr u32 DST_BRES_ERR       = 0x124 >> 2;
+static constexpr u32 DST_BRES_DEC       = 0x12c >> 2;
 static constexpr u32 DST_CNTL           = 0x130 >> 2;
 static constexpr u32 DST_Y_X_ALIAS      = 0x134 >> 2;
+static constexpr u32 TRAIL_BRES_ERR     = 0x138 >> 2;
+static constexpr u32 TRAIL_BRES_DEC     = 0x140 >> 2;
+static constexpr u32 Z_OFF_PITCH        = 0x148 >> 2;
+static constexpr u32 Z_CNTL             = 0x14c >> 2;
 static constexpr u32 SRC_OFF_PITCH      = 0x180 >> 2;
 static constexpr u32 SRC_X              = 0x184 >> 2;
 static constexpr u32 SRC_Y              = 0x188 >> 2;
@@ -84,6 +95,12 @@ static constexpr u32 SRC_WIDTH2         = 0x1a8 >> 2;
 static constexpr u32 SRC_HEIGHT2        = 0x1ac >> 2;
 static constexpr u32 SRC_HEIGHT2_WIDTH2 = 0x1b0 >> 2;
 static constexpr u32 SRC_CNTL           = 0x1b4 >> 2;
+static constexpr u32 TEX_0_OFF          = 0x1c0 >> 2;
+static constexpr u32 TEX_10_OFF         = 0x1e8 >> 2;
+static constexpr u32 SCALE_PITCH        = 0x1ec >> 2;   // the same register as S_Y_INC
+static constexpr u32 SCALE_X_INC        = 0x1f0 >> 2;   // the same register as RED_X_INC
+static constexpr u32 SCALE_Y_INC        = 0x1f4 >> 2;   // the same register as GREEN_X_INC
+static constexpr u32 SCALE_3D_CNTL      = 0x1fc >> 2;
 static constexpr u32 HOST_DATA0         = 0x200 >> 2;
 static constexpr u32 HOST_DATA15        = 0x23c >> 2;
 static constexpr u32 HOST_CNTL          = 0x240 >> 2;
@@ -106,6 +123,14 @@ static constexpr u32 CLR_CMP_CNTL       = 0x308 >> 2;
 static constexpr u32 FIFO_STAT          = 0x310 >> 2;
 static constexpr u32 GUI_TRAJ_CNTL      = 0x330 >> 2;
 static constexpr u32 GUI_STAT           = 0x338 >> 2;
+static constexpr u32 S_X_INC2           = 0x340 >> 2;   // S_Y_INC2, S_XY_INC2, S_XINC_START, S_Y_INC, S_START
+static constexpr u32 S_Y_INC            = 0x350 >> 2;
+static constexpr u32 T_X_INC2           = 0x358 >> 2;   // the same for T
+static constexpr u32 TEX_SIZE_PITCH     = 0x370 >> 2;
+static constexpr u32 TEX_PALETTE        = 0x37c >> 2;
+static constexpr u32 RED_X_INC          = 0x3c0 >> 2;   // _Y_INC and _START follow, then green, blue, Z, alpha
+static constexpr u32 GREEN_X_INC        = 0x3cc >> 2;
+static constexpr u32 ALPHA_START        = 0x3f8 >> 2;
 
 // CRTC_INT_CNTL
 static constexpr u32 CRTC_VBLANK        = 1U << 0;
@@ -134,8 +159,14 @@ enum : u32
 };
 
 // The 3D RAGE parameter FIFO holds 48 entries, but the hardware never reports more than 32
-// of them free.  Because our draw operations happen immediately we just always return this.
+// of them free.  The RAGE II family reports its own depth (see set_3d_engine()).
 static constexpr u32 GUI_FIFO_ENTRIES   = 32;
+
+// GUI_STAT
+static constexpr u32 GUI_ACTIVE         = 1U << 0;
+
+// GEN_TEST_CNTL
+static constexpr u32 GUI_ENGINE_ENABLE  = 1U << 8;     // clearing it resets the engine
 
 // DAC register offsets
 static constexpr offs_t DAC_WINDEX         = 0;
@@ -175,18 +206,53 @@ void atirage_device::device_add_mconfig(machine_config &config)
 	m_mach64->set_vram_size(0x600000);
 }
 
+static INPUT_PORTS_START( atirage )
+	PORT_START("CONFIG")
+	// The RAGE II family's error diffusion carries 4 bits per channel from every pixel to the next,
+	// through everything drawn.  Exact: drawn in order on one thread.  Fast: on every thread, the
+	// carry starting again at each row.
+	PORT_CONFNAME( 0x01, 0x00, "3D dither carry" )
+	PORT_CONFSETTING(    0x00, "Exact (one thread)" )
+	PORT_CONFSETTING(    0x01, "Fast (per row)" )
+INPUT_PORTS_END
+
+ioport_constructor atirage_device::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(atirage);
+}
+
 atirage_device::atirage_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock)
 	: pci_device(mconfig, type, tag, owner, clock),
 	m_mach64(*this, "vga"),
 	m_screen(*this, "screen"),
+	m_config(*this, "CONFIG"),
 	read_gpio(*this, 0),
 	write_gpio(*this),
-	write_irq(*this)
+	write_irq(*this),
+	m_has_3d(false),
+	m_rage_iic(false),
+	m_engine_clock(0),
+	m_fifo_entries(GUI_FIFO_ENTRIES)
 {
 	m_hres = m_vres = m_htotal = m_vtotal = m_format = 0;
 	m_dac_windex = m_dac_rindex = m_dac_state = 0;
 	m_dac_mask = 0xff;
 	m_gpio_pullups = 0;
+}
+
+atirage_device::~atirage_device()
+{
+}
+
+// The RAGE II family's engine clocks are measured after the BIOS has run: 66.8 MHz on a RAGE II+DVD
+// and 74.8 MHz on a PCI RAGE IIC.  Idle, GUI_STAT shows 48 free FIFO entries on the II+DVD and 128 on
+// the IIC.
+void atirage_device::set_3d_engine(bool rage_iic, u32 fifo_entries, u32 engine_clock)
+{
+	m_has_3d = true;
+	m_rage_iic = rage_iic;
+	m_fifo_entries = fifo_entries;
+	m_engine_clock = engine_clock;
 }
 
 atimach64vt_device::atimach64vt_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
@@ -200,22 +266,45 @@ atimach64vt_device::atimach64vt_device(const machine_config &mconfig, const char
 atirageii_device::atirageii_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: atirage_device(mconfig, ATI_RAGEII, tag, owner, clock)
 {
+	// TODO: measured on a RAGE II+DVD, not a plain RAGE II
+	set_3d_engine(false, 48, 66'800'000);
 }
 
 atirageiic_device::atirageiic_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: atirage_device(mconfig, ATI_RAGEIIC, tag, owner, clock)
 {
+	set_3d_engine(true, 128, 74'800'000);
 }
 
 atirageiidvd_device::atirageiidvd_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: atirage_device(mconfig, ATI_RAGEIIDVD, tag, owner, clock)
 	, m_vga_rom(*this, "vga_rom")
 {
+	set_3d_engine(false, 48, 66'800'000);
 }
 
 atiragepro_device::atiragepro_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: atirage_device(mconfig, ATI_RAGEPRO, tag, owner, clock)
 {
+}
+
+// the CPU's view of VRAM, through either aperture
+u32 atirage_device::framebuffer_r(offs_t offset, u32 mem_mask)
+{
+	sync_3d("framebuffer_r");
+	return m_mach64->framebuffer_r(offset, mem_mask);
+}
+
+void atirage_device::framebuffer_w(offs_t offset, u32 data, u32 mem_mask)
+{
+	sync_3d("framebuffer_w");
+	m_mach64->framebuffer_w(offset, data, mem_mask);
+}
+
+void atirage_device::sync_3d(const char *reason)
+{
+	if (m_renderer)
+		m_renderer->wait(reason);
 }
 
 void atirage_device::io_map(address_map& map)
@@ -225,10 +314,10 @@ void atirage_device::io_map(address_map& map)
 
 void atirage_device::mem_map(address_map& map)
 {
-	map(0x00000000, 0x005fffff).rw(m_mach64, FUNC(mach64_device::framebuffer_r), FUNC(mach64_device::framebuffer_w));
+	map(0x00000000, 0x005fffff).rw(FUNC(atirage_device::framebuffer_r), FUNC(atirage_device::framebuffer_w));
 	map(0x007ff800, 0x007ffbff).rw(FUNC(atirage_device::regs_1_read), FUNC(atirage_device::regs_1_write));
 	map(0x007ffc00, 0x007fffff).rw(FUNC(atirage_device::regs_0_read), FUNC(atirage_device::regs_0_write));
-	map(0x00800000, 0x00dfffff).rw(m_mach64, FUNC(mach64_device::framebuffer_r), FUNC(mach64_device::framebuffer_w));
+	map(0x00800000, 0x00dfffff).rw(FUNC(atirage_device::framebuffer_r), FUNC(atirage_device::framebuffer_w));
 }
 
 void atirage_device::reg_map(address_map& map)
@@ -245,6 +334,10 @@ void atirage_device::config_map(address_map &map)
 
 void atirage_device::device_start()
 {
+	// the 3D renderer draws straight into the mach64's VRAM
+	if (m_has_3d && !m_mach64->started())
+		throw device_missing_dependencies();
+
 	pci_device::device_start();
 
 	add_map(0x1000000, M_MEM | M_PREF, FUNC(atirage_device::mem_map));   // 16 MB memory map
@@ -308,6 +401,32 @@ void atirage_device::device_start()
 	save_item(NAME(m_dac_state));
 	save_item(NAME(m_dac_mask));
 	save_item(NAME(m_dac_colors));
+
+	m_fifo_queued = 0;
+	m_engine_busy_until = attotime::zero;
+	save_item(NAME(m_fifo_queued));
+	save_item(NAME(m_engine_busy_until));
+
+	if (m_has_3d)
+	{
+		// MAME keeps ARGB1555 and ARGB8888 surfaces big-endian in VRAM, as the Mac's CPU writes
+		// them, and the 3D engine's colour and Z buffers have to agree with the 2D engine and the CRTC
+		m_renderer = std::make_unique<atirage_renderer>(machine(), m_mach64->get_framebuffer_addr(),
+				m_mach64->get_framebuffer_size(), m_dac_colors, m_rage_iic, true);
+		m_renderer->register_save(*this);
+	}
+}
+
+void atirage_device::device_reset()
+{
+	pci_device::device_reset();
+	reset_engine();
+}
+
+void atirage_device::device_stop()
+{
+	sync_3d("device_stop");
+	pci_device::device_stop();
 }
 
 void atimach64vt_device::device_start()
@@ -433,11 +552,13 @@ const tiny_rom_entry *atirageiidvd_device::device_rom_region() const
 
 uint8_t atirageiidvd_device::vram_r(offs_t offset)
 {
+	sync_3d("vram_r");
 	return downcast<mach64_device *>(m_mach64.target())->mem_r(offset);
 }
 
 void atirageiidvd_device::vram_w(offs_t offset, uint8_t data)
 {
+	sync_3d("vram_w");
 	downcast<mach64_device *>(m_mach64.target())->mem_w(offset, data);
 }
 
@@ -562,6 +683,8 @@ void atirage_device::dac_write(int index, u8 data)
 			{
 				m_dac_state = 0;
 				m_mach64->set_color(m_dac_windex, m_dac_colors[m_dac_windex]);
+				if (m_renderer)
+					m_renderer->palette_changed();
 				m_dac_windex++;
 			}
 			break;
@@ -647,10 +770,85 @@ u32 atirage_device::regs_0_read(offs_t offset, u32 mem_mask)
 			return 0;
 
 		case GUI_STAT:
-			return GUI_FIFO_ENTRIES << 16;
+			return gui_stat();
 	}
 
 	return m_regs0[offset];
+}
+
+bool atirage_device::engine_busy() const
+{
+	return machine().time() < m_engine_busy_until;
+}
+
+// GUI_ACTIVE while the engine has work, and the free entries of its FIFO in 25:16
+u32 atirage_device::gui_stat() const
+{
+	if (!engine_busy())
+		return m_fifo_entries << 16;
+
+	return ((m_fifo_entries - m_fifo_queued) << 16) | GUI_ACTIVE;
+}
+
+void atirage_device::reset_engine()
+{
+	m_engine_busy_until = attotime::zero;
+	m_fifo_queued = 0;
+}
+
+// A trapezoid or a line is drawn at once, on other threads; GUI_STAT shows the engine busy for as
+// long as the card would take.  That is what keeps software that waits for the engine from running
+// faster than it does on the card.
+void atirage_device::draw_3d(u32 length)
+{
+	const bool exact_carry = !BIT(m_config->read(), 0);
+	const u64 clocks = m_renderer->draw(m_regs0, length, m_regs0[DAC_CNTL], m_dac_mask, exact_carry);
+
+	const attotime start = std::max(machine().time(), m_engine_busy_until);
+	m_engine_busy_until = start + attotime::from_ticks(clocks, m_engine_clock);
+}
+
+// Of the 3D registers, the bits each keeps (as read back from a RAGE II+DVD and a RAGE IIC)
+static u32 kept_3d_bits(offs_t offset)
+{
+	if (((offset >= DST_BRES_ERR) && (offset <= DST_BRES_DEC)) || ((offset >= TRAIL_BRES_ERR) && (offset <= TRAIL_BRES_DEC)))
+		return 0x0003ffff;
+	if ((offset >= TEX_0_OFF) && (offset <= TEX_10_OFF))
+		return 0x007fffff;
+	if ((offset >= S_X_INC2) && (offset < TEX_SIZE_PITCH))
+	{
+		switch ((offset - S_X_INC2) % 6)
+		{
+			case 0: case 1: case 2: return 0x07ffffff;  // X_INC2, Y_INC2, XY_INC2
+			case 3: case 4: return 0x0fffffff;          // XINC_START, Y_INC
+			default: return 0x03ffffe0;                 // START
+		}
+	}
+	if ((offset >= RED_X_INC) && (offset <= ALPHA_START))
+	{
+		// RED, GREEN, BLUE, Z and ALPHA: X_INC, Y_INC, START
+		return ((offset - RED_X_INC) / 3 == 3) ? 0x1fffffff : 0x01fffff0;
+	}
+
+	switch (offset)
+	{
+		case DST_CNTL:          return 0x0002ffff;
+		case Z_OFF_PITCH:       return 0xffcfffff;
+		case Z_CNTL:            return 0x00000177;
+		case TEX_SIZE_PITCH:    return 0x00000fff;
+	}
+	return 0xffffffff;
+}
+
+// With SCALE_3D_FCN 0 the interpolators' accumulators ignore writes: the colour, alpha and Z starts
+// and S_START, S_XINC_START and S_Y_INC (T's the same).  So SCALE_3D_CNTL has to be set first.
+static bool is_3d_accumulator(offs_t offset)
+{
+	if ((offset >= S_X_INC2) && (offset < TEX_SIZE_PITCH))
+		return ((offset - S_X_INC2) % 6) >= 3;
+	if ((offset >= RED_X_INC) && (offset <= ALPHA_START))
+		return ((offset - RED_X_INC) % 3) == 2;
+	return false;
 }
 
 void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
@@ -663,6 +861,10 @@ void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
 	}
 
 	LOGMASKED(LOG_REGISTERS, "regs_0_write: %08x & %08x to %03x\n", data, mem_mask, offset * 4);
+
+	// the engine's registers go through its FIFO, which fills up while the engine is busy
+	if ((offset >= DST_OFF_PITCH) && (offset != FIFO_STAT) && (offset != GUI_STAT))
+		m_fifo_queued = engine_busy() ? std::min(m_fifo_queued + 1, m_fifo_entries) : 0;
 
 	if (offset == CRTC_INT_CNTL)
 	{
@@ -696,7 +898,42 @@ void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
 		return;
 	}
 
+	if (m_has_3d)
+	{
+		// three registers have two addresses
+		switch (offset)
+		{
+			case SCALE_PITCH: offset = S_Y_INC; break;
+			case SCALE_X_INC: offset = RED_X_INC; break;
+			case SCALE_Y_INC: offset = GREEN_X_INC; break;
+		}
+
+		if (!BIT(m_regs0[SCALE_3D_CNTL], 6, 2) && is_3d_accumulator(offset))
+			return;
+
+		// index in 31:24, RGB in 23:0: an entry of the DAC's palette, which is also the texture
+		// palette (the register reads back 0)
+		if (offset == TEX_PALETTE)
+		{
+			u32 entry = 0;
+			COMBINE_DATA(&entry);
+			const u8 index = BIT(entry, 24, 8);
+			m_dac_colors[index] = BIT(entry, 0, 24);
+			m_mach64->set_color(index, m_dac_colors[index]);
+			m_renderer->palette_changed();
+			return;
+		}
+	}
+
 	COMBINE_DATA(&m_regs0[offset]);
+
+	if (m_has_3d)
+	{
+		m_regs0[offset] &= kept_3d_bits(offset);
+		m_regs0[SCALE_PITCH] = m_regs0[S_Y_INC];
+		m_regs0[SCALE_X_INC] = m_regs0[RED_X_INC];
+		m_regs0[SCALE_Y_INC] = m_regs0[GREEN_X_INC];
+	}
 
 	switch (offset)
 	{
@@ -767,6 +1004,19 @@ void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
 
 		case DST_WIDTH:
 			draw_rectangle();
+			break;
+
+		// DRAW_TRAP set: a trapezoid, else a line
+		case DST_BRES_LNTH:
+			if (m_renderer && (BIT(m_regs0[SCALE_3D_CNTL], 6, 2) >= 2))
+				draw_3d(m_regs0[DST_BRES_LNTH]);
+			else
+				LOGMASKED(LOG_ENGINE, "regs_0_write: 2D line or trapezoid %08x not emulated\n", m_regs0[DST_BRES_LNTH]);
+			break;
+
+		case GEN_TEST_CNTL:
+			if (!(m_regs0[GEN_TEST_CNTL] & GUI_ENGINE_ENABLE))
+				reset_engine();
 			break;
 
 		case CLOCK_CNTL:
@@ -945,6 +1195,8 @@ void atirage_device::host_data_w(u32 data)
 		return;
 	}
 
+	sync_3d("host_data_w");
+
 	const u32 host_code = BIT(m_regs0[DP_PIX_WIDTH], 16, 4);
 	const u32 host_bytes = pixel_bytes(host_code);
 	const int per_dword = m_host_mono ? 32 : int(4 / host_bytes);
@@ -1010,6 +1262,15 @@ void atirage_device::host_data_w(u32 data)
 
 void atirage_device::draw_rectangle()
 {
+	// with SCALE_3D_FCN 1 the same write starts the front-end scaler
+	if (m_has_3d && (BIT(m_regs0[SCALE_3D_CNTL], 6, 2) == 1))
+	{
+		LOGMASKED(LOG_ENGINE, "draw_rectangle: front-end scaler not emulated\n");
+		return;
+	}
+
+	sync_3d("draw_rectangle");
+
 	const u32 dst_bytes = pixel_bytes(BIT(m_regs0[DP_PIX_WIDTH], 0, 4));
 	if (dst_bytes == 0)
 	{
@@ -1342,6 +1603,8 @@ void atirage_device::update_mode()
 
 u32 atirage_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
+	sync_3d("screen_update");
+
 	// are we in VGA mode rather than native?  if so, let the legacy VGA stuff draw.
 	if (!BIT(m_regs0[CRTC_GEN_CNTL], 24))
 	{

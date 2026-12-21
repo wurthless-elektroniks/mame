@@ -9,10 +9,15 @@
 #include "machine/pci.h"
 #include "video/ati_mach32.h"
 
+#include <memory>
+
+class atirage_renderer;
+
 class atirage_device : public pci_device
 {
 public:
 	atirage_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock);
+	virtual ~atirage_device();
 
 	void mem_map(address_map &map) ATTR_COLD;
 	void io_map(address_map &map) ATTR_COLD;
@@ -29,7 +34,10 @@ public:
 
 protected:
 	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+	virtual void device_stop() override ATTR_COLD;
 	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
 	virtual void map_extra(uint64_t memory_window_start, uint64_t memory_window_end, uint64_t memory_offset, address_space *memory_space,
 	uint64_t io_window_start, uint64_t io_window_end, uint64_t io_offset, address_space *io_space) override;
@@ -37,6 +45,7 @@ protected:
 
 	required_device<mach64_device> m_mach64;
 	required_device<screen_device> m_screen;
+	required_ioport m_config;
 
 	// the register blocks are dword-addressed; indices are byte offset / 4
 	u32 m_regs0[0x100];
@@ -48,6 +57,12 @@ protected:
 	virtual void regs_0_write(offs_t offset, u32 data, u32 mem_mask);
 
 	u16 gpio_sample();
+
+	// the 3D engine of the RAGE II family (mach64 GT-B), with its FIFO depth and engine clock
+	void set_3d_engine(bool rage_iic, u32 fifo_entries, u32 engine_clock) ATTR_COLD;
+
+	// the 3D engine draws on other threads: anything that touches VRAM waits for it first
+	void sync_3d(const char *reason);
 
 private:
 	devcb_read16 read_gpio;
@@ -93,6 +108,26 @@ private:
 	void user_cfg_w(u32 data);
 
 	void update_mode();
+
+	u32 framebuffer_r(offs_t offset, u32 mem_mask);
+	void framebuffer_w(offs_t offset, u32 data, u32 mem_mask);
+
+	// 3D engine
+	bool m_has_3d;
+	bool m_rage_iic;
+	u32 m_engine_clock;
+	std::unique_ptr<atirage_renderer> m_renderer;
+
+	// GUI_STAT: the engine is busy until the emulated time its work takes has passed, and while it is,
+	// register writes fill the FIFO
+	u32 m_fifo_entries;
+	u32 m_fifo_queued;
+	attotime m_engine_busy_until;
+
+	bool engine_busy() const;
+	u32 gui_stat() const;
+	void reset_engine();
+	void draw_3d(u32 length);
 };
 
 class atimach64vt_device : public atirage_device

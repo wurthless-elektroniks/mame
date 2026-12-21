@@ -98,6 +98,8 @@ if VIDEOS["ATIRAGE"] then
 	files {
 		MAME_DIR .. "src/devices/video/atirage.cpp",
 		MAME_DIR .. "src/devices/video/atirage.h",
+		MAME_DIR .. "src/devices/video/atirage_render.cpp",
+		MAME_DIR .. "src/devices/video/atirage_render.h",
 	}
 end
 
