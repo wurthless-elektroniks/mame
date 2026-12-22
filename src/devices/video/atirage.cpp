@@ -363,6 +363,7 @@ void atirage_device::device_start()
 	std::fill(std::begin(m_regs0), std::end(m_regs0), 0);
 	std::fill(std::begin(m_regs1), std::end(m_regs1), 0);
 	std::fill(std::begin(m_pll_regs), std::end(m_pll_regs), 0);
+	std::fill(std::begin(m_spll_regs), std::end(m_spll_regs), 0);
 
 	// Direct colour goes through the palette too, so start with a linear ramp for software that never
 	// loads one.  It reaches full brightness at 0xf8, where 5 bits per channel end.
@@ -405,6 +406,7 @@ void atirage_device::device_start()
 	save_item(NAME(m_regs0));
 	save_item(NAME(m_regs1));
 	save_item(NAME(m_pll_regs));
+	save_item(NAME(m_spll_regs));
 	save_item(NAME(m_hres));
 	save_item(NAME(m_vres));
 	save_item(NAME(m_htotal));
@@ -613,9 +615,12 @@ void atirage_device::map_extra(uint64_t memory_window_start, uint64_t memory_win
 
 // PLL_ADDR selects one of the indirect clock synthesizer registers.  mach64 VT, 3D Rage,
 // and Rage Pro all have 16 of them and a 4 bit address, but Rage LT Pro has 64 of them.
-u32 atirage_device::pll_addr() const
+// The RAGE IIC has 16 more, measured on a PCI card: 0x15-0x17 are a second PLL, SCLK, which can
+// clock the engine apart from the memory.
+u8 &atirage_device::pll_reg()
 {
-	return BIT(m_regs0[CLOCK_CNTL], 10, 4);
+	u32 const index = BIT(m_regs0[CLOCK_CNTL], 10, 4);
+	return (m_rage_iic && BIT(m_regs0[CLOCK_CNTL], 14)) ? m_spll_regs[index] : m_pll_regs[index];
 }
 
 u8 atirage_device::dac_read(int index)
@@ -779,7 +784,7 @@ u32 atirage_device::regs_0_read(offs_t offset, u32 mem_mask)
 			}
 
 		case CLOCK_CNTL:
-			return (m_regs0[CLOCK_CNTL] & 0xff00ffff) | (u32(m_pll_regs[pll_addr()]) << 16);
+			return (m_regs0[CLOCK_CNTL] & 0xff00ffff) | (u32(pll_reg()) << 16);
 
 		case FIFO_STAT:
 			return 0;
@@ -1048,7 +1053,7 @@ void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
 		case CLOCK_CNTL:
 			if (ACCESSING_BITS_16_23 && BIT(m_regs0[CLOCK_CNTL], 9))
 			{
-				m_pll_regs[pll_addr()] = BIT(data, 16, 8);
+				pll_reg() = BIT(data, 16, 8);
 			}
 			break;
 

@@ -75,6 +75,7 @@ private:
 	u8 m_dac_windex, m_dac_rindex, m_dac_state, m_dac_mask;
 	u32 m_dac_colors[256];
 	u8 m_pll_regs[16];
+	u8 m_spll_regs[16];
 	u16 m_gpio_pullups;
 
 	u32 regs_1_read(offs_t offset, u32 mem_mask);
@@ -83,7 +84,7 @@ private:
 	u8 dac_read(int index);
 	void dac_write(int index, u8 data);
 
-	u32 pll_addr() const;
+	u8 &pll_reg();
 
 	void vblank_w(int state);
 	void update_irq();
