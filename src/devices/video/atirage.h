@@ -128,6 +128,7 @@ private:
 	u32 gui_stat() const;
 	void reset_engine();
 	void draw_3d(u32 length);
+	void add_engine_time(u64 clocks);
 };
 
 class atimach64vt_device : public atirage_device

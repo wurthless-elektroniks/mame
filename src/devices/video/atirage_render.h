@@ -50,6 +50,18 @@ struct atirage_3d_state
 	s32 s_x2, t_x2;             // to the first-order X steps
 	s32 s_down_step, t_down_step;   // to the steps down the rows, for the mip level
 
+	u8 mix;                     // DP_MIX's foreground function
+
+	// colour compare: CLR_CMP_CNTL 2:0 and 25:24, CLR_CMP_CLR and CLR_CMP_MASK
+	u8 key_function, key_source;
+	u32 key_colour, key_mask;
+
+	// the front-end scaler
+	bool src_swapped;
+	u32 src_base;               // byte address
+	s32 src_pitch, src_width, src_height;   // pixels
+	s32 chroma, chroma_step;    // YUV: BLUE_START and BLUE_X_INC, in pairs of pixels
+
 	u8 *vram;
 	u32 vram_mask;              // the address decode: a power of two
 	u32 vram_size;
@@ -64,9 +76,56 @@ struct atirage_span
 	s32 count;                  // pixels walked, scissored ones included
 	std::array<s32, 4> colour;
 	s32 z;
-	s32 s, s_x, s_down;
-	s32 t, t_x, t_down;
+	s32 s, s_x, s_down;         // the scaler: its start across the source and the step
+	s32 t, t_x, t_down;         // the scaler: its position down the source
 };
+
+
+// the raster operations of DP_MIX
+constexpr u32 atirage_mix(u32 mix, u32 s, u32 d)
+{
+	switch (mix & 0x1f)
+	{
+		case 0x0: return ~d;
+		case 0x1: return 0;
+		case 0x2: return ~u32(0);
+		case 0x3: return d;
+		case 0x4: return ~s;
+		case 0x5: return d ^ s;
+		case 0x6: return ~d ^ s;
+		case 0x7: return s;
+		case 0x8: return ~d | ~s;
+		case 0x9: return d | ~s;
+		case 0xa: return ~d | s;
+		case 0xb: return d | s;
+		case 0xc: return d & s;
+		case 0xd: return ~d & s;
+		case 0xe: return d & ~s;
+		case 0xf: return ~d & ~s;
+	}
+	return s;
+}
+
+
+// colour compare: the sources of CLR_CMP_CNTL 25:24
+enum : u8
+{
+	ATIRAGE_KEY_DST = 0,
+	ATIRAGE_KEY_SRC = 1,
+	ATIRAGE_KEY_TEXEL = 2
+};
+
+// Does colour compare drop the pixel?  function is CLR_CMP_CNTL 2:0.
+constexpr bool atirage_key(u32 function, u32 value, u32 colour, u32 mask)
+{
+	switch (function & 7)
+	{
+		case 1: case 3: return true;
+		case 4: case 6: return (value & mask) != (colour & mask);
+		case 5: case 7: return (value & mask) == (colour & mask);
+	}
+	return false;
+}
 
 
 class atirage_renderer : public poly_manager<float, atirage_3d_state, 0, POLY_FLAG_NO_CLIPPING>
@@ -87,12 +146,17 @@ public:
 	// Returns the engine clocks the primitive takes.
 	u64 draw(u32 *regs, u32 length, u32 dac_cntl, u8 dac_mask, bool exact_carry);
 
+	// A rectangle started with SCALE_3D_FCN 1 and DP_SRC's foreground source 5: a stretched copy from
+	// DST_X, DST_Y on, DST_WIDTH x DST_HEIGHT.  Returns the engine clocks it takes.
+	u64 scale(u32 *regs, u32 dac_cntl, u8 dac_mask, bool exact_carry);
+
 private:
 	static constexpr int CHUNK = 32;
 
 	void set_up(atirage_3d_state &state, u32 const *regs, u32 dac_cntl, u8 dac_mask, bool exact_carry);
 	u64 trapezoid(u32 *regs, atirage_3d_state &state, u32 length);
 	u64 line(u32 *regs, atirage_3d_state &state, u32 length);
+	atirage_3d_state &start(char const *reason, bool wait_first, bool exact_carry);
 
 	void add_span(atirage_span const &span, s32 ydir);
 	void flush_spans();

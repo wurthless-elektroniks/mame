@@ -33,15 +33,24 @@
       - the Z test (Z_CNTL), 16-bit Z from the clamped interpolator
       - texturing (SCALE_3D_FCN 2): the mip level from the largest of four S/T steps, point sampled
         or bilinear, TEX_BLEND_FCN 1 and 3 between two levels, then TEX_LIGHT_FCN (replace,
-        modulate, decal) with the shaded colour; the alpha mask kills pixels by one bit of the texel
+        modulate, decal) with the shaded colour; the alpha mask kills pixels by one bit of the texel,
+        colour compare by its colour
       - alpha blending with the destination, or fog (the same blend with DP_FRGD_CLR as the
         destination)
       - dithering to 15 or 16 bits: an ordered 4 x 8 rank table, or "error diffusion", which is a
         4-bit carry per channel that runs on through everything drawn
-      - the write mask; 3D writes 0 to the alpha bit or byte of the destination, always
+      - colour compare with the destination or with the pixel to be written, if set to one of those
+      - DP_MIX and the write mask; 3D gives 0 for the alpha bit or byte of the destination, always
 
     The products in the blender, the filter and the light functions aren't exact multiplies: see
     product() and between().
+
+    The front-end scaler
+    --------------------
+    With SCALE_3D_FCN 1 a rectangle is a stretched copy: SCALE_OFF, SCALE_WIDTH x SCALE_HEIGHT, walked
+    by two accumulators with 16 fraction bits, filtered between four source pixels in sixteenths unless
+    SCALE_PIX_REP is set.  A scaled pixel then takes the same way as a drawn one, from the alpha mask
+    and the Z test to DP_MIX.  See scaled_pixel() and scale().
 
     Threads
     -------
@@ -61,8 +70,7 @@
     Not here
     --------
     The 3D RAGE (mach64 GT) and the Rage Pro family (set-up engine) aren't measured.  Also not: the
-    front-end scaler (SCALE_3D_FCN 1), the dither at a 32 bpp destination (the Mac driver turns it
-    off there), where V comes from for CL8 without DAC_CNTL bit 11, and two things the cards do now
+    dither at a 32 bpp destination (the Mac driver turns it off there), where V comes from for CL8 without DAC_CNTL bit 11, and two things the cards do now
     and then that aren't worth emulating: the carry slips by one at an odd pixel, and the RAGE II+DVD
     misreads one bit of a bilinear texel fetch about once in 160.
 */
@@ -83,6 +91,8 @@ enum : u32
 {
 	DST_X           = 0x104 >> 2,
 	DST_Y           = 0x108 >> 2,
+	DST_WIDTH       = 0x110 >> 2,
+	DST_HEIGHT      = 0x114 >> 2,
 	DST_OFF_PITCH   = 0x100 >> 2,
 	DST_BRES_LNTH   = 0x120 >> 2,
 	DST_BRES_ERR    = 0x124 >> 2,
@@ -95,6 +105,9 @@ enum : u32
 	Z_OFF_PITCH     = 0x148 >> 2,
 	Z_CNTL          = 0x14c >> 2,
 	TEX_0_OFF       = 0x1c0 >> 2,
+	SCALE_WIDTH     = 0x1dc >> 2,   // the same register as TEX_7_OFF
+	SCALE_HEIGHT    = 0x1e0 >> 2,   // the same register as TEX_8_OFF
+	SCALE_VACC      = 0x1f8 >> 2,
 	SCALE_3D_CNTL   = 0x1fc >> 2,
 	SCALE_PITCH     = 0x1ec >> 2,   // the same register as S_Y_INC
 	SC_LEFT         = 0x2a0 >> 2,
@@ -104,10 +117,18 @@ enum : u32
 	DP_FRGD_CLR     = 0x2c4 >> 2,
 	DP_WRITE_MSK    = 0x2c8 >> 2,
 	DP_PIX_WIDTH    = 0x2d0 >> 2,
+	DP_MIX          = 0x2d4 >> 2,
+	CLR_CMP_CLR     = 0x300 >> 2,
+	CLR_CMP_MASK    = 0x304 >> 2,
+	CLR_CMP_CNTL    = 0x308 >> 2,
 	S_X_INC2        = 0x340 >> 2,   // then S_Y_INC2, S_XY_INC2, S_XINC_START, S_Y_INC, S_START
 	T_X_INC2        = 0x358 >> 2,   // the same for T
 	TEX_SIZE_PITCH  = 0x370 >> 2,
 	RED_X_INC       = 0x3c0 >> 2,   // then _Y_INC and _START, and the same for green and blue
+	RED_START       = 0x3c8 >> 2,
+	GREEN_X_INC     = 0x3cc >> 2,
+	BLUE_X_INC      = 0x3d8 >> 2,
+	BLUE_START      = 0x3e0 >> 2,
 	Z_X_INC         = 0x3e4 >> 2,
 	Z_Y_INC         = 0x3e8 >> 2,
 	Z_START         = 0x3ec >> 2,
@@ -129,14 +150,21 @@ enum : u8
 	ARGB1555 = 3,
 	RGB565 = 4,
 	ARGB8888 = 6,
+	RGB332 = 7,                     // the scaler's source
+	YUV422 = 11,                    // the scaler's source: U, Y0, V, Y1
+	YUV422_ROW = 12,                // the same, but the source's first row is drawn all the time
 	ARGB4444 = 15
 };
 
 // SCALE_3D_CNTL
+constexpr int SCALE_PIX_EXPAND  = 0;        // 5 and 6 bit channels are widened by repeating their top bits
 constexpr u32 SCALE_DITHER      = 1U << 1;  // ordered dither instead of diffusion
 constexpr u32 DITHER_EN         = 1U << 2;
 constexpr u32 DITHER_INIT       = 1U << 3;  // with DITHER_EN: the carry restarts at every span (every pixel of a line)
-constexpr int SCALE_3D_FCN      = 6;        // 7:6: 2 texture, 3 shade
+constexpr int SCALE_3D_FCN      = 6;        // 7:6: 1 scaler, 2 texture, 3 shade
+constexpr int SCALE_PIX_REP     = 8;        // the scaler: no filter
+constexpr int NEAREST_TEX_VIS   = 9;        // colour compare looks at the nearest texel only, not at all that are filtered
+constexpr int SCALE_SIGNED_UV   = 10;       // the scaler: U and V are signed
 constexpr int ALPHA_FOG_EN      = 11;       // 12:11: 1 alpha blend, 2 fog
 constexpr int ALPHA_BLND_SRC    = 16;       // 18:16
 constexpr int ALPHA_BLND_DST    = 19;       // 21:19
@@ -170,7 +198,7 @@ constexpr s32 add(s32 a, s32 b, s32 c) { return s32(u32(a) + u32(b) + u32(c)); }
 
 constexpr s64 magnitude(s32 v) { return (v < 0) ? -s64(v) : s64(v); }
 
-constexpr int bytes_per_pixel(u8 code) { return (code == CL8) ? 1 : (code == ARGB8888) ? 4 : 2; }
+constexpr int bytes_per_pixel(u8 code) { return ((code == CL8) || (code == RGB332)) ? 1 : (code == ARGB8888) ? 4 : 2; }
 
 // MAME's 2D engine and CRTC keep ARGB1555 and ARGB8888 surfaces big-endian in VRAM, as the Mac's CPU
 // writes them (there is no byte-swapping aperture).  Textures don't come that way: the driver uploads
@@ -196,8 +224,7 @@ constexpr int between(int p, int q, int f, int n)
 }
 
 // the 8 bits a colour or alpha interpolator gives a pixel: 9 integer bits (24:16) clamped, so
-// that past 255 draws 255 and below 0 draws 0
-// TODO: the boundary between "too big" and "negative" lies somewhere between 0x12c and 0x1f8
+// that past 255 draws 255 (up to 0x17f) and below 0 draws 0
 constexpr int component(s32 c)
 {
 	int const v = (c >> 16) & 511;
@@ -308,25 +335,19 @@ constexpr int coordinate_mask(int lines)
 	return util::make_bitmask<int>(k);
 }
 
-// colour and alpha in c[0..3] (red, green, blue, alpha); returns the bit the alpha mask looks at:
-// the lowest bit of the texel's alpha
-int texel(atirage_3d_state const &state, int level, int u, int v, int *c)
+// colour and alpha of a pixel in c[0..3] (red, green, blue, alpha); returns the bit the alpha mask
+// looks at: the lowest bit of the alpha
+int unpack(atirage_3d_state const &state, u32 t, int *c)
 {
-	int const across = row_shifts((state.log2_width - level) & 15);
-	int const down = row_shifts((state.log2_height - level) & 15);
-	int const bytes = bytes_per_pixel(state.texel_code);
-	u &= coordinate_mask(across);
-	v &= coordinate_mask(down);
-
-	// the level of 2^k texels is at TEX_k_OFF
-	u32 const index = row_offset(v, across) | u32(u);
-	u32 t = peek(state, (state.tex_offset[state.log2_max - level] & 0x7fffff) + (index * bytes), bytes, false);
-
-	switch (state.texel_code)
+	u8 code = state.texel_code;
+	if (code == CL8)
 	{
-	case CL8:
 		t = state.palette[state.cl8_indexed ? t : state.cl8_entry] | 0xff000000;
-		[[fallthrough]];
+		code = ARGB8888;
+	}
+
+	switch (code)
+	{
 	case ARGB8888:
 		c[0] = BIT(t, 16, 8);
 		c[1] = BIT(t, 8, 8);
@@ -348,6 +369,13 @@ int texel(atirage_3d_state const &state, int level, int u, int v, int *c)
 		c[3] = 255;
 		return 1;
 
+	case RGB332:
+		c[0] = (BIT(t, 5, 3) * 0x49) >> 1;
+		c[1] = (BIT(t, 2, 3) * 0x49) >> 1;
+		c[2] = BIT(t, 0, 2) * 0x55;
+		c[3] = 255;
+		return 1;
+
 	default:
 		c[0] = widen(BIT(t, 10, 5), 5);
 		c[1] = widen(BIT(t, 5, 5), 5);
@@ -357,22 +385,51 @@ int texel(atirage_3d_state const &state, int level, int u, int v, int *c)
 	}
 }
 
+// Does colour compare drop a pixel for this texel?  Its colour counts widened to 8 bits a channel (CL8's
+// is the palette's) and its alpha as 255, whatever the texel has.  Function 2, "never" everywhere else,
+// is "always" here.
+bool texel_keyed(atirage_3d_state const &state, int const *c)
+{
+	if (state.key_source != ATIRAGE_KEY_TEXEL)
+		return false;
+	u32 const value = 0xff000000 | (c[0] << 16) | (c[1] << 8) | c[2];
+	return (state.key_function == 2) || atirage_key(state.key_function, value, state.key_colour, state.key_mask);
+}
+
+// colour and alpha in c[0..3], the mask's bit in c[4], and in c[5] whether colour compare drops it
+void texel(atirage_3d_state const &state, int level, int u, int v, int *c)
+{
+	int const across = row_shifts((state.log2_width - level) & 15);
+	int const down = row_shifts((state.log2_height - level) & 15);
+	int const bytes = bytes_per_pixel(state.texel_code);
+	u &= coordinate_mask(across);
+	v &= coordinate_mask(down);
+
+	// the level of 2^k texels is at TEX_k_OFF
+	u32 const index = row_offset(v, across) | u32(u);
+	u32 t = peek(state, (state.tex_offset[state.log2_max - level] & 0x7fffff) + (index * bytes), bytes, false);
+
+	c[4] = unpack(state, t, c);
+	c[5] = texel_keyed(state, c);
+}
+
 // The whole map is 2^26 in S and in T whatever its size, and only the low 26 bits count: the
-// coordinates wrap.  c[4] gets the mask's bit.
+// coordinates wrap.
 void nearest(atirage_3d_state const &state, int level, s32 s, s32 t, int *c)
 {
 	int const shift = 26 - (state.log2_max - level);
-	c[4] = texel(state, level, (s & 0x3ffffff) >> shift, (t & 0x3ffffff) >> shift, c);
+	texel(state, level, (s & 0x3ffffff) >> shift, (t & 0x3ffffff) >> shift, c);
 }
 
 // Four texels from half a texel back, weighted by eighths, down first and then across.  Alpha isn't
-// filtered: alpha and the mask's bit are the nearest texel's.  The neighbours come from the
+// filtered: alpha and the mask's bit are the nearest texel's.  Colour compare drops the pixel for the
+// nearest texel with NEAREST_TEX_VIS, else for any of the four.  The neighbours come from the
 // coordinate before it's masked, so half a texel back from 0 is -1, which past a map's short side
 // reads far outside it (see row_shifts()).
 void bilinear(atirage_3d_state const &state, int level, s32 s, s32 t, int *c)
 {
 	int const shift = 26 - (state.log2_max - level);
-	int a[4], b[4], d[4], e[4], near[5];
+	int a[6], b[6], d[6], e[6], near[6];
 	nearest(state, level, s, t, near);
 
 	s = (s & 0x3ffffff) - (1 << (shift - 1));
@@ -387,10 +444,12 @@ void bilinear(atirage_3d_state const &state, int level, s32 s, s32 t, int *c)
 		c[k] = between(between(a[k], d[k], down, 8), between(b[k], e[k], down, 8), across, 8);
 	c[3] = near[3];
 	c[4] = near[4];
+	c[5] = BIT(state.scale_3d_cntl, NEAREST_TEX_VIS) ? near[5] : (a[5] | b[5] | d[5] | e[5]);
 }
 
 /*
-    The texel at S, T: colour and alpha in c[0..3], the mask's bit in c[4].  step is the largest of
+    The texel at S, T: colour and alpha in c[0..3], the mask's bit in c[4], colour compare's verdict in
+    c[5].  step is the largest of
     the four steps, S and T, to the next pixel and to the next row; it picks the mip level.  Returns
     false for a pixel that isn't written.  weight_alpha gets TEX_BLEND_FCN 3's weight, which takes
     the place of the alpha, or -1.
@@ -443,7 +502,7 @@ bool sample(atirage_3d_state const &state, s32 s, s32 t, s64 step, int *c, int &
 		nearest(state, level, s, t, c);
 		if (weight)
 		{
-			int next[5];
+			int next[6];
 			nearest(state, level + 1, s, t, next);
 			for (int k = 0; k < 3; k++)
 				c[k] = between(c[k], next[k], weight, 16);
@@ -512,71 +571,43 @@ int quantize(atirage_3d_state const &state, s32 *carry, int v, int k, int bits, 
 	return (level >> bits) ? util::make_bitmask<int>(bits) : level;
 }
 
-void pixel(atirage_3d_state const &state, s32 *carry, s32 x, s32 y, s32 const *colour, s32 z, s32 s, s32 t, s64 step)
+// 16 bits of Z from 28:12 of the interpolator, clamped
+constexpr s32 clamped_z(s32 z)
+{
+	z = (z >> 12) & 0x1ffff;
+	return (z >= 0x18000) ? 0 : std::min<s32>(z, 0xffff);
+}
+
+// inside the scissor, and past the Z test
+bool visible(atirage_3d_state const &state, s32 x, s32 y, s32 z)
+{
+	if (scissored(state, x, y))
+		return false;
+	if (!BIT(state.z_cntl, 0))
+		return true;
+
+	s32 const old = peek(state, pixel_address(state.z_base, state.z_pitch, x, y, 2), 2, state.z_swapped);
+	switch (BIT(state.z_cntl, 4, 3))
+	{
+	case 0:     return false;
+	case 1:     return z < old;
+	case 2:     return z <= old;
+	case 3:     return z == old;
+	case 4:     return z >= old;
+	case 5:     return z > old;
+	case 6:     return z != old;
+	default:    return true;
+	}
+}
+
+// The end of every pixel: blending or fog, the dither, colour compare unless it's the texel's, DP_MIX and
+// the write mask.  A pixel that isn't drawn still moves the dither carry.
+void output(atirage_3d_state const &state, s32 *carry, s32 x, s32 y, int *c, int alpha, s32 z, bool drawn)
 {
 	u32 const cntl = state.scale_3d_cntl;
 	u8 const code = state.dst_code;
 	int const bytes = bytes_per_pixel(code);
 	int const green = (code == RGB565) ? 6 : 5;
-	bool drawn = !scissored(state, x, y);
-
-	// Z: 16 bits from 28:12 of the interpolator, clamped
-	u32 const z_at = pixel_address(state.z_base, state.z_pitch, x, y, 2);
-	z = (z >> 12) & 0x1ffff;
-	z = (z >= 0x18000) ? 0 : std::min<s32>(z, 0xffff);
-	if (drawn && BIT(state.z_cntl, 0))
-	{
-		s32 const old = peek(state, z_at, 2, state.z_swapped);
-		switch (BIT(state.z_cntl, 4, 3))
-		{
-		case 0: drawn = false; break;
-		case 1: drawn = z < old; break;
-		case 2: drawn = z <= old; break;
-		case 3: drawn = z == old; break;
-		case 4: drawn = z >= old; break;
-		case 5: drawn = z > old; break;
-		case 6: drawn = z != old; break;
-		case 7: break;
-		}
-	}
-
-	int shade[4];
-	for (int k = 0; k < 4; k++)
-		shade[k] = component(colour[k]);
-	int c[3] = { shade[0], shade[1], shade[2] };
-	int alpha = shade[3];
-
-	if (BIT(cntl, SCALE_3D_FCN, 2) == 2)
-	{
-		bool const map_alpha = BIT(cntl, TEX_MAP_AEN);
-		bool const masking = BIT(cntl, TEX_AMASK_AEN);
-		int const light = BIT(cntl, TEX_LIGHT_FCN, 2);
-		int tx[5], weight_alpha;
-		if (!sample(state, s, t, step, tx, weight_alpha))
-			drawn = false;
-		else if (map_alpha && masking && !BIT(cntl, TEX_AMASK_OFF) && !tx[4])
-			drawn = false;
-
-		// The alpha the blender and light functions 0, 1 and 3 get: with the mask on, the texel's
-		// alpha is only the mask and they get the shaded alpha; with TEX_BLEND_FCN 3 the weight,
-		// whatever else is set.  Decal weighs by the texel's own alpha under TEX_MAP_AEN, and by the
-		// shaded alpha (or under TEX_BLEND_FCN 3 by the weight) without it.
-		int const ta = tx[3];
-		int const a = (weight_alpha >= 0) ? weight_alpha : (map_alpha && !masking) ? ta : alpha;
-		int const decal = (weight_alpha >= 0) ? a : alpha;
-		for (int k = 0; k < 3; k++)
-		{
-			switch (light)
-			{
-			case 0: c[k] = tx[k]; break;
-			case 1: c[k] = product(tx[k], shade[k]); break;
-			case 2: c[k] = map_alpha ? top(product(tx[k], ta) + product(shade[k], 255 - ta)) : product(tx[k], decal); break;
-			case 3: c[k] = product(tx[k], a); break;
-			}
-		}
-		if ((light != 2) || (weight_alpha >= 0))
-			alpha = a;
-	}
 
 	u32 const at = pixel_address(state.dst_base, state.dst_pitch, x, y, bytes);
 	u32 const old = peek(state, at, bytes, state.dst_swapped);
@@ -611,12 +642,309 @@ void pixel(atirage_3d_state const &state, s32 *carry, s32 x, s32 y, s32 const *c
 		out = (r << (5 + green)) | (g << 5) | b;
 	}
 
+	// colour compare takes the destination, or the pixel before DP_MIX, in the surface's own format
+	if (state.key_function && (state.key_source != ATIRAGE_KEY_TEXEL))
+	{
+		u32 const mask = state.key_mask & ((bytes == 4) ? ~u32(0) : 0xffff);
+		if (atirage_key(state.key_function, (state.key_source == ATIRAGE_KEY_DST) ? old : out, state.key_colour, mask))
+			drawn = false;
+	}
+
 	if (drawn)
 	{
+		if (state.mix != 7)
+			out = atirage_mix(state.mix, out, old);
 		poke(state, at, bytes, state.dst_swapped, (old & ~state.write_mask) | (out & state.write_mask));
 		if (BIT(state.z_cntl, 8))
-			poke(state, z_at, 2, state.z_swapped, z);
+			poke(state, pixel_address(state.z_base, state.z_pitch, x, y, 2), 2, state.z_swapped, z);
 	}
+}
+
+void pixel(atirage_3d_state const &state, s32 *carry, s32 x, s32 y, s32 const *colour, s32 z, s32 s, s32 t, s64 step)
+{
+	u32 const cntl = state.scale_3d_cntl;
+	z = clamped_z(z);
+	bool drawn = visible(state, x, y, z);
+
+	int shade[4];
+	for (int k = 0; k < 4; k++)
+		shade[k] = component(colour[k]);
+	int c[3] = { shade[0], shade[1], shade[2] };
+	int alpha = shade[3];
+
+	if (BIT(cntl, SCALE_3D_FCN, 2) == 2)
+	{
+		bool const map_alpha = BIT(cntl, TEX_MAP_AEN);
+		bool const masking = BIT(cntl, TEX_AMASK_AEN);
+		int const light = BIT(cntl, TEX_LIGHT_FCN, 2);
+		int tx[6], weight_alpha;
+		if (!sample(state, s, t, step, tx, weight_alpha) || tx[5])
+			drawn = false;
+		else if (map_alpha && masking && !BIT(cntl, TEX_AMASK_OFF) && !tx[4])
+			drawn = false;
+
+		// The alpha the blender and light functions 0, 1 and 3 get: with the mask on, the texel's
+		// alpha is only the mask and they get the shaded alpha; with TEX_BLEND_FCN 3 the weight,
+		// whatever else is set.  Decal weighs by the texel's own alpha under TEX_MAP_AEN, and by the
+		// shaded alpha (or under TEX_BLEND_FCN 3 by the weight) without it.
+		int const ta = tx[3];
+		int const a = (weight_alpha >= 0) ? weight_alpha : (map_alpha && !masking) ? ta : alpha;
+		int const decal = (weight_alpha >= 0) ? a : alpha;
+		for (int k = 0; k < 3; k++)
+		{
+			switch (light)
+			{
+			case 0: c[k] = tx[k]; break;
+			case 1: c[k] = product(tx[k], shade[k]); break;
+			case 2: c[k] = map_alpha ? top(product(tx[k], ta) + product(shade[k], 255 - ta)) : product(tx[k], decal); break;
+			case 3: c[k] = product(tx[k], a); break;
+			}
+		}
+		if ((light != 2) || (weight_alpha >= 0))
+			alpha = a;
+	}
+
+	output(state, carry, x, y, c, alpha, z, drawn);
+}
+
+// One of the scaler's two accumulators: a source pixel and a signed 21-bit remainder, 16 of its bits the
+// fraction.  The remainder starts as the start; while it isn't negative its whole pixels go to the source
+// pixel.  So a start below 0 repeats the first pixel until it has caught up, and an increment of 16 or
+// more, negative half the time, stops every now and then.
+struct source_walk
+{
+	s32 at, rest;
+
+	source_walk(s32 start) : at(0), rest(start) { carry(); }
+
+	void step(s32 increment)
+	{
+		rest = sext(rest + increment, 21);
+		carry();
+	}
+
+	s32 position() const { return (at << 16) | std::max(rest, 0); }
+
+private:
+	void carry()
+	{
+		if (rest >= 0)
+		{
+			at = std::min(at + (rest >> 16), 0x1fff);   // past any source: its last pixel repeats
+			rest &= 0xffff;
+		}
+	}
+};
+
+/*
+    A pixel of the front-end scaler.  across and down are the position in the source with 16 fraction
+    bits; past its edges the source's outermost pixels repeat.
+
+    Filtered, the four pixels are weighted by the top 4 fraction bits, down first and then across, each
+    step rounded like the blend between two mip levels.  The alpha mask takes its bit from the source
+    pixel closest to the position, and so does colour compare with NEAREST_TEX_VIS; without it any of the
+    four drops the pixel (the upper two if the weight down is 0).  The alpha for the blender is odd: it's
+    the next source pixel's, one to the right, and when filtering also one down unless the weight down is 0.
+*/
+void scaled_pixel(atirage_3d_state const &state, s32 *carry, s32 x, s32 y, int alpha, s32 z, s32 across, s32 down)
+{
+	u32 const cntl = state.scale_3d_cntl;
+	bool const filter = !BIT(cntl, SCALE_PIX_REP);
+	bool const map_alpha = BIT(cntl, TEX_MAP_AEN);
+	bool const masking = BIT(cntl, TEX_AMASK_AEN);
+	int const bytes = bytes_per_pixel(state.texel_code);
+	int const u = across >> 16, v = down >> 16;
+	int const fu = BIT(across, 12, 4), fv = BIT(down, 12, 4);
+
+	// colour and alpha in c[0..3], the mask's bit in c[4]
+	auto const fetch =
+			[&state, bytes] (int u, int v, int *c)
+			{
+				u = std::clamp(u, 0, state.src_width - 1);
+				v = std::clamp(v, 0, state.src_height - 1);
+				u32 const p = peek(state, pixel_address(state.src_base, state.src_pitch, u, v, bytes), bytes, state.src_swapped);
+				c[4] = unpack(state, p, c);
+				if (!BIT(state.scale_3d_cntl, SCALE_PIX_EXPAND))
+				{
+					int const kept = ((state.texel_code == ARGB8888) || (state.texel_code == CL8)) ? 0xff : (state.texel_code == RGB332) ? 0xe0 : (state.texel_code == ARGB4444) ? 0xf0 : 0xf8;
+					c[0] &= kept;
+					c[1] &= (state.texel_code == RGB565) ? 0xfc : kept;
+					c[2] &= (state.texel_code == RGB332) ? 0xc0 : kept;
+				}
+				c[5] = texel_keyed(state, c);
+			};
+
+	int c[6], right[6];
+	fetch(u, v, c);
+	int mask = c[4], keyed = c[5];
+	if (filter)
+	{
+		int below[6], diagonal[6];
+		fetch(u + 1, v, right);
+		fetch(u, v + 1, below);
+		fetch(u + 1, v + 1, diagonal);
+		int const *const closest = BIT(down, 15) ? (BIT(across, 15) ? diagonal : below) : (BIT(across, 15) ? right : c);
+		mask = closest[4];
+		keyed = BIT(cntl, NEAREST_TEX_VIS) ? closest[5] : (c[5] | right[5] | (fv ? (below[5] | diagonal[5]) : 0));
+		if (map_alpha && !masking)
+			alpha = (fv ? diagonal : right)[3];
+		for (int k = 0; k < 3; k++)
+			c[k] = between(between(c[k], below[k], fv, 16), between(right[k], diagonal[k], fv, 16), fu, 16);
+	}
+	else if (map_alpha && !masking)
+	{
+		fetch(u + 1, v, right);
+		alpha = right[3];
+	}
+
+	bool drawn = visible(state, x, y, z) && !keyed;
+	if (map_alpha && masking && !BIT(cntl, TEX_AMASK_OFF) && !mask)
+		drawn = false;
+	output(state, carry, x, y, c, alpha, z, drawn);
+}
+
+// The chroma of a YUV source: a shift register of two pairs of U and V, and the fraction between them.
+// Whenever the accumulator (BLUE_START, BLUE_X_INC) reaches a new pair, the second pair moves up and the
+// one after the luma's is loaded behind it.  So the accumulator only gives the fraction and the pace,
+// not the place.  Whole pairs in the start are shifts at the first pixels, one each, in which a new pair
+// reached at the same time gets lost.  Two pairs in one step put the luma's own pair in front, three and
+// more the one before it.
+// TODO: with three and more the second pair is a guess
+struct chroma_walk
+{
+	s32 pair, next;             // the two pairs' places across the source
+
+	chroma_walk(s32 start, s32 luma) : pair(0), next(1), pending(std::max(start >> 16, 0)), rest(start)
+	{
+		if (rest >= 0)
+			rest &= 0xffff;
+		shift(luma);
+	}
+
+	// luma is the luma's position at the pixel stepped to
+	void step(s32 increment, s32 luma)
+	{
+		rest = sext(rest + increment, 21);
+		shift(luma);
+	}
+
+	int fraction() const { return BIT(std::max(rest, 0), 12, 4); }
+
+private:
+	s32 pending, rest;
+
+	void shift(s32 luma)
+	{
+		s32 const whole = std::max(rest, 0) >> 16;
+		if (whole)
+			rest &= 0xffff;
+		if (whole || pending)
+		{
+			s32 const own = luma >> 17;
+			pair = (whole > 2) ? (own - 1) : (whole == 2) ? own : next;
+			next = own + 1;
+		}
+		if (pending)
+			pending--;
+	}
+};
+
+/*
+    The same for a YUV 4:2:2 source, in which two pixels share a U and a V.  Luma and chroma are filtered
+    apart, as they are in the source, and the result is converted: 9/8 of the luma above 16, and the chroma
+    times 25/8 (V to red), 25/64 and 13/16 (U and V off green) and 2 (U to blue), each product rounded down.
+
+    Colour compare takes the source as it is, U, Y and V in the place of red, green and blue, with the
+    chroma's second pair for the pixels on the right.  The alpha, 0 or 255, and the mask's bit are bit 0 of
+    the pair's second luma, for both its pixels; but bit 4 of it for an odd pixel of the row below.  The
+    closest pixel is on the right only if luma and chroma are both half way or more.
+*/
+void scaled_yuv_pixel(atirage_3d_state const &state, s32 *carry, s32 x, s32 y, int alpha, s32 z, s32 across, s32 down, chroma_walk const &chroma)
+{
+	u32 const cntl = state.scale_3d_cntl;
+	bool const filter = !BIT(cntl, SCALE_PIX_REP);
+	bool const map_alpha = BIT(cntl, TEX_MAP_AEN);
+	bool const masking = BIT(cntl, TEX_AMASK_AEN);
+	if (state.texel_code == YUV422_ROW)
+		down = 0;
+	int const u = across >> 16, v = down >> 16;
+	int const fu = BIT(across, 12, 4), fv = BIT(down, 12, 4);
+
+	// a byte of a pair: 0 U, 1 the first luma, 2 V, 3 the second luma
+	auto const fetch =
+			[&state] (int pair, int v, int byte)
+			{
+				pair = std::clamp(pair, 0, (state.src_width - 1) >> 1);
+				v = std::clamp(v, 0, state.src_height - 1);
+				return int(peek(state, state.src_base + u32((v * state.src_pitch * 2) + (pair * 4) + byte), 1, false));
+			};
+	auto const luma =
+			[&state, &fetch] (int u, int v)
+			{
+				u = std::clamp(u, 0, state.src_width - 1);
+				return fetch(u >> 1, v, 1 + ((u & 1) * 2));
+			};
+	auto const filtered_chroma =
+			[&fetch, &chroma, filter, v, fv] (int byte)
+			{
+				if (!filter)
+					return fetch(chroma.pair, v, byte);
+				return between(
+						between(fetch(chroma.pair, v, byte), fetch(chroma.pair, v + 1, byte), fv, 16),
+						between(fetch(chroma.next, v, byte), fetch(chroma.next, v + 1, byte), fv, 16),
+						chroma.fraction(), 16);
+			};
+	// of the four source pixels, i to the right and j down; without a weight down there's no row below
+	int const row_below = (filter && fv) ? 1 : 0;
+	auto const keyed =
+			[&state, &fetch, &luma, &chroma, u, v] (int i, int j)
+			{
+				int const pair = i ? chroma.next : chroma.pair;
+				int const c[3] = { fetch(pair, v + j, 0), luma(u + i, v + j), fetch(pair, v + j, 2) };
+				return texel_keyed(state, c);
+			};
+	auto const opaque =
+			[&state, &fetch, u, v] (int i, int j)
+			{
+				int const at = std::min(u + i, state.src_width - 1);
+				return BIT(fetch(at >> 1, v + j, 3), (j && BIT(at, 0)) ? 4 : 0) != 0;
+			};
+
+	int yy = luma(u, v);
+	if (filter)
+		yy = between(between(yy, luma(u, v + 1), fv, 16), between(luma(u + 1, v), luma(u + 1, v + 1), fv, 16), fu, 16);
+
+	int const flip = BIT(cntl, SCALE_SIGNED_UV) ? 0x80 : 0;
+	int const cy = (9 * (std::clamp(yy, 16, 235) - 16)) >> 3;
+	int const cb = std::clamp(filtered_chroma(0) ^ flip, 16, 240) - 128;
+	int const cr = std::clamp(filtered_chroma(2) ^ flip, 16, 240) - 128;
+	int c[3] =
+	{
+		std::clamp(cy + ((25 * cr) >> 3), 0, 255),
+		std::clamp(cy - ((25 * cb) >> 6) - ((13 * cr) >> 4), 0, 255),
+		std::clamp(cy + (2 * cb), 0, 255)
+	};
+
+	bool drawn = visible(state, x, y, z);
+	int const near_u = filter ? (BIT(across, 15) & BIT(chroma.fraction(), 3)) : 0, near_v = filter ? BIT(down, 15) : 0;
+	if (state.key_source == ATIRAGE_KEY_TEXEL)
+	{
+		if (!filter || BIT(cntl, NEAREST_TEX_VIS))
+			drawn = drawn && !keyed(near_u, near_v);
+		else
+			drawn = drawn && !keyed(0, 0) && !keyed(1, 0) && !keyed(0, row_below) && !keyed(1, row_below);
+	}
+	if (map_alpha && masking)
+	{
+		if (!BIT(cntl, TEX_AMASK_OFF) && !opaque(near_u, near_v))
+			drawn = false;
+	}
+	else if (map_alpha)
+	{
+		// the next source pixel's, as with other sources
+		alpha = opaque(1, row_below) ? 255 : 0;
+	}
+	output(state, carry, x, y, c, alpha, z, drawn);
 }
 
 
@@ -830,7 +1158,7 @@ void atirage_renderer::set_up(atirage_3d_state &state, u32 const *regs, u32 dac_
 	state.cl8_indexed = BIT(dac_cntl, 11);
 	state.cl8_entry = dac_mask & 0;
 	state.palette = nullptr;
-	if ((BIT(cntl, SCALE_3D_FCN, 2) == 2) && (state.texel_code == CL8))
+	if ((BIT(cntl, SCALE_3D_FCN, 2) != 3) && (state.texel_code == CL8))
 	{
 		// a snapshot for the threads, taken again whenever the palette has changed (the arrays
 		// are emptied by every wait)
@@ -844,21 +1172,43 @@ void atirage_renderer::set_up(atirage_3d_state &state, u32 const *regs, u32 dac_
 		state.palette = m_palette;
 	}
 
+	state.mix = BIT(regs[DP_MIX], 16, 5);
+
+	// source 3 never drops anything, nor does the texel in a shaded draw
+	state.key_function = BIT(regs[CLR_CMP_CNTL], 0, 3);
+	state.key_source = BIT(regs[CLR_CMP_CNTL], 24, 2);
+	if (state.key_source > ATIRAGE_KEY_TEXEL)
+		state.key_function = 0;
+	state.key_colour = regs[CLR_CMP_CLR];
+	state.key_mask = regs[CLR_CMP_MASK];
+
+	// The scaler's source, in the offset and pitch registers of the textures.  It is a surface, such as a
+	// back buffer, so its bytes are in the order of the other surfaces, not in a texture's.
+	state.src_swapped = m_swapped_surfaces && swapped_code(state.texel_code);
+	state.src_base = state.tex_offset[0] & 0x7fffff;
+	state.src_pitch = BIT(regs[SCALE_PITCH], 0, 13);
+	state.src_width = BIT(regs[SCALE_WIDTH], 0, 13);
+	state.src_height = std::max<s32>(BIT(regs[SCALE_HEIGHT], 0, 13), 1);
+	state.chroma = sext(regs[BLUE_START] & ~15U, 21);
+	state.chroma_step = sext(regs[BLUE_X_INC] & ~15U, 21);
+
 	state.vram = m_vram;
 	state.vram_mask = m_vram_mask;
 	state.vram_size = m_vram_size;
 }
 
-u64 atirage_renderer::draw(u32 *regs, u32 length, u32 dac_cntl, u8 dac_mask, bool exact_carry)
+atirage_3d_state &atirage_renderer::start(char const *reason, bool wait_first, bool exact_carry)
 {
 	// work already queued for the other mode would be drawn out of order with what follows
-	if (exact_carry != m_exact)
-	{
-		wait("atirage carry mode");
-		m_exact = exact_carry;
-	}
+	if (wait_first || (exact_carry != m_exact))
+		wait(reason);
+	m_exact = exact_carry;
+	return object_data().next();
+}
 
-	atirage_3d_state &state = object_data().next();
+u64 atirage_renderer::draw(u32 *regs, u32 length, u32 dac_cntl, u8 dac_mask, bool exact_carry)
+{
+	atirage_3d_state &state = start("atirage carry mode", false, exact_carry);
 	set_up(state, regs, dac_cntl, dac_mask, exact_carry);
 	return (length & DRAW_TRAP) ? trapezoid(regs, state, length) : line(regs, state, length);
 }
@@ -988,7 +1338,7 @@ u64 atirage_renderer::trapezoid(u32 *regs, atirage_3d_state &state, u32 length)
     A line of LNTH 14:0 pixels (one fewer with DST_LAST_PEL clear) from DST_Y_X.  The 3D engine adds
     INC before the first pixel; after a pixel with the error above 0 (0 included without
     DST_BRES_SIGN) it steps both axes and adds DEC, then INC (or DEC again if the error is still
-    above 0), else it steps the major axis and adds INC.  Every interpolator adds its X step at every
+    above 0, or 0 without DST_BRES_SIGN), else it steps the major axis and adds INC.  Every interpolator adds its X step at every
     step in X and its Y step at every step in Y.  The pixels between two steps in Y go to poly.h as
     one span.
 */
@@ -1060,10 +1410,11 @@ u64 atirage_renderer::line(u32 *regs, atirage_3d_state &state, u32 length)
 		if (i == (count - 1))
 			break;
 
-		bool const minor = (error > 0) || ((error == 0) && at_zero);
+		auto const steps = [at_zero] (s32 e) { return (e > 0) || ((e == 0) && at_zero); };
+		bool const minor = steps(error);
 		error = sext(error + (minor ? dec : inc), 18);
 		if (minor)
-			error = sext(error + ((error > 0) ? dec : inc), 18);
+			error = sext(error + (steps(error) ? dec : inc), 18);
 		if (minor || !steep)
 		{
 			x = sext(x + right, 13);
@@ -1093,6 +1444,79 @@ u64 atirage_renderer::line(u32 *regs, atirage_3d_state &state, u32 length)
 
 	costs const cost(state);
 	return u64(cost.pixel) * count;
+}
+
+/*
+    The front-end scaler.  The accumulators start at RED_START across (again for every row) and SCALE_VACC
+    down, and step by SCALE_X_INC and SCALE_Y_INC: see source_walk.  The low 4 bits of all four are
+    dropped.  The first pixel drawn gets the start whatever DST_X_DIR and DST_Y_DIR say, so a rectangle
+    drawn backwards is a mirror image.  The chroma of a YUV source has a walk of its own: see chroma_walk.
+
+    Alpha and Z add their X increment at every pixel of a row and their Y increment at every row, whichever
+    way the rectangle is drawn.
+
+    DST_X, DST_Y and RED_START stay as written.  SCALE_VACC moves, but it doesn't end up at the next row:
+    it keeps the last row's fraction, and 1 above that if the last step reached a new source row.  A draw
+    that doesn't write it again starts from there.
+*/
+u64 atirage_renderer::scale(u32 *regs, u32 dac_cntl, u8 dac_mask, bool exact_carry)
+{
+	// The source may still be waiting to be drawn.  In the exact mode everything is drawn in order, but
+	// in the fast mode only within a bucket, and the source's rows aren't the destination's.
+	atirage_3d_state &state = start("front-end scaler", !exact_carry, exact_carry);
+	set_up(state, regs, dac_cntl, dac_mask, exact_carry);
+
+	s32 const width = BIT(regs[DST_WIDTH], 0, 13);
+	s32 const height = BIT(regs[DST_HEIGHT], 0, 15);
+	if (!width || !height || !state.src_width)      // TODO: without a source the chip draws something else
+		return 0;
+
+	u32 const dc = regs[DST_CNTL];
+	s32 const x = sext(regs[DST_X], 13);
+	s32 y = sext(regs[DST_Y], 15);
+	s32 const down = BIT(dc, DST_Y_DIR) ? 1 : -1;
+
+	s32 const across = sext(regs[RED_START] & ~15U, 21), across_step = sext(regs[RED_X_INC] & ~15U, 21);
+	s32 const row_step = sext(regs[GREEN_X_INC] & ~15U, 21);
+	source_walk row(sext(regs[SCALE_VACC] & ~15U, 21));
+
+	planes p(regs);
+	state.colour_step = p.x;
+	state.z_step = p.zx;
+	bool const walk_all = state.running_carry && (state.dst_code != ARGB8888);
+	for (s32 j = 0; j < height; j++)
+	{
+		if (j)
+		{
+			if (j == (height - 1))
+			{
+				s32 const left = row.rest + row_step;
+				regs[SCALE_VACC] = ((std::min(left >> 16, 1) << 16) | (left & 0xffff)) & 0x1fffff0;
+			}
+			row.step(row_step);
+			p.step(0, 1);
+		}
+		if (walk_all || ((y >= state.sc_top) && (y <= state.sc_bottom)))
+		{
+			atirage_span &span = m_spans.next();
+			span = atirage_span{ x, y, BIT(dc, DST_X_DIR) ? 1 : -1, width, p.c, p.z, across, across_step, 0, row.position(), 0, 0 };
+			add_span(span, down);
+		}
+		y = sext(y + down, 15);
+	}
+	flush_spans();
+
+	// nothing may draw into the source before the scaler has read it, either
+	if (!exact_carry)
+		wait("front-end scaler");
+
+	// About 1.1 clocks a pixel and 0.6 for every source pixel read (again for every row), twice that at
+	// 32 bpp.  Within 10% of both cards at 16 bpp for a picture filtered to its own size or doubled; the
+	// IIC is up to a quarter faster than this unfiltered or at 32 bpp.
+	// TODO: narrow rectangles weren't timed
+	s32 const read = std::min<s64>((s64(width) * std::max(across_step, 0)) >> 16, state.src_width);
+	u64 const tenths = u64((11 * width) + (6 * read)) * ((state.dst_code == ARGB8888) ? 2 : 1);
+	return (tenths * height) / 10;
 }
 
 /*
@@ -1157,6 +1581,30 @@ void atirage_renderer::render_span(s32, extent_t const &extent, atirage_3d_state
 
 	// a pixel outside the scissor only matters for what it adds to the running carry
 	bool const walk_all = state.running_carry && (state.dst_code != ARGB8888);
+
+	if (BIT(state.scale_3d_cntl, SCALE_3D_FCN, 2) == 1)
+	{
+		bool const yuv = (state.texel_code == YUV422) || (state.texel_code == YUV422_ROW);
+		s32 alpha = span.colour[3], z = span.z;
+		source_walk across(span.s);
+		chroma_walk chroma(state.chroma, across.position());
+		for (s32 i = 0; i < span.count; i++)
+		{
+			s32 const x = sext(u32(span.x) + u32(span.dir * i), 13);
+			if (walk_all || !scissored(state, x, span.y))
+			{
+				if (yuv)
+					scaled_yuv_pixel(state, carry, x, span.y, component(alpha), clamped_z(z), across.position(), span.t, chroma);
+				else
+					scaled_pixel(state, carry, x, span.y, component(alpha), clamped_z(z), across.position(), span.t);
+			}
+			across.step(span.s_x);
+			chroma.step(state.chroma_step, across.position());
+			alpha = add(alpha, state.colour_step[3]);
+			z = add(z, state.z_step);
+		}
+		return;
+	}
 
 	std::array<s32, 4> colour = span.colour;
 	s32 z = span.z;

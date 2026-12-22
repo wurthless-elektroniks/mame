@@ -100,6 +100,7 @@ static constexpr u32 TEX_10_OFF         = 0x1e8 >> 2;
 static constexpr u32 SCALE_PITCH        = 0x1ec >> 2;   // the same register as S_Y_INC
 static constexpr u32 SCALE_X_INC        = 0x1f0 >> 2;   // the same register as RED_X_INC
 static constexpr u32 SCALE_Y_INC        = 0x1f4 >> 2;   // the same register as GREEN_X_INC
+static constexpr u32 SCALE_VACC         = 0x1f8 >> 2;
 static constexpr u32 SCALE_3D_CNTL      = 0x1fc >> 2;
 static constexpr u32 HOST_DATA0         = 0x200 >> 2;
 static constexpr u32 HOST_DATA15        = 0x23c >> 2;
@@ -119,6 +120,8 @@ static constexpr u32 DP_WRITE_MSK       = 0x2c8 >> 2;
 static constexpr u32 DP_PIX_WIDTH       = 0x2d0 >> 2;
 static constexpr u32 DP_MIX             = 0x2d4 >> 2;
 static constexpr u32 DP_SRC             = 0x2d8 >> 2;
+static constexpr u32 CLR_CMP_CLR        = 0x300 >> 2;
+static constexpr u32 CLR_CMP_MASK       = 0x304 >> 2;
 static constexpr u32 CLR_CMP_CNTL       = 0x308 >> 2;
 static constexpr u32 FIFO_STAT          = 0x310 >> 2;
 static constexpr u32 GUI_TRAJ_CNTL      = 0x330 >> 2;
@@ -146,7 +149,8 @@ enum : u32
 	SRC_FRGD_CLR = 1,
 	SRC_HOST = 2,
 	SRC_BLIT = 3,
-	SRC_PATTERN = 4
+	SRC_PATTERN = 4,
+	SRC_SCALER_3D = 5
 };
 
 // DP_SRC monochrome source select
@@ -164,6 +168,13 @@ static constexpr u32 GUI_FIFO_ENTRIES   = 32;
 
 // GUI_STAT
 static constexpr u32 GUI_ACTIVE         = 1U << 0;
+
+// DAC_CNTL
+// TODO: guesswork.  The RAGE II family's CL8 textures load their colours into the DAC's only palette, and
+// the Mac OS 3D driver sets this bit to draw with them and leaves it set, with the screen's gamma
+// table gone.  That only makes sense if direct colour then bypasses the palette.
+static constexpr u32 DAC_DIRECT_BYPASS  = 1U << 10;
+static constexpr u32 DAC_CL8_INDEX      = 1U << 11;    // CL8 textures index the palette
 
 // GEN_TEST_CNTL
 static constexpr u32 GUI_ENGINE_ENABLE  = 1U << 8;     // clearing it resets the engine
@@ -352,7 +363,11 @@ void atirage_device::device_start()
 	std::fill(std::begin(m_regs0), std::end(m_regs0), 0);
 	std::fill(std::begin(m_regs1), std::end(m_regs1), 0);
 	std::fill(std::begin(m_pll_regs), std::end(m_pll_regs), 0);
-	std::fill(std::begin(m_dac_colors), std::end(m_dac_colors), 0);
+
+	// Direct colour goes through the palette too, so start with a linear ramp for software that never
+	// loads one.  It reaches full brightness at 0xf8, where 5 bits per channel end.
+	for (u32 i = 0; i < std::size(m_dac_colors); i++)
+		m_dac_colors[i] = (i | (i >> 5)) * 0x010101;
 
 	// set PLL defaults from the manual
 	m_pll_regs[PLL_MACRO_CNTL] = 0xd4;
@@ -802,8 +817,11 @@ void atirage_device::reset_engine()
 void atirage_device::draw_3d(u32 length)
 {
 	const bool exact_carry = !BIT(m_config->read(), 0);
-	const u64 clocks = m_renderer->draw(m_regs0, length, m_regs0[DAC_CNTL], m_dac_mask, exact_carry);
+	add_engine_time(m_renderer->draw(m_regs0, length, m_regs0[DAC_CNTL], m_dac_mask, exact_carry));
+}
 
+void atirage_device::add_engine_time(u64 clocks)
+{
 	const attotime start = std::max(machine().time(), m_engine_busy_until);
 	m_engine_busy_until = start + attotime::from_ticks(clocks, m_engine_clock);
 }
@@ -832,6 +850,7 @@ static u32 kept_3d_bits(offs_t offset)
 
 	switch (offset)
 	{
+		case SCALE_VACC:        return 0x01fffff0;
 		case DST_CNTL:          return 0x0002ffff;
 		case Z_OFF_PITCH:       return 0xffcfffff;
 		case Z_CNTL:            return 0x00000177;
@@ -840,15 +859,16 @@ static u32 kept_3d_bits(offs_t offset)
 	return 0xffffffff;
 }
 
-// With SCALE_3D_FCN 0 the interpolators' accumulators ignore writes: the colour, alpha and Z starts
-// and S_START, S_XINC_START and S_Y_INC (T's the same).  So SCALE_3D_CNTL has to be set first.
+// With SCALE_3D_FCN 0 the accumulators ignore writes: the starts of the colours, alpha and Z,
+// S_START, S_XINC_START and S_Y_INC (T's the same), and SCALE_VACC.  So SCALE_3D_CNTL has to be set
+// first.
 static bool is_3d_accumulator(offs_t offset)
 {
 	if ((offset >= S_X_INC2) && (offset < TEX_SIZE_PITCH))
 		return ((offset - S_X_INC2) % 6) >= 3;
 	if ((offset >= RED_X_INC) && (offset <= ALPHA_START))
 		return ((offset - RED_X_INC) % 3) == 2;
-	return false;
+	return offset == SCALE_VACC;
 }
 
 void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
@@ -912,9 +932,15 @@ void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
 			return;
 
 		// index in 31:24, RGB in 23:0: an entry of the DAC's palette, which is also the texture
-		// palette (the register reads back 0)
+		// palette (the register reads back 0).  It only gets there with both these DAC_CNTL bits set.
 		if (offset == TEX_PALETTE)
 		{
+			if (~m_regs0[DAC_CNTL] & (DAC_DIRECT_BYPASS | DAC_CL8_INDEX))
+			{
+				LOGMASKED(LOG_ENGINE, "TEX_PALETTE %08x with DAC_CNTL %08x: no effect\n", data, m_regs0[DAC_CNTL]);
+				return;
+			}
+
 			u32 entry = 0;
 			COMBINE_DATA(&entry);
 			const u8 index = BIT(entry, 24, 8);
@@ -1102,32 +1128,7 @@ static void write_pixel(u8 *p, u32 code, u32 value)
 	}
 }
 
-// and here are the ROPs
-static u32 apply_mix(u32 mix, u32 s, u32 d)
-{
-	switch (mix & 0x1f)
-	{
-		case 0x0: return ~d;
-		case 0x1: return 0;
-		case 0x2: return ~u32(0);
-		case 0x3: return d;
-		case 0x4: return ~s;
-		case 0x5: return d ^ s;
-		case 0x6: return ~d ^ s;
-		case 0x7: return s;
-		case 0x8: return ~d | ~s;
-		case 0x9: return d | ~s;
-		case 0xa: return ~d | s;
-		case 0xb: return d | s;
-		case 0xc: return d & s;
-		case 0xd: return ~d & s;
-		case 0xe: return d & ~s;
-		case 0xf: return ~d & ~s;
-	}
-	return s;
-}
-
-// Write one 8 bpp destination pixel through the tail of the pixel data path: scissors,
+// Write one destination pixel through the tail of the pixel data path: scissors, colour compare,
 // the ALU mix, then the plane-wise write mask.  Returns false if the pixel was dropped.
 bool atirage_device::dst_pixel(int x, int y, u32 src, u32 mix)
 {
@@ -1154,7 +1155,20 @@ bool atirage_device::dst_pixel(int x, int y, u32 src, u32 mix)
 	u8 *const vram = m_mach64->get_framebuffer_addr();
 	const u32 mask = m_regs0[DP_WRITE_MSK] & pixel_mask(bytes);
 	const u32 dst = read_pixel(&vram[addr], code);
-	const u32 res = apply_mix(mix, src, dst);
+
+	// The compare looks at the destination or at the source as it is before the mix.  2, the texel,
+	// never drops anything here.
+	const u32 key_source = BIT(m_regs0[CLR_CMP_CNTL], 24, 2);
+	if ((key_source == ATIRAGE_KEY_DST) || (key_source == ATIRAGE_KEY_SRC))
+	{
+		if (atirage_key(BIT(m_regs0[CLR_CMP_CNTL], 0, 3), (key_source == ATIRAGE_KEY_DST) ? dst : src,
+				m_regs0[CLR_CMP_CLR], m_regs0[CLR_CMP_MASK] & pixel_mask(bytes)))
+		{
+			return false;
+		}
+	}
+
+	const u32 res = atirage_mix(mix, src, dst);
 	write_pixel(&vram[addr], code, (dst & ~mask) | (res & mask));
 	return true;
 }
@@ -1262,10 +1276,22 @@ void atirage_device::host_data_w(u32 data)
 
 void atirage_device::draw_rectangle()
 {
-	// with SCALE_3D_FCN 1 the same write starts the front-end scaler
-	if (m_has_3d && (BIT(m_regs0[SCALE_3D_CNTL], 6, 2) == 1))
+	// With SCALE_3D_FCN 1 the same write starts the front-end scaler, if DP_SRC selects it: a fill is
+	// still a fill.  (A copy stalls the engine.)
+	if (m_has_3d && (BIT(m_regs0[SCALE_3D_CNTL], 6, 2) == 1) && (BIT(m_regs0[DP_SRC], 8, 3) == SRC_SCALER_3D))
 	{
-		LOGMASKED(LOG_ENGINE, "draw_rectangle: front-end scaler not emulated\n");
+		const u32 format = BIT(m_regs0[DP_PIX_WIDTH], 28, 4);
+		LOGMASKED(LOG_ENGINE, "scale to %dx%d at %d,%d, source format %d\n",
+				BIT(m_regs0[DST_WIDTH], 0, 13), BIT(m_regs0[DST_HEIGHT], 0, 15), m_regs0[DST_X], m_regs0[DST_Y], format);
+		if ((format != 2) && (format != 3) && (format != 4) && (format != 6) && (format != 7)
+				&& (format != 11) && (format != 12) && (format != 15))
+		{
+			LOGMASKED(LOG_ENGINE, "draw_rectangle: scaler source format %d not emulated\n", format);
+			return;
+		}
+
+		m_host_active = false;
+		add_engine_time(m_renderer->scale(m_regs0, m_regs0[DAC_CNTL], m_dac_mask, !BIT(m_config->read(), 0)));
 		return;
 	}
 
@@ -1328,11 +1354,6 @@ void atirage_device::draw_rectangle()
 		default:
 			LOGMASKED(LOG_ENGINE, "draw_rectangle: unhandled DP_FRGD_SRC %d\n", frgd_src);
 			return;
-	}
-
-	if (BIT(m_regs0[CLR_CMP_CNTL], 0, 3) != 0)
-	{
-		LOGMASKED(LOG_ENGINE, "draw_rectangle: colour compare %08x ignored\n", m_regs0[CLR_CMP_CNTL]);
 	}
 
 	const int width = BIT(m_regs0[DST_WIDTH], 0, 14);
@@ -1623,6 +1644,18 @@ u32 atirage_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, c
 	const u32 pitch = BIT(m_regs0[CRTC_OFF_PITCH], 22, 10) * 8;    // pixels per line
 	const u8 *const vram = m_mach64->get_framebuffer_addr() + (offset * 8);
 
+	// In direct colour each channel looks up its own part of a palette entry, with 5 and 6 bit values
+	// in the index's top bits: that's the gamma table, and how the Mac OS fades the screen.
+	const bool bypass = m_regs0[DAC_CNTL] & DAC_DIRECT_BYPASS;
+	const auto channel =
+			[this, bypass] (u8 value, int bits, int shift) -> u32
+			{
+				const u8 index = value << (8 - bits);
+				if (bypass)
+					return u32(index | (index >> bits)) << shift;
+				return m_dac_colors[index] & (0xffU << shift);
+			};
+
 	switch (m_format)
 	{
 		case 2: // 8 bpp (also can be a weird 2/2/3 direct color mode)
@@ -1645,7 +1678,7 @@ u32 atirage_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, c
 				for (u32 x = 0; x < m_hres; x++, src += 2)
 				{
 					const u16 pixel = (src[0] << 8) | src[1];
-					*dst++ = rgb_t(pal5bit(pixel >> 10), pal5bit(pixel >> 5), pal5bit(pixel));
+					*dst++ = channel(BIT(pixel, 10, 5), 5, 16) | channel(BIT(pixel, 5, 5), 5, 8) | channel(BIT(pixel, 0, 5), 5, 0);
 				}
 			}
 			break;
@@ -1658,7 +1691,7 @@ u32 atirage_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, c
 				for (u32 x = 0; x < m_hres; x++, src += 2)
 				{
 					const u16 pixel = (src[1] << 8) | src[0];
-					*dst++ = rgb_t(pal5bit(pixel >> 11), pal6bit(pixel >> 5), pal5bit(pixel));
+					*dst++ = channel(BIT(pixel, 11, 5), 5, 16) | channel(BIT(pixel, 5, 6), 6, 8) | channel(BIT(pixel, 0, 5), 5, 0);
 				}
 			}
 			break;
@@ -1670,7 +1703,7 @@ u32 atirage_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, c
 				u32 *dst = &bitmap.pix(y, 0);
 				for (u32 x = 0; x < m_hres; x++, src += 4)
 				{
-					*dst++ = rgb_t(src[1], src[2], src[3]);  // memory order is A, R, G, B
+					*dst++ = channel(src[1], 8, 16) | channel(src[2], 8, 8) | channel(src[3], 8, 0);  // memory order is A, R, G, B
 				}
 			}
 			break;
