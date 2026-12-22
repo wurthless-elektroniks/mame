@@ -29,6 +29,10 @@
 #include "atirage.h"
 #include "atirage_render.h"
 
+#ifdef ATIRAGE_CAPTURE
+#include "atirage_capture.h"
+#endif
+
 #include "screen.h"
 
 #include <algorithm>
@@ -225,6 +229,13 @@ static INPUT_PORTS_START( atirage )
 	PORT_CONFNAME( 0x01, 0x00, "3D dither carry" )
 	PORT_CONFSETTING(    0x00, "Exact (one thread)" )
 	PORT_CONFSETTING(    0x01, "Fast (per row)" )
+#ifdef ATIRAGE_CAPTURE
+	// Everything that draws, into the snapshot folder, from the vertical blank after it's switched on
+	// to the one after it's switched off
+	PORT_CONFNAME( 0x02, 0x00, "3D capture" )
+	PORT_CONFSETTING(    0x00, DEF_STR(Off) )
+	PORT_CONFSETTING(    0x02, DEF_STR(On) )
+#endif
 INPUT_PORTS_END
 
 ioport_constructor atirage_device::device_input_ports() const
@@ -309,6 +320,10 @@ u32 atirage_device::framebuffer_r(offs_t offset, u32 mem_mask)
 void atirage_device::framebuffer_w(offs_t offset, u32 data, u32 mem_mask)
 {
 	sync_3d("framebuffer_w");
+#ifdef ATIRAGE_CAPTURE
+	if (m_capture)
+		m_capture->record(atirage_capture::VRAM, offset * 4, mem_mask, data);
+#endif
 	m_mach64->framebuffer_w(offset, data, mem_mask);
 }
 
@@ -443,6 +458,10 @@ void atirage_device::device_reset()
 void atirage_device::device_stop()
 {
 	sync_3d("device_stop");
+#ifdef ATIRAGE_CAPTURE
+	if (m_capture)
+		capture_end("machine stopped");
+#endif
 	pci_device::device_stop();
 }
 
@@ -725,6 +744,9 @@ void atirage_device::vblank_w(int state)
 	if (state)
 	{
 		m_regs0[CRTC_INT_CNTL] |= CRTC_VBLANK | CRTC_VBLANK_INT;
+#ifdef ATIRAGE_CAPTURE
+		capture_vblank();
+#endif
 	}
 	else
 	{
@@ -733,6 +755,80 @@ void atirage_device::vblank_w(int state)
 
 	update_irq();
 }
+
+#ifdef ATIRAGE_CAPTURE
+// Starts and stops a capture as the switch says, and marks the frames
+void atirage_device::capture_vblank()
+{
+	const bool wanted = BIT(m_config->read(), 1);
+	if (m_capture)
+	{
+		m_capture->record(atirage_capture::FRAME, ++m_capture_frame, 0, u32((machine().time() - m_capture_start).as_double() * 1'000'000));
+		if (!wanted || m_capture->full())
+		{
+			capture_end(wanted ? "size limit" : "switched off");
+			machine().popmessage("3D capture: %u frames%s", m_capture_frame, wanted ? ", stopped at the size limit" : "");
+		}
+		return;
+	}
+
+	if (!wanted)
+	{
+		m_capture_wanted = false;
+	}
+	else if (!m_capture_wanted && !m_host_active)       // not halfway through a host data transfer
+	{
+		m_capture_wanted = true;
+		sync_3d("capture");
+		m_capture = std::make_unique<atirage_capture>();
+		if (!m_capture->open(machine(), m_regs0[CONFIG_CHIP_ID], m_mach64->get_framebuffer_size()))
+		{
+			m_capture.reset();
+			machine().popmessage("3D capture: can't create the file");
+			return;
+		}
+		m_capture_frame = 0;
+		m_capture_start = machine().time();
+		capture_state(0);
+		machine().popmessage("3D capture started");
+	}
+}
+
+void atirage_device::capture_state(u32 offset)
+{
+	sync_3d("capture");
+
+	// 0 DAC_MASK, 1 the config switches, 2 TRAIL_X, 3-5 the dither carry, 6 is there a 3D engine?, 7-10 the DAC
+	// ports, 11 a host data transfer is waiting for data, 16-31 the PLL
+	u32 misc[32] = { m_dac_mask, m_config->read() };
+	if (m_renderer)
+	{
+		misc[2] = m_renderer->trail_x();
+		std::copy(m_renderer->carry().begin(), m_renderer->carry().end(), &misc[3]);
+		misc[6] = 1;
+	}
+	misc[7] = m_dac_windex;
+	misc[8] = m_dac_rindex;
+	misc[9] = m_dac_state;
+	misc[10] = m_fifo_entries;
+	misc[11] = m_host_active;
+	std::copy(std::begin(m_pll_regs), std::end(m_pll_regs), &misc[16]);
+
+	m_capture->block(offset + atirage_capture::REGS0, m_regs0, std::size(m_regs0));
+	m_capture->block(offset + atirage_capture::REGS1, m_regs1, std::size(m_regs1));
+	m_capture->block(offset + atirage_capture::PALETTE, m_dac_colors, std::size(m_dac_colors));
+	m_capture->block(offset + atirage_capture::MISC, misc, std::size(misc));
+	m_capture->raw_block(offset + atirage_capture::IMAGE, m_mach64->get_framebuffer_addr(), m_mach64->get_framebuffer_size());
+}
+
+void atirage_device::capture_end(const char *reason)
+{
+	capture_state(atirage_capture::AT_END);
+	m_capture->close();
+	osd_printf_info("3D capture: %u frames, %u MB, %s: %s\n", m_capture_frame, u32(m_capture->bytes() >> 20), reason, m_capture->path());
+	m_capture.reset();
+}
+#endif // ATIRAGE_CAPTURE
 
 void atirage_device::update_irq()
 {
@@ -886,6 +982,10 @@ void atirage_device::regs_0_write(offs_t offset, u32 data, u32 mem_mask)
 	}
 
 	LOGMASKED(LOG_REGISTERS, "regs_0_write: %08x & %08x to %03x\n", data, mem_mask, offset * 4);
+#ifdef ATIRAGE_CAPTURE
+	if (m_capture)
+		m_capture->record(atirage_capture::REG0, offset * 4, mem_mask, data);
+#endif
 
 	// the engine's registers go through its FIFO, which fills up while the engine is busy
 	if ((offset >= DST_OFF_PITCH) && (offset != FIFO_STAT) && (offset != GUI_STAT))
@@ -1559,6 +1659,10 @@ u32 atirage_device::regs_1_read(offs_t offset, u32 mem_mask)
 void atirage_device::regs_1_write(offs_t offset, u32 data, u32 mem_mask)
 {
 	LOGMASKED(LOG_REGISTERS, "regs_1_write: %08x & %08x to %03x\n", data, mem_mask, offset * 4);
+#ifdef ATIRAGE_CAPTURE
+	if (m_capture)
+		m_capture->record(atirage_capture::REG1, offset * 4, mem_mask, data);
+#endif
 	COMBINE_DATA(&m_regs1[offset]);
 }
 

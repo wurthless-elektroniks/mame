@@ -11,6 +11,12 @@
 
 #include <memory>
 
+// uncomment for the "3D capture" configuration switch, see atirage_capture.h
+//#define ATIRAGE_CAPTURE
+
+#ifdef ATIRAGE_CAPTURE
+class atirage_capture;
+#endif
 class atirage_renderer;
 
 class atirage_device : public pci_device
@@ -124,6 +130,17 @@ private:
 	u32 m_fifo_entries;
 	u32 m_fifo_queued;
 	attotime m_engine_busy_until;
+
+#ifdef ATIRAGE_CAPTURE
+	std::unique_ptr<atirage_capture> m_capture;
+	bool m_capture_wanted = true;       // a switch left on from the last session isn't a request
+	u32 m_capture_frame = 0;
+	attotime m_capture_start;
+
+	void capture_vblank();
+	void capture_state(u32 offset);
+	void capture_end(const char *reason);
+#endif
 
 	bool engine_busy() const;
 	u32 gui_stat() const;

@@ -138,6 +138,10 @@ public:
 
 	void register_save(device_t &device) ATTR_COLD;
 
+	// what the engine keeps outside the registers, for a capture; wait() first
+	std::array<s32, 3> const &carry() const { return m_carry; }
+	s32 trail_x() const { return m_trail_x; }
+
 	// call when an entry of the DAC palette changes
 	void palette_changed() { m_palette_dirty = true; }
 
