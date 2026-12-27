@@ -434,6 +434,7 @@ apxen
 
 @source:act/victor9k.cpp
 victor9k
+victor9khd
 
 @source:adc/super6.cpp
 super6
@@ -583,6 +584,7 @@ mpc60
 mpc60scsi
 
 @source:akai/mpc2000.cpp
+mpc2000
 mpc2000xl
 
 @source:akai/mpc3000.cpp
@@ -21826,6 +21828,7 @@ fl7_500_gs29
 fl7_500_gs30
 fl7_500_gs31
 fl7_500_gs32
+fl7_500_gs33
 fl7_1000
 fl7_2000
 fl7_2k16
@@ -22205,9 +22208,18 @@ wldfruit
 @source:igs/igs_m036.cpp
 cjbq
 cjddzsp
+cjddzsp120cn
 cjddzsp122cn
+cjddzsp123cn
 cjddzsp126cn
 cjddzsp127cn
+cjddzsp127cna
+cjddzsp127cnb
+cjddzsp127cnc
+cjddzsp127cnd
+cjddzsp127cne
+cjddzsp127cnf
+cjddzsp128cn
 cjdh2
 cjdh2_215cn
 cjdh2_311cn
@@ -32543,11 +32555,6 @@ jaminator
 @source:misc/jokrwild.cpp
 jokrwild
 
-@source:misc/joystand.cpp
-joystand
-x180
-x180ii
-
 @source:misc/jubilee.cpp
 jubileep
 
@@ -34073,10 +34080,6 @@ xtom3d
 
 @source:misc/xyonix.cpp
 xyonix
-
-@source:misc/yuvomz80.cpp
-hexaprs
-hexaprsz
 
 @source:misc/z80ne.cpp
 z80ne
@@ -35645,6 +35648,7 @@ jangou
 jngolady
 luckygrl
 macha
+mjking
 roylcrdn
 roylcrdna
 
@@ -40970,7 +40974,9 @@ rougien
 yachtmn
 
 @source:sanritsu/mjkjidai.cpp
+chinsana
 mjkjidai
+mjkjidaia
 
 @source:sanritsu/mrjong.cpp
 blkbustr
@@ -45049,6 +45055,9 @@ smiconk
 hammer
 livequiz
 
+@source:snk/mjkyoush.cpp
+mjkyoush
+
 @source:snk/munchmo.cpp
 joyfulr
 mnchmobl
@@ -45847,6 +45856,7 @@ queenbeesa
 queenbn
 saklove
 skillgam
+sportchl
 squeenb
 strain
 tbonusal
@@ -45856,8 +45866,10 @@ treacity202
 treamary
 trsocean121s
 trsocean206c
+wildeagl
 wtrnymph
 wwwest
+wwwest107c
 xiaoao
 xplan
 xreel
@@ -46992,22 +47004,27 @@ zzblock
 
 @source:taito/taitotx.cpp
 chaosbrk
-chasehq2
 goketsuj
 gwinggen
 homura
 hotgmkmp
 kof98um
 kofskyst
-kofxii
 raiden3
 raiden4
-samspsen
 shikiga3
 spicaadv
+taitotx
+taitotxp
 trbwtchs
 usagiol
 wontmuch
+
+@source:taito/taitotx2.cpp
+chasehq2
+samspsen
+kofxii
+taitotx2
 
 @source:taito/taitotz.cpp
 batlgear
@@ -48564,6 +48581,7 @@ rad_skatp
 rocksock
 senspeed
 senwfit
+shantaet
 smartcyc
 spidm2
 stvscri
@@ -50434,6 +50452,18 @@ cannballv
 magix
 magixb
 rocktris
+
+@source:yuvo/joystand.cpp
+joystand
+x180
+x180ii
+
+@source:yuvo/yuvo_kl5c80.cpp
+tetras
+
+@source:yuvo/yuvomz80.cpp
+hexaprs
+hexaprsz
 
 @source:zaccaria/galaxia.cpp
 astrowar
