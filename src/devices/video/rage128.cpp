@@ -70,12 +70,10 @@
         - Direct (non-CCE) setup engine: the GDI GradientFill path in the
           Windows NT driver programs RED_X_INC...ALPHA_START (0x1a40-0x1a6c)
           and a trigger that hasn't been decoded
-        - Trapezoid and small text GUI primitives; NEXT_CHAR (0x19)
+        - Trapezoid GUI primitives; packets 0x26, 0x27 and 0x2e
         - Scaler blocks (CNTL_SCALING/CNTL_TRANS_SCALING): source tiling,
           the source start phase in the filtered path, YUV sources
-        - WAIT_UNTIL doesn't stall the CCE.  Drivers queue vline and flip
-          waits (0x1, 0x2, 0x4, 0x8, 0x400, and bit 31 for CRTC2) before
-          flips and cursor updates.
+        - WAIT_UNTIL's waits for bus master channels and the overlay
         - DVD sub-picture (0x540-0x588) and motion compensation
           (0x1840-0x1898, IDCT at 0x1f80-0x1fbc) blocks, used by the Mac OS X
           DVD player
@@ -83,15 +81,10 @@
           usage rather than documentation:
             - MEM_VGA_WP_SEL/RP_SEL as two 32 KiB page numbers
             - pattern origin (BRUSH_Y_X) added to screen coordinates
-            - direction selection for CCE BITBLT_MULTI blits
-            - LOAD_PALETTE payload layout
             - float colour components as 0.0-1.0 in vertex formats
             - cursor vertical offset shortening rather than skipping rows
-            - PM4_STAT free count (64 in mode 7?) and the FIFO depth per mode
             - AGP_APER_OFFSET as an offset into the AGP aperture, with the
               card's AGP/GART window fixed at 0x02000000
-            - POLYSCANLINES spans as (x_right << 16) | x_left, right edge
-              exclusive
             - SCALE_PITCH units, SCALE_3D_DATATYPE (0x1a20) as the source
               format, and blending only when MISC_3D_STATE_CNTL_REG sets a
               blend function
@@ -99,7 +92,7 @@
               pointer) and the descriptor direction
             - polygon stipple bit and row order
             - TEX_PALETTE_WR_INDEX (0x1968) taking the entry number in its
-              low byte; Mac OS 9 writes 0x2000 there
+              low byte
             - the texture level layout, taken from 86Box: the base level in
               PRIM_TEX_n_OFFSET_C slot TEX_SIZE - TEX_MIN_SIZE (Mac OS X's
               "reverse order"), 2^TEX_PITCH texels wide
@@ -107,16 +100,11 @@
             - chip revisions: the Win9x driver only knows Rage 128 GL/VR
               revisions 2 and 3, but the Apple card reports revision 0
               (confirmed on hardware for the Apple card)
-            - the CNTL_TRANS_BITBLT payload: CLR_CMP_CNTL, CLR_CMP_CLR_SRC and
-              CLR_CMP_CLR_DST between the GMC state and the blits
-            - CNTL packet brush operands: one colour for FG_LA mono brushes and
-              a BRUSH_Y_X dword for GMC bit 31; PAINT taking two corners where
-              PAINT_MULTI takes a position and size
-            - the PIO FIFO window as 0x1000-0x11ff, and 0x740 reporting free
-              FIFO entries in its low byte
+            - colour brushes from packets at 24 bpp, and scaler blocks that
+              compare colours at other depths than 32 bpp or while scaling
+            - 0x740 reporting free FIFO entries in its low byte, as Mac OS 9
+              takes it.  It doesn't on a real card, and what it is isn't known
             - CUR_OFFSET ignoring its low four bits
-            - POLYLINE points as (y << 16) | x, with DP_CNTL DST_LAST_PEL
-              deciding whether the final point is drawn
             - memory-source rectangles ignoring SRC_X/SRC_Y and the source
               scissor when the ROP doesn't use the source
             - the name of TEX_CNTL_C bit 13, taken from the Rage Pro's
@@ -147,6 +135,14 @@
         - PLL byte access through CLOCK_CNTL_DATA, power-on PLL control
           bytes, AGP_PLL_CNTL and MEM_SDRAM_MODE_REG
         - the PLL reference crystal (29.498 MHz, FEI CXO-52B)
+        - the CCE in PIO mode: the microcode store, FREERUN, the FIFO window
+          and the FIFO depths (pcipoke, rage128_cce_pio.py)
+        - when CRTC_OFFSET flips take effect, with OFFSET_FLIP_CNTL and
+          OFFSET_LOCK; WAIT_UNTIL and the CRTC_GUI_TRIG_VLINE window (pcipoke,
+          rage128_wait_until.py)
+        - the layouts of the 2D CCE packets and what they draw, LOAD_PALETTE,
+          and the formats TEX_PALETTE_WR_INDEX bits 13:12 keep palette entries
+          in (pcipoke, rage128_cce_2d.py)
 
     Hardware references used:
         - XFree86/X.Org r128 driver (r128_reg.h is derived from ATI's
@@ -555,9 +551,11 @@ void ati_rage128_device::device_start()
 	std::fill(std::begin(m_tex_palette), std::end(m_tex_palette), 0);
 	m_tex_pal_index = 0;
 	std::fill(std::begin(m_packet), std::end(m_packet), 0);
+	std::fill(std::begin(m_held), std::end(m_held), held_write{ });
+	std::fill(std::begin(m_ib), std::end(m_ib), ib_state{ });
 	std::fill(std::begin(m_i2c_fifo), std::end(m_i2c_fifo), 0);
 	m_irq_state = false;
-	m_cce_depth = 0;
+	m_cce_running = false;
 	gart_flush();
 	m_surf_on = false;
 	m_verts.reserve(256);
@@ -565,6 +563,8 @@ void ati_rage128_device::device_start()
 	m_host.span_lo = m_host.span_hi = 0;
 	std::fill(std::begin(m_host_ring), std::end(m_host_ring), 0);
 	m_vline_timer = timer_alloc(FUNC(ati_rage128_device::vline_tick), this);
+	m_flip_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
+	m_trig_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
 
 	m_renderer = std::make_unique<renderer>(*this, static_cast<render_client &>(*this), m_vram, m_vram_size, m_regs, m_tex_palette);
 	m_renderer->register_save();
@@ -574,6 +574,8 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_agp_command));
 	save_item(NAME(m_pmcsr));
 	save_item(NAME(m_crtc_offset_latched));
+	save_item(NAME(m_flip_pending));
+	save_item(NAME(m_trig_inside));
 	save_item(NAME(m_frame_count));
 	save_item(NAME(m_present_frame));
 	save_item(NAME(m_int_status));
@@ -636,12 +638,27 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_host.blk_data));
 	save_item(NAME(m_host_ring));
 	save_item(NAME(m_pm4_microcode));
+	save_item(NAME(m_cce_24bpp));
 	save_item(NAME(m_pm4_ucode_addr));
-	save_item(NAME(m_pm4_ucode_raddr));
+	save_item(NAME(m_pm4_ucode_high));
+	save_item(NAME(m_pm4_ucode_read));
 	save_item(NAME(m_packet));
 	save_item(NAME(m_packet_count));
 	save_item(NAME(m_packet_header));
 	save_item(NAME(m_packet_remaining));
+	save_item(NAME(m_stalled));
+	save_item(STRUCT_MEMBER(m_held, reg));
+	save_item(STRUCT_MEMBER(m_held, data));
+	save_item(STRUCT_MEMBER(m_held, mem_mask));
+	save_item(STRUCT_MEMBER(m_held, ib_addr));
+	save_item(NAME(m_held_head));
+	save_item(NAME(m_held_count));
+	save_item(STRUCT_MEMBER(m_ib, addr));
+	save_item(STRUCT_MEMBER(m_ib, left));
+	save_item(STRUCT_MEMBER(m_ib, header));
+	save_item(STRUCT_MEMBER(m_ib, remaining));
+	save_item(STRUCT_MEMBER(m_ib, count));
+	save_item(NAME(m_ib_level));
 	save_item(NAME(m_tex_palette));
 	save_item(NAME(m_tex_pal_index));
 }
@@ -708,6 +725,7 @@ void ati_rage128_device::device_reset()
 	m_regs[CRTC_EXT_CNTL / 4] = 0;
 	m_regs[CRTC_GEN_CNTL / 4] = 0;          // VGA mode
 	m_regs[PM4_BUFFER_CNTL / 4] = 0;        // non-PM4
+	m_regs[PM4_MICRO_CNTL / 4] = PM4_MICRO_FREERUN; // Mac OS 9 relies on this
 	m_regs[PLANE_3D_MASK_C / 4] = 0xffff'ffff;
 	m_regs[DP_WRITE_MASK / 4] = 0xffff'ffff;
 	m_regs[CLR_CMP_MASK / 4] = 0xffff'ffff;
@@ -737,6 +755,8 @@ void ati_rage128_device::device_reset()
 	m_vga->set_native(false);
 
 	m_crtc_offset_latched = 0;
+	m_flip_pending = false;
+	m_trig_inside = false;
 	m_frame_count = 0;
 	m_present_frame = ~0U;
 	m_int_status = 0;
@@ -751,16 +771,20 @@ void ati_rage128_device::device_reset()
 	m_i2c_cntl0 = m_i2c_cntl1 = 0;
 	m_i2c_fifo_count = m_i2c_fifo_rd = 0;
 
-	m_pm4_ucode_addr = m_pm4_ucode_raddr = 0;
+	m_pm4_ucode_addr = m_pm4_ucode_high = 0;
+	m_pm4_ucode_read[0] = m_pm4_ucode_read[1] = 0;
 	m_tex_pal_index = 0;
 	m_packet_count = 0;
 	m_packet_header = 0;
 	m_packet_remaining = 0;
+	m_cce_24bpp = false;
 	gart_flush();
 	update_surfaces();
 
 	gui_power_on();
 	m_vline_timer->adjust(attotime::never);
+	m_flip_timer->adjust(attotime::never);
+	m_trig_timer->adjust(attotime::never);
 	update_irq();
 }
 
@@ -969,9 +993,49 @@ u32 ati_rage128_device::host_reg_r(u32 reg, u32 mem_mask)
 void ati_rage128_device::host_reg_w(u32 reg, u32 data, u32 mem_mask)
 {
 	if (!BIT(m_regs[CONFIG_CNTL / 4], 4))
-		reg_w(reg, data, mem_mask);
+		engine_w(reg, data, mem_mask);
 	else
-		reg_w(reg, swapendian_int32(data), swapendian_int32(mem_mask));
+		engine_w(reg, swapendian_int32(data), swapendian_int32(mem_mask));
+}
+
+// A register write from the host.  Those from 0x1000 on go through the engine's command
+// FIFO, so with a WAIT_UNTIL holding it up they queue behind it, as does an indirect
+// buffer; the others take effect at once.  The CCE's packets also wait while it's stopped.
+void ati_rage128_device::engine_w(u32 reg, u32 data, u32 mem_mask)
+{
+	reg &= (MMIO_SIZE - 1) & ~3;
+	u32 target = reg;
+	if ((reg == MM_DATA) && !BIT(m_regs[MM_INDEX / 4], 31))
+		target = m_regs[MM_INDEX / 4] & (MMIO_SIZE - 1) & ~3;
+
+	const bool engine = (target >= 0x1000) || (target == PM4_IW_INDSIZE);
+	if ((m_stalled && engine) || (!cce_freerun() && pm4_fifo_window(target)))
+	{
+		if (m_held_count >= HELD_MAX)
+		{
+			// the bus would be held up here; not expected, as drivers check for room first
+			logerror("too many register writes held up (WAIT_UNTIL %08x, PM4_MICRO_CNTL %08x)\n", m_regs[WAIT_UNTIL / 4], m_regs[PM4_MICRO_CNTL / 4]);
+			while (m_stalled)
+			{
+				m_regs[WAIT_UNTIL / 4] = 0;
+				cce_run();
+			}
+			if (m_held_count >= HELD_MAX)
+				return;
+		}
+		held_write &w = m_held[(m_held_head + m_held_count++) % HELD_MAX];
+		w.reg = target;
+		w.data = data;
+		w.mem_mask = mem_mask;
+		w.ib_addr = m_regs[PM4_IW_INDOFF / 4];
+		cce_run();
+	}
+	else
+	{
+		reg_w(reg, data, mem_mask);
+		if (m_stalled)
+			cce_run();
+	}
 }
 
 /***************************************************************************
@@ -1023,6 +1087,12 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		const u32 vpos = m_screen->vpos();
 		return (m_regs[reg / 4] & 0x7ff) | ((vpos & 0x7ff) << 16);
 	}
+
+	case CRTC_GUI_TRIG_VLINE:
+		return m_regs[reg / 4] | (m_trig_inside ? 0x8000'0000 : 0);
+
+	case CRTC_OFFSET:
+		return m_regs[reg / 4] | (m_flip_pending ? CRTC_OFFSET_PENDING : 0);
 
 	case CRTC_CRNT_FRAME:
 		return m_frame_count & 0x1f'ffff;
@@ -1103,20 +1173,23 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		// rage128_2d_host.py r128_host_stream).
 		if ((m_host.active || m_host.npend) && !m_host.packet)
 			return 0xac00'0040 | (m_host.started ? 0 : 0x0100'0000);
-		return 64;
+		if (m_stalled)
+			return stalled_status(64 - std::min<u32>(std::max<u32>(cce_waiting(), 1) - 1, 64));
+		return m_held_count ? stalled_status(64) : 64;
 
 	case PM4_FIFO_FREE:
 		// The Mac OS 9 resource manager polls bits 7:0 (or 8:0) here for free PIO
 		// FIFO entries before each submission, waiting for at least 6 or for the
 		// size of what it's about to send.  It writes 0 here when it resets the CCE.
-		return (m_regs[reg / 4] & ~0x1ffU) | std::min<u32>(pm4_fifo_depth(), 0xff);
+		return (m_regs[reg / 4] & ~0x1ffU) | std::min<u32>(pm4_fifo_free(), 0xff);
 
 	case PM4_STAT:
 		// Bits 11:0 are the free FIFO entries and bit 31 is busy.  Packets run
-		// as soon as they arrive, so the whole FIFO is always free and the CCE
-		// idle.  Mac OS X waits for at least 6 free entries in mode 7 before each
-		// submission and silently drops the buffer if it never sees them.
-		return pm4_fifo_depth();
+		// as soon as they arrive, so except behind a WAIT_UNTIL or with the CCE
+		// stopped the whole FIFO is free and the CCE idle.  Mac OS X waits for at
+		// least 6 free entries in mode 7 before each submission and silently drops
+		// the buffer if it never sees them.
+		return (m_stalled || m_held_count) ? stalled_status(pm4_fifo_free()) : pm4_fifo_depth();
 
 	case PM4_BUFFER_ADDR:
 		return m_regs[PM4_BUFFER_OFFSET / 4] + m_regs[PM4_BUFFER_DL_RPTR / 4] * 4;
@@ -1125,21 +1198,28 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return m_pm4_ucode_addr;
 
 	case PM4_MICROCODE_RADDR:
-		return m_pm4_ucode_raddr;
+		return 0;
 
 	case PM4_MICROCODE_DATAH:
-	{
-		const u32 data = m_pm4_microcode[m_pm4_ucode_raddr & 0xff][0];
-		return data;
-	}
+		return m_pm4_ucode_read[0];
 
 	case PM4_MICROCODE_DATAL:
 	{
-		const u32 data = m_pm4_microcode[m_pm4_ucode_raddr & 0xff][1];
+		const u32 data = m_pm4_ucode_read[1];
 		if (!machine().side_effects_disabled())
-			m_pm4_ucode_raddr++;
+		{
+			m_pm4_ucode_addr = (m_pm4_ucode_addr + 1) & 0xff;
+			std::copy_n(m_pm4_microcode[m_pm4_ucode_addr], 2, m_pm4_ucode_read);
+		}
 		return data;
 	}
+
+	case PM4_MICRO_CNTL:
+		// Bits 13:0 follow what the microengine is doing: 0x3fff idle, 5 stopped with
+		// packets waiting, 0 held up by the engine.
+		if (!m_held_count && !m_ib_level)
+			return m_regs[reg / 4] | 0x3fff;
+		return m_regs[reg / 4] | (cce_freerun() ? 0 : 5);
 
 	case OV0_REG_LOAD_CNTL:
 		// LOCK_READBACK follows LOCK, the scaler accepts updates immediately.
@@ -1234,9 +1314,11 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 
 	// PIO FIFO window.  Linux and Mac OS X alternate between PM4_FIFO_DATA_EVEN and
 	// _ODD, but the Mac OS 9 resource manager also writes packets to consecutive
-	// addresses from 0x1000 (up to 0x1014 seen).  The window size is assumed, after
-	// the Radeon's 512-byte primary queue aperture at the same address.
-	if (reg >= PM4_FIFO_DATA_EVEN && reg < PM4_FIFO_WINDOW_END)
+	// addresses from 0x1000 (up to 0x1014 seen).  The window is 192 dwords on a real
+	// card, where address bit 2 has to match the dword's place in the stream (pcipoke,
+	// rage128_cce_pio.py); that isn't checked here.  What 0x1300-0x13ff leads to isn't
+	// known.
+	if (pm4_fifo_window(reg))
 	{
 		cce_write(val);
 		return;
@@ -1319,10 +1401,14 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 	case CRTC_OFFSET:
 		if ((val ^ m_regs[reg / 4]) & 0x07ff'ffff)
 			m_renderer->frames().flips++;
-		m_regs[reg / 4] = val;
-		// with CRTC_OFFSET_FLIP_CNTL set the new start address waits for vertical blank
-		if (!BIT(m_regs[CRTC_OFFSET_CNTL / 4], 16))
-			m_crtc_offset_latched = val & 0x07ff'ffff;
+		m_regs[reg / 4] = val & ~CRTC_OFFSET_PENDING;
+		m_flip_pending = true;      // even if it's the offset already in use
+		update_flip();
+		return;
+
+	case CRTC_GUI_TRIG_VLINE:
+		m_regs[reg / 4] = val & 0x07ff'07ff;
+		arm_trig_timer();
 		return;
 
 	case CRTC_VLINE_CRNT_VLINE:
@@ -1432,7 +1518,7 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 
 	case PM4_BUFFER_DL_WPTR:
 		m_regs[reg / 4] = val;
-		cce_run_ring();
+		cce_run();
 		return;
 
 	case PM4_BUFFER_DL_RPTR:
@@ -1440,25 +1526,31 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		return;
 
 	case PM4_MICRO_CNTL:
-		m_regs[reg / 4] = val;
-		if (val & PM4_MICRO_FREERUN)
-			cce_run_ring();
+		m_regs[reg / 4] = val & ~0x3fffU;
+		if (cce_freerun())
+			cce_run();
 		return;
 
+	// The microcode store has 256 words of 5 + 32 bits and one address, for writing and
+	// reading (pcipoke, rage128_cce_pio.py).  A write to DATAH is held until DATAL's
+	// stores both halves.  Reads are a word ahead: writing RADDR fetches the word there,
+	// and reading DATAL the one after the address it leaves.
 	case PM4_MICROCODE_ADDR:
 		m_pm4_ucode_addr = val & 0xff;
 		return;
 
 	case PM4_MICROCODE_RADDR:
-		m_pm4_ucode_raddr = val & 0xff;
+		m_pm4_ucode_addr = val & 0xff;
+		std::copy_n(m_pm4_microcode[m_pm4_ucode_addr], 2, m_pm4_ucode_read);
 		return;
 
 	case PM4_MICROCODE_DATAH:
-		m_pm4_microcode[m_pm4_ucode_addr & 0xff][0] = val;
+		m_pm4_ucode_high = val & 0x1f;
 		return;
 
 	case PM4_MICROCODE_DATAL:
-		m_pm4_microcode[m_pm4_ucode_addr & 0xff][1] = val;
+		m_pm4_microcode[m_pm4_ucode_addr][0] = m_pm4_ucode_high;
+		m_pm4_microcode[m_pm4_ucode_addr][1] = val;
 		m_pm4_ucode_addr = (m_pm4_ucode_addr + 1) & 0xff;
 		return;
 
@@ -1470,7 +1562,7 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		// Mac OS X sends INDOFF and INDSIZE as one two-register Type 0 packet
 		// through the PIO FIFO, with the size masked to 23 bits
 		m_regs[reg / 4] = val;
-		cce_run_indirect(m_regs[PM4_IW_INDOFF / 4], val & 0x007f'ffff);
+		cce_start_indirect(m_regs[PM4_IW_INDOFF / 4], val & 0x007f'ffff);
 		return;
 
 	// GUI engine
@@ -1662,22 +1754,34 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		return;
 
 	case WAIT_UNTIL:
-		// Engine idle, vline and flip waits.  Everything has already finished,
-		// and the CCE isn't stalled for display events yet.
-		m_regs[reg / 4] = val;
+		// holds up the command stream until wait_done(); cce_run() goes on with it
+		m_regs[reg / 4] = val & 0x07f0'0fff;
+		m_stalled = true;
 		LOGCCE("WAIT_UNTIL %08x\n", val);
 		return;
 
-	// texture palette: an entry number, then data that auto-increments it
+	// Texture palette: an entry number, then data that auto-increments it.  The
+	// palette keeps 16 bits an entry, and bits 13:12 of the index register say how
+	// they're made: the data's low half as it is, or ARGB8888 cut to a 16-bit format.
 	case TEX_PALETTE_WR_INDEX:
 		m_regs[reg / 4] = val;
 		m_tex_pal_index = val & 0xff;
 		return;
 
 	case TEX_PALETTE_WR:
+	{
 		m_regs[reg / 4] = val;
-		m_tex_palette[m_tex_pal_index++] = val;
+		u16 entry;
+		switch (BIT(m_regs[TEX_PALETTE_WR_INDEX / 4], 12, 2))
+		{
+		case 1: entry = (BIT(val, 19, 5) << 11) | (BIT(val, 10, 6) << 5) | BIT(val, 3, 5); break;                           // RGB565
+		case 2: entry = (BIT(val, 31) << 15) | (BIT(val, 19, 5) << 10) | (BIT(val, 11, 5) << 5) | BIT(val, 3, 5); break;    // ARGB1555
+		case 3: entry = (BIT(val, 28, 4) << 12) | (BIT(val, 20, 4) << 8) | (BIT(val, 12, 4) << 4) | BIT(val, 4, 4); break;  // ARGB4444
+		default: entry = val; break;
+		}
+		m_tex_palette[m_tex_pal_index++] = entry;
 		return;
+	}
 
 	case SCALE_DST_HEIGHT_WIDTH:
 		m_regs[reg / 4] = val;
@@ -1700,6 +1804,7 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		m_regs[reg / 4] = val;
 		if (BIT(val, 15) && !BIT(old, 15))
 			LOGTILE("CRTC_OFFSET_CNTL = %08x: tiled scanout not supported\n", val);
+		update_flip();
 		return;
 
 	case PCI_GART_PAGE:
@@ -1829,6 +1934,8 @@ void ati_rage128_device::update_mode()
 	LOGCRTC("native mode %dx%d (total %dx%d), %.3f MHz, format %d\n", hdisp, vdisp, htotal, vtotal, pclk / 1e6, BIT(gen, 8, 3));
 
 	arm_vline_timer();
+	arm_trig_timer();
+	update_flip();
 }
 
 void ati_rage128_device::update_irq()
@@ -1848,10 +1955,6 @@ void ati_rage128_device::vblank_w(int state)
 
 	m_frame_count++;
 	m_crtc_vblank_save = true;
-
-	// latch a pending flip
-	if (BIT(m_regs[CRTC_OFFSET_CNTL / 4], 16))
-		m_crtc_offset_latched = m_regs[CRTC_OFFSET / 4] & 0x07ff'ffff;
 
 	m_int_status |= INT_CRTC_VBLANK | INT_CRTC_VSYNC;
 	update_irq();
@@ -1874,6 +1977,86 @@ TIMER_CALLBACK_MEMBER(ati_rage128_device::vline_tick)
 	update_irq();
 	// the same line comes round once per frame
 	m_vline_timer->adjust(m_screen->frame_period());
+}
+
+// A write to CRTC_OFFSET is pending until the frame's last line, not just the start
+// of vertical blank, or with OFFSET_FLIP_CNTL set until the next horizontal blank
+// (here at once).  With OFFSET_LOCK set it stays pending until that's written clear.
+void ati_rage128_device::update_flip()
+{
+	const int last = m_screen->height() - 1;
+	if (!m_flip_pending || (m_regs[CRTC_OFFSET / 4] & CRTC_OFFSET_LOCK))
+		m_flip_timer->adjust(attotime::never);
+	else if (BIT(m_regs[CRTC_OFFSET_CNTL / 4], 16) || (m_screen->vpos() >= last))
+	{
+		finish_flip();
+		if (m_stalled)
+			cce_run();
+	}
+	else
+		m_flip_timer->adjust(m_screen->time_until_pos(last), last);
+}
+
+void ati_rage128_device::finish_flip()
+{
+	m_flip_timer->adjust(attotime::never);
+	m_flip_pending = false;
+	m_crtc_offset_latched = m_regs[CRTC_OFFSET / 4] & 0x07ff'ffff;
+}
+
+// CRTC_GUI_TRIG_VLINE's window, for WAIT_UNTIL: entered when the raster gets to START
+// (bits 10:0) and left after END (26:16), nothing else.  Setting it around the current
+// line doesn't enter it before the next frame, and moving it away while the raster is
+// inside doesn't leave it before the new END has passed.
+void ati_rage128_device::trig_lines(int &enter, int &leave) const
+{
+	const int start = m_regs[CRTC_GUI_TRIG_VLINE / 4] & 0x7ff, end = BIT(m_regs[CRTC_GUI_TRIG_VLINE / 4], 16, 11);
+	const int height = m_screen->height();
+	enter = (start < height) ? start : -1;
+	leave = (end < height) ? ((end + 1) % height) : -1;
+}
+
+void ati_rage128_device::arm_trig_timer()
+{
+	int enter, leave;
+	trig_lines(enter, leave);
+	const attotime until_enter = (enter >= 0) ? m_screen->time_until_pos(enter) : attotime::never;
+	const attotime until_leave = (leave >= 0) ? m_screen->time_until_pos(leave) : attotime::never;
+	if (until_enter < until_leave)
+		m_trig_timer->adjust(until_enter, enter);
+	else
+		m_trig_timer->adjust(until_leave, leave);
+}
+
+// A line where a flip is due, or the raster gets to an end of the window.  Whichever
+// timer comes first does both, as a WAIT_UNTIL wants its conditions in the same line.
+TIMER_CALLBACK_MEMBER(ati_rage128_device::raster_tick)
+{
+	if (m_flip_pending && !(m_regs[CRTC_OFFSET / 4] & CRTC_OFFSET_LOCK))
+	{
+		if (param == m_screen->height() - 1)
+			finish_flip();
+		else
+			update_flip();      // in case the screen's height has changed since
+	}
+
+	int enter, leave;
+	trig_lines(enter, leave);
+	u32 edges = 0;
+	if (m_trig_inside && (param == leave))
+	{
+		m_trig_inside = false;
+		edges |= WAIT_FE_CRTC_VLINE;
+	}
+	if (param == enter)
+	{
+		m_trig_inside = true;
+		edges |= WAIT_RE_CRTC_VLINE;
+	}
+	arm_trig_timer();
+
+	if (m_stalled)
+		cce_run(edges);
 }
 
 
@@ -2321,7 +2504,7 @@ void ati_rage128_device::gui_power_on()
 // scissors, destination offset/pitch and position, colours, write mask,
 // compare and aux scissors all survive it (pcipoke, rage128_2d.py
 // r128_engine_reset).  Only state that can't be read goes: a host data
-// transfer in progress and the packet parser.
+// transfer in progress, the packet parser, and a WAIT_UNTIL with what's behind it.
 void ati_rage128_device::gui_reset()
 {
 	// A transfer stopped partway through a row loses the aligned 16 bytes of VRAM
@@ -2336,6 +2519,9 @@ void ati_rage128_device::gui_reset()
 	m_host.active = false;
 	m_packet_count = 0;
 	m_packet_remaining = 0;
+	m_stalled = false;
+	m_held_head = m_held_count = 0;
+	m_ib_level = 0;
 }
 
 // DP_GUI_MASTER_CNTL is an alias for fields of DP_DATATYPE and DP_MIX, plus
@@ -3520,6 +3706,13 @@ void ati_rage128_device::scaler_blit()
     (x << 16) | y and (height << 16) | width of the destination.  The
     destination, clipping, ROP, colour compare and write mask come from the
     GUI master control header, as for a blit.
+
+    On a real card (pcipoke, rage128_cce_2d.py, at 32 bpp without blending):
+     - alpha is written as FF, even by a 1:1 copy, and the colour compare sees
+       it that way
+     - a 4 bpp source has a byte for each texel, the index in its low nibble
+     - the source colour a pixel is compared by is that of the other pixel of
+       its aligned pair, so pixels are keyed by a neighbour (seen at 1:1 only)
 ***************************************************************************/
 
 void ati_rage128_device::scale_block(const u32 *b)
@@ -3569,6 +3762,7 @@ void ati_rage128_device::scale_block(const u32 *b)
 			&& !(m_regs[AUX_SC_CNTL / 4] & 0x15)
 			&& !((brush < BRUSH_8X8_COLOR) && (brush & 1));
 	j.compare = color_compare_active();
+	j.compare_pair = j.compare && !j.blend && (j.bpp == 4) && (j.x_inc == 0x1'0000) && (j.y_inc == 0x1'0000);
 	j.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
 	j.clip_l = std::max<s32>(m_sc_left, 0);
 	j.clip_r = m_sc_right;
@@ -3580,7 +3774,7 @@ void ati_rage128_device::scale_block(const u32 *b)
 	// rows written.  The extents are conservative: whole 16-line tiles of the
 	// destination, and the extra source row and column the filter reads.
 	const u64 vram_size = u64(m_vram_mask) + 1;
-	const u64 src_pitch_bytes = std::max<u64>((u64(j.src_pitch) * TEXEL_BITS[j.src_fmt]) >> 3, 1);
+	const u64 src_pitch_bytes = (u64(j.src_pitch) * std::max(TEXEL_BITS[j.src_fmt], 8)) >> 3;
 	const u64 src_last_row = u64(j.sy0) + ((u64(j.y_phase) + u64(j.h - 1) * j.y_inc) >> 16) + 1;
 	const u64 src_start = u64(j.src_base) + u64(j.sy0) * src_pitch_bytes;
 	const u64 src_end = u64(j.src_base) + (src_last_row + 2) * src_pitch_bytes;
@@ -3664,6 +3858,17 @@ void ati_rage128_device::gui_dma_run(u32 table)
     Type 3: opcode in bits 15:8, count+1 dwords of payload
 ***************************************************************************/
 
+bool ati_rage128_device::pm4_fifo_window(u32 reg)
+{
+	return (reg >= PM4_FIFO_DATA_EVEN) && (reg < PM4_FIFO_WINDOW_END);
+}
+
+// the microengine runs; otherwise packets wait in the FIFOs
+bool ati_rage128_device::cce_freerun() const
+{
+	return m_regs[PM4_MICRO_CNTL / 4] & PM4_MICRO_FREERUN;
+}
+
 bool ati_rage128_device::cce_pio_mode() const
 {
 	switch (m_regs[PM4_BUFFER_CNTL / 4] >> 28)
@@ -3692,7 +3897,7 @@ u32 ati_rage128_device::pm4_fifo_depth() const
 	case 1: case 2: return 192;
 	case 3: case 4: return 128;
 	case 5: case 6: case 7: case 8: case 15: return 64;
-	default: return 0;
+	default: return 192;
 	}
 }
 
@@ -3850,42 +4055,145 @@ void ati_rage128_device::cce_write(u32 data)
 	}
 }
 
-void ati_rage128_device::cce_run_ring()
+// The command stream stops at a WAIT_UNTIL until all its conditions hold in the same
+// line, as on a real card (pcipoke, rage128_wait_until.py).  Bits 0-3 are the flip done,
+// the raster entering and leaving the CRTC_GUI_TRIG_VLINE window, and being inside it.
+// The edges only count after the wait has started, and each ends one wait only.  Bit 10
+// waits for the number of entries in bits 26:20, at least one, to be queued behind it
+// (counted in dwords for the CCE here, not the register writes they turn into).  The
+// others, for bus master channels and the overlay, are always done.
+bool ati_rage128_device::wait_done(u32 edges) const
 {
-	if (!cce_bm_mode() || !(m_regs[PM4_MICRO_CNTL / 4] & PM4_MICRO_FREERUN))
+	const u32 wait = m_regs[WAIT_UNTIL / 4];
+	if ((wait & WAIT_CRTC_OFFSET) && m_flip_pending)
+		return false;
+	if (wait & ~edges & (WAIT_RE_CRTC_VLINE | WAIT_FE_CRTC_VLINE))
+		return false;
+	if ((wait & WAIT_CRTC_VLINE) && !m_trig_inside)
+		return false;
+	if ((wait & WAIT_CMDFIFO) && (cce_waiting() < std::max<u32>(BIT(wait, 20, 7), 1)))
+		return false;
+	return true;
+}
+
+bool ati_rage128_device::cce_ring_enabled() const
+{
+	return cce_bm_mode() && cce_freerun();
+}
+
+// what's left to run: host writes held behind a wait, indirect buffers and the ring
+u32 ati_rage128_device::cce_waiting() const
+{
+	u32 count = m_held_count;
+	for (u32 i = 0; i < m_ib_level; i++)
+		count += m_ib[i].left;
+	if (cce_ring_enabled())
+		count += (m_regs[PM4_BUFFER_DL_WPTR / 4] - m_regs[PM4_BUFFER_DL_RPTR / 4]) & ((2U << (m_regs[PM4_BUFFER_CNTL / 4] & 0x1f)) - 1);
+	return count;
+}
+
+// Room in the CCE's primary FIFO.  Behind a wait, packets fill the 64-entry command FIFO
+// first, unless an indirect buffer is in the way.  A stopped CCE takes two dwords out.
+u32 ati_rage128_device::pm4_fifo_free() const
+{
+	const u32 depth = pm4_fifo_depth();
+	u32 used;
+	if (!m_stalled)
+		used = std::max<u32>(m_held_count, 2) - 2;
+	else if (m_ib_level)
+		used = m_held_count;
+	else
+		used = std::max<u32>(cce_waiting(), 65) - 65;
+	return depth - std::min(used, depth);
+}
+
+// GUI_STAT and PM4_STAT while something waits: busy, ENG_EV_BUSY (bit 21) behind a
+// WAIT_UNTIL, and bits 17:16 when the CCE is held up, or stopped with packets waiting
+u32 ati_rage128_device::stalled_status(u32 free) const
+{
+	const bool cce = !m_stalled || ((cce_pio_mode() || cce_bm_mode()) && (cce_waiting() > 65));
+	return 0x8000'0000 | (m_stalled ? 0x0020'0000 : 0) | (cce ? 0x0003'0000 : 0) | free;
+}
+
+// Run the command stream until there's nothing left or a WAIT_UNTIL holds it up: the
+// indirect buffer in progress, then host writes held behind an earlier wait, then the
+// ring.  With FREERUN clear only register writes go on.  edges are the window's ends the
+// raster has just passed.
+void ati_rage128_device::cce_run(u32 edges)
+{
+	if (m_cce_running)
 		return;
-	if (m_cce_depth > 2)
+	if (m_stalled && !wait_done(edges))
 		return;
-	if (BIT(m_regs[BUS_CNTL / 4], 6))
-		LOGCCE("ring fetch with BUS_MASTER_DIS set\n");
+
+	m_cce_running = true;
+	gart_flush();
 
 	const u32 cntl = m_regs[PM4_BUFFER_CNTL / 4];
 	const u32 size = 2U << (cntl & 0x1f);
-	const u32 base = m_regs[PM4_BUFFER_OFFSET / 4];
-	const u32 wptr = m_regs[PM4_BUFFER_DL_WPTR / 4] & (size - 1);
-	u32 rptr = m_regs[PM4_BUFFER_DL_RPTR / 4] & (size - 1);
-
-	gart_flush();
-	m_cce_depth++;
+	const bool ring = cce_ring_enabled();
+	if (ring && BIT(m_regs[BUS_CNTL / 4], 6))
+		LOGCCE("ring fetch with BUS_MASTER_DIS set\n");
 	u32 guard = size;
-	while (rptr != wptr && guard--)
-	{
-		const u32 data = card_read32(base + rptr * 4, BM_PM4);
-		rptr = (rptr + 1) & (size - 1);
-		m_regs[PM4_BUFFER_DL_RPTR / 4] = rptr;
-		cce_write(data);
-	}
-	m_cce_depth--;
-	if (!m_cce_depth)
-		m_renderer->kick_render();
 
-	if (!(cntl & PM4_BUFFER_CNTL_NOUPDATE) && m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4])
-		card_write32(m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4], rptr, BM_PTR);
+	do
+	{
+		m_stalled = false;
+		if (m_ib_level && cce_freerun())
+		{
+			ib_state &ib = m_ib[m_ib_level - 1];
+			if (ib.left)
+			{
+				const u32 addr = ib.addr;
+				ib.addr += 4;
+				ib.left--;
+				cce_write(card_read32(addr, BM_PM4));
+			}
+			else
+			{
+				if (m_packet_remaining)
+					LOGCCE("indirect buffer ended inside a packet\n");
+				m_packet_header = ib.header;
+				m_packet_remaining = ib.remaining;
+				m_packet_count = ib.count;
+				m_ib_level--;
+			}
+		}
+		else if (m_held_count && (cce_freerun() || !pm4_fifo_window(m_held[m_held_head].reg)))
+		{
+			const held_write w = m_held[m_held_head];
+			m_held_head = (m_held_head + 1) % HELD_MAX;
+			m_held_count--;
+			if (w.reg == PM4_IW_INDSIZE)
+				cce_start_indirect(w.ib_addr, w.data & 0x007f'ffff);
+			else
+				reg_w(w.reg, w.data, w.mem_mask);
+		}
+		else if (ring && guard && ((m_regs[PM4_BUFFER_DL_RPTR / 4] ^ m_regs[PM4_BUFFER_DL_WPTR / 4]) & (size - 1)))
+		{
+			const u32 rptr = m_regs[PM4_BUFFER_DL_RPTR / 4] & (size - 1);
+			const u32 data = card_read32(m_regs[PM4_BUFFER_OFFSET / 4] + rptr * 4, BM_PM4);
+			m_regs[PM4_BUFFER_DL_RPTR / 4] = (rptr + 1) & (size - 1);
+			guard--;
+			cce_write(data);
+		}
+		else
+			break;
+	}
+	while (!m_stalled || wait_done(0));
+
+	m_cce_running = false;
+	m_renderer->kick_render();
+
+	if (ring && !(cntl & PM4_BUFFER_CNTL_NOUPDATE) && m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4])
+		card_write32(m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4], m_regs[PM4_BUFFER_DL_RPTR / 4] & (size - 1), BM_PTR);
 }
 
-void ati_rage128_device::cce_run_indirect(u32 addr, u32 dwords)
+// An indirect buffer is fired by a Type 0 write to PM4_IW_INDSIZE, so the outer
+// packet is a register write that needs only its header and position kept.
+void ati_rage128_device::cce_start_indirect(u32 addr, u32 dwords)
 {
-	if (m_cce_depth > 2)
+	if (m_ib_level >= std::size(m_ib))
 	{
 		LOGCCE("indirect buffer nested too deeply\n");
 		return;
@@ -3893,36 +4201,38 @@ void ati_rage128_device::cce_run_indirect(u32 addr, u32 dwords)
 	LOGCCE("indirect buffer at %08x, %u dwords\n", addr, dwords);
 	gart_flush();
 
-	// An indirect buffer is fired by a Type 0 write to PM4_IW_INDSIZE, so the
-	// outer packet is a register write that needs only its header and position.
-	const u32 saved_header = m_packet_header;
-	const u32 saved_remaining = m_packet_remaining;
-	const u32 saved_count = m_packet_count;
+	ib_state &ib = m_ib[m_ib_level++];
+	ib.addr = addr;
+	ib.left = dwords;
+	ib.header = m_packet_header;
+	ib.remaining = m_packet_remaining;
+	ib.count = m_packet_count;
 	m_packet_remaining = 0;
-
-	m_cce_depth++;
-	for (u32 i = 0; i < dwords; i++)
-		cce_write(card_read32(addr + i * 4, BM_PM4));
-	m_cce_depth--;
-	if (!m_cce_depth)
-		m_renderer->kick_render();
-
-	if (m_packet_remaining)
-		LOGCCE("indirect buffer ended inside a packet\n");
-	m_packet_header = saved_header;
-	m_packet_remaining = saved_remaining;
-	m_packet_count = saved_count;
+	cce_run();
 }
 
 void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 {
+	// 0x28 has a handler only in Windows XP's microcode: BITBLT with a header, whether
+	// or not bit 7 is set.  Words 4-12 of the microcode are the handlers' addresses,
+	// a byte each from 0x10 (NOP) on.
+	if ((opcode & 0x7f) == 0x28)
+	{
+		if ((m_pm4_microcode[10][1] & 0xff) == (m_pm4_microcode[4][1] & 0xff))
+		{
+			LOGCCE("packet3 %02x isn't in this microcode\n", opcode);
+			return;
+		}
+		opcode = 0x92;
+	}
+
 	// 2D packets draw straight into VRAM, after the 3D queued before them
 	switch (opcode & 0x7f)
 	{
 	case 0x10: case 0x1e: case 0x1f: case 0x20: case 0x21: case 0x23: case 0x25: case 0x2c: case 0x2d: case 0x2e: case 0x31:
 		break;
 	// rectangles, host data and the scaler wait for the 3D they overlap themselves
-	case 0x11: case 0x12: case 0x14: case 0x16: case 0x17: case 0x1a: case 0x1b: case 0x1c:
+	case 0x11: case 0x12: case 0x13: case 0x14: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d:
 		break;
 	default:
 		m_renderer->wait_for_render();
@@ -3932,38 +4242,45 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 	u32 idx = 0;
 	auto next = [&idx, data, count] () -> u32 { return (idx < count) ? data[idx++] : 0; };
 
+	// after SET_MODE_24BPP the microcode turns X into byte columns
+	auto load_scissors = [this, &next] () {
+		u32 tl = next(), br = next();
+		if (m_cce_24bpp)
+		{
+			tl = (tl & 0xffff'0000) | ((tl * 3) & 0xffff);
+			br = (br & 0xffff'0000) | ((br * 3 + 2) & 0xffff);
+		}
+		reg_w(SC_TOP_LEFT, tl, ~0U);
+		reg_w(SC_BOTTOM_RIGHT, br, ~0U);
+	};
+
 	// The CNTL_ variants start with GUI master control and the state it selects:
 	// pitch/offset words for GMC bits 0 and 1, then clipping words for bits 2
-	// and 3 (one for the source, two for the destination), then the brush and
-	// source colours.  ATI's NT driver sends CNTL_BITBLT with all four bits set
-	// in 9 dwords, and the Mac drivers set the destination clip bit on
-	// CNTL_HOSTDATA_BLT.
+	// and 3 (one for the source, two for the destination), then the brush,
+	// BRUSH_Y_X for bit 31 and source colours.  Every packet carries the words
+	// its GMC asks for, whether it has a source or not.
 	//
-	// The Mac OS 9 accelerator's 8x8 mono brush paints show the brush layout: the
-	// background and foreground colours for an FG_BG brush but only the foreground
-	// for an FG_LA one, then the pattern, then BRUSH_Y_X when GMC bit 31
-	// (GMC_LD_BRUSH_Y_X) is set.  The other mono brush sizes are assumed to match.
-	auto load_header = [this, &next] (bool has_src, bool src_colours) {
+	// Mono brushes send the background and foreground colours if they're FG_BG
+	// and only the foreground if FG_LA, then the pattern.  The 8x1 and 1x8 colour
+	// brushes send 16 dwords at 24 and 32 bpp, of which only the first 8 are used.
+	auto load_header = [this, &next, &load_scissors] (bool src_colours) {
 		const u32 gmc = next();
 		gmc_w(gmc);
-		if ((gmc & GMC_SRC_PITCH_OFFSET_CNTL) && has_src)
+		if (gmc & GMC_SRC_PITCH_OFFSET_CNTL)
 			reg_w(SRC_PITCH_OFFSET, next(), ~0U);
 		if (gmc & GMC_DST_PITCH_OFFSET_CNTL)
 			reg_w(DST_PITCH_OFFSET, next(), ~0U);
-		if ((gmc & GMC_SRC_CLIPPING) && has_src)
+		if (gmc & GMC_SRC_CLIPPING)
 			reg_w(SRC_SC_BOTTOM_RIGHT, next(), ~0U);
 		if (gmc & GMC_DST_CLIPPING)
-		{
-			reg_w(SC_TOP_LEFT, next(), ~0U);
-			reg_w(SC_BOTTOM_RIGHT, next(), ~0U);
-		}
+			load_scissors();
 
 		const u32 brush = BIT(gmc, 4, 4);
 		switch (brush)
 		{
 		case BRUSH_8X8_MONO_FG_BG:
 		case BRUSH_8X8_MONO_FG_LA:
-		case BRUSH_8X1_MONO_FG_BG:          // 8x1 packets not seen; assumed to match 1x8
+		case BRUSH_8X1_MONO_FG_BG:
 		case BRUSH_8X1_MONO_FG_LA:
 		case BRUSH_1X8_MONO_FG_BG:
 		case BRUSH_1X8_MONO_FG_LA:
@@ -3983,15 +4300,15 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		}
 		case BRUSH_8X8_COLOR:
 		{
-			const int n = 16 * std::max(1, dst_bpp());
-			for (int i = 0; i < n && i < 64; i++)
+			const int n = (dst_bpp() >= 3) ? 64 : (16 * std::max(1, dst_bpp()));
+			for (int i = 0; i < n; i++)
 				m_regs[BRUSH_DATA0 / 4 + i] = next();
 			break;
 		}
-		case BRUSH_8X1_COLOR:               // not seen in packets; assumed to match 1x8
+		case BRUSH_8X1_COLOR:
 		case BRUSH_1X8_COLOR:
 		{
-			const int n = 2 * std::max(1, dst_bpp());
+			const int n = (dst_bpp() >= 3) ? 16 : (2 * std::max(1, dst_bpp()));
 			for (int i = 0; i < n; i++)
 				m_regs[BRUSH_DATA0 / 4 + i] = next();
 			break;
@@ -4013,6 +4330,24 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		}
 	};
 
+	// a bitmap from the packet, through the host data path; the packet may be short of data
+	auto host_bitmap = [this, &idx, data, count] (s32 x, s32 y, u32 w, u32 h, u32 dwords) {
+		const u32 avail = std::min(dwords, count - idx);
+		m_dp_cntl = 3;
+		m_dst_x = x;
+		m_dst_y = y;
+		m_dst_width = w;
+		m_dst_height = h;
+		if (DEBUG_NO_QUEUED_2D || !queue_host_blit(data + idx, avail))
+		{
+			gui_trigger_rect();
+			m_host.packet = true;
+			for (u32 i = 0; i < avail; i++)
+				host_data_w(data[idx + i], i == avail - 1);
+		}
+		idx += avail;
+	};
+
 	const bool cntl = BIT(opcode, 7);
 
 	switch (opcode & 0x7f)
@@ -4022,22 +4357,22 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 
 	case 0x11:  // PAINT: (top << 16) | left, then the exclusive (bottom << 16) | right
 		if (cntl)
-			load_header(false, false);
+			load_header(false);
 		m_dp_cntl = 3;
 		while (count - idx >= 2)
 		{
 			const u32 tl = next(), br = next();
 			m_dst_x = lo16s(tl);
 			m_dst_y = hi16s(tl);
-			m_dst_width = std::max<s32>(lo16s(br) - m_dst_x, 0) & 0x3fff;
-			m_dst_height = std::max<s32>(hi16s(br) - m_dst_y, 0) & 0x3fff;
+			m_dst_width = std::clamp<s32>(lo16s(br) - m_dst_x, 0, 0x3fff);
+			m_dst_height = std::clamp<s32>(hi16s(br) - m_dst_y, 0, 0x3fff);
 			gui_trigger_rect();
 		}
 		break;
 
 	case 0x1a:  // PAINT_MULTI: (x << 16) | y, then (width << 16) | height
 		if (cntl)
-			load_header(false, false);
+			load_header(false);
 		m_dp_cntl = 3;
 		while (count - idx >= 2)
 		{
@@ -4056,7 +4391,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 	{
 		// the non-CNTL forms use the current engine state
 		if (cntl && count)
-			load_header(true, BIT(data[0], 12, 2) != 3);
+			load_header(BIT(data[0], 12, 2) != 3);
 
 		// TRANS_BITBLT puts the colour compare state between the header and the blits.
 		// The Mac OS 9 accelerator sends CLR_CMP_CNTL = 0x01000005 (write source pixels
@@ -4076,7 +4411,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 			s32 dx = hi16s(dxy), dy = lo16s(dxy);
 			const int w = (wh >> 16) & 0x3fff, h = wh & 0x3fff;
 
-			// the microcode's direction choice is unknown; pick one that keeps overlapping copies correct
+			// the microcode picks a direction that keeps overlapping copies correct
 			int dirs = 3;
 			if (m_src_offset == m_dst_offset && m_src_pitch == m_dst_pitch)
 			{
@@ -4104,99 +4439,112 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		break;
 	}
 
-	case 0x14:  // HOSTDATA_BLT
+	case 0x13:  // SMALL_TEXT
 	{
+		// The colour and the baseline's (y << 16) | x, then a dword for each glyph:
+		// the step from the last glyph's origin in bits 7:0, the top row's height above
+		// the baseline in 15:8, both signed, the width in 23:16 and the height in 31:24.
+		// Its bits follow, the rows packed.  A 0x0 glyph only moves the origin.
 		if (cntl)
-			load_header(false, true);
+			load_header(false);
+		m_regs[DP_SRC_FRGD_CLR / 4] = next();
+		const u32 yx = next();
+		s32 x = lo16s(yx);
+		while (idx < count)
+		{
+			const u32 glyph = next();
+			const u32 w = BIT(glyph, 16, 8), h = BIT(glyph, 24, 8);
+			x += s8(glyph);
+			if (w && h)
+				host_bitmap(x, hi16s(yx) - s8(glyph >> 8), w, h, (w * h + 31) / 32);
+		}
+		break;
+	}
+
+	case 0x14:  // HOSTDATA_BLT: bitmaps as (y << 16) | x, (height << 16) | width, a dword count and the data
+		if (cntl)
+			load_header(true);
+		while (count - idx >= 3)
+		{
+			const u32 yx = next(), hw = next(), dwords = next();
+			host_bitmap(lo16s(yx), hi16s(yx), hw & 0x3fff, (hw >> 16) & 0x3fff, dwords);
+		}
+		break;
+
+	case 0x19:  // NEXT_CHAR: one more bitmap with the state already set, its data to the end of the packet
+	{
 		const u32 yx = next(), hw = next();
-		const u32 dwords = next();
-		m_dp_cntl = 3;
-		m_dst_y = hi16s(yx);
-		m_dst_x = lo16s(yx);
-		m_dst_height = (hw >> 16) & 0x3fff;
-		m_dst_width = hw & 0x3fff;
-		const u32 avail = std::min<u32>(dwords, count - std::min(idx, count));
-		if (!DEBUG_NO_QUEUED_2D && queue_host_blit(data + idx, avail))
-			break;
-		gui_trigger_rect();
-		m_host.packet = true;
-		for (u32 i = 0; i < avail; i++)
-			host_data_w(next(), i == avail - 1);
+		host_bitmap(lo16s(yx), hi16s(yx), hw & 0x3fff, (hw >> 16) & 0x3fff, count - idx);
 		break;
 	}
 
 	case 0x15:  // POLYLINE: a list of (y << 16) | x points joined by Bresenham lines
 	{
-		// The Mac OS 9 accelerator packs the points as DST_Y_X, and sets
-		// DST_LAST_PEL in DP_CNTL around each polyline so the final point is drawn.
+		// Each segment is a line without its end point, or with it if DP_CNTL
+		// DST_LAST_PEL is set (the Mac OS 9 accelerator sets it around each polyline),
+		// so inner points are then drawn twice.  The microcode clears BRUSH_Y_X, a
+		// header's included, and the line pattern runs on from segment to segment.
 		if (cntl)
-			load_header(false, false);
+			load_header(false);
 		if (idx >= count)
 			break;
-		u32 p = next();
-		s32 x0 = lo16s(p), y0 = hi16s(p);
+		m_regs[BRUSH_Y_X / 4] = 0;
+		m_regs[DP_CNTL / 4] = (m_regs[DP_CNTL / 4] & ~DP_BRES_SIGN) | DP_POLY_LINE;
+		u32 from = next();
 		while (idx < count)
 		{
-			p = next();
-			const s32 x1 = lo16s(p), y1 = hi16s(p);
-			const int dx = std::abs(x1 - x0), dy = std::abs(y1 - y0);
-			const int sx = (x1 >= x0) ? 1 : -1, sy = (y1 >= y0) ? 1 : -1;
-			int err = dx - dy;
-			s32 x = x0, y = y0;
-			for (int i = 0; ; i++)
-			{
-				// the last point of each segment is drawn by the next one
-				if (x == x1 && y == y1)
-					break;
-				plot(x, y, m_regs[DP_SRC_FRGD_CLR / 4], false, BIT(m_regs[BRUSH_Y_X / 4], 16, 5) + i);
-				const int e2 = err * 2;
-				if (e2 > -dy)
-				{
-					err -= dy;
-					x += sx;
-				}
-				if (e2 < dx)
-				{
-					err += dx;
-					y += sy;
-				}
-			}
-			x0 = x1;
-			y0 = y1;
+			const u32 to = next();
+			const s32 dx = lo16s(to) - lo16s(from), dy = hi16s(to) - hi16s(from);
+			const s32 major = std::max(std::abs(dx), std::abs(dy)), minor = std::min(std::abs(dx), std::abs(dy));
+			m_dp_cntl = ((dx > 0) ? 1 : 0) | ((dy > 0) ? 2 : 0) | ((std::abs(dy) > std::abs(dx)) ? 4 : 0);
+			m_dst_x = lo16s(from);
+			m_dst_y = hi16s(from);
+			m_regs[DST_BRES_ERR / 4] = u32(-major);
+			m_regs[DST_BRES_INC / 4] = u32(2 * minor);
+			m_regs[DST_BRES_DEC / 4] = u32(-2 * major);
+			m_regs[DST_BRES_LNTH / 4] = u32(major);
+			gui_trigger_line();
+			from = to;
 		}
-		if (m_regs[DP_CNTL / 4] & DP_DST_LAST_PEL)
-			plot(x0, y0, m_regs[DP_SRC_FRGD_CLR / 4], false, BIT(m_regs[BRUSH_Y_X / 4], 16, 5));
 		break;
 	}
 
 	case 0x18:  // POLYSCANLINES
-	case 0x1d:  // PLY_NEXTSCAN: more scanlines for the previous POLYSCANLINES
+	case 0x1d:  // PLY_NEXTSCAN: more of them, with the state already set
 	{
-		// Each scanline is (span count << 16) | y followed by its spans as
-		// (x_right << 16) | x_left, as ATI's NT driver sends them.  The right
-		// edge is taken as exclusive.
+		// POLYSCANLINES has a count of entries, then for each a count of spans,
+		// (height << 16) | y and the spans as (x_end << 16) | x_start, the end
+		// exclusive.  It may stop after the header, just to set up the state.
+		// PLY_NEXTSCAN is a single entry without either count.
+		const bool more = (opcode & 0x7f) == 0x1d;
 		if (cntl)
-			load_header(false, false);
-		while (idx < count)
+			load_header(false);
+		m_dp_cntl = 3;
+		for (u32 entries = more ? 1 : next(); entries && (idx < count); entries--)
 		{
+			u32 spans = more ? count : next();
 			const u32 line = next();
-			const s32 y = lo16s(line);
-			for (u32 n = line >> 16; n && (idx < count); n--)
+			for ( ; spans && (idx < count); spans--)
 			{
 				const u32 span = next();
-				for (s32 x = lo16s(span); x < hi16s(span); x++)
-					plot(x, y, m_regs[DP_SRC_FRGD_CLR / 4], false, -1);
+				m_dst_x = lo16s(span);
+				m_dst_y = lo16s(line);
+				m_dst_width = std::clamp<s32>(hi16s(span) - m_dst_x, 0, 0x3fff);
+				m_dst_height = (line >> 16) & 0x3fff;
+				gui_trigger_rect();
 			}
 		}
 		break;
 	}
 
 	case 0x1e:  // SET_SCISSORS: (top << 16) | left, then the inclusive bottom-right corner
-		reg_w(SC_TOP_LEFT, next(), ~0U);
-		reg_w(SC_BOTTOM_RIGHT, next(), ~0U);
+		load_scissors();
 		break;
 
-	case 0x1f:  // one dword (1) closing each NT driver batch, apparently a marker
+	case 0x1f:  // SET_MODE_24BPP
+		m_cce_24bpp = next() != 0;
+		break;
+
 	case 0x31:  // one dword (0, 0x40, 0x100 or 0x400) around flushes and DVD motion compensation
 		LOGCCE("packet3 %02x (%08x) ignored\n", opcode, count ? data[0] : 0);
 		break;
@@ -4208,7 +4556,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		// then an 11-dword scaler block.  Mac OS 9 presents RAVE frames rendered at
 		// a lower resolution with CNTL_SCALING.
 		if (cntl && count)
-			load_header(true, BIT(data[0], 12, 2) != 3);
+			load_header(BIT(data[0], 12, 2) != 3);
 		if ((opcode & 0x7f) == 0x17)
 		{
 			reg_w(CLR_CMP_CNTL, next(), ~0U);
@@ -4223,11 +4571,6 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		scale_block(data + idx);
 		break;
 	}
-
-	case 0x19:  // NEXT_CHAR: (y << 16) | x, a control dword, then glyph bitmaps
-	case 0x28:  // vertex buffer draw built by the Windows D3D driver
-		LOGUNIMPL("packet3 %02x (%u dwords) not supported:%s\n", opcode, count, dump_dwords(data, count).c_str());
-		break;
 
 	case 0x20:  // 3D_SAVE_CONTEXT
 	case 0x21:  // 3D_PLAY_CONTEXT
@@ -4267,13 +4610,13 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 		break;
 	}
 
-	case 0x2c:  // LOAD_PALETTE: texture palette entries (first dword taken as the start index)
-	{
-		const u32 start = next() & 0xff;
-		for (u32 i = 0; idx < count && i < 256; i++)
-			m_tex_palette[(start + i) & 0xff] = next();
+	case 0x2c:  // LOAD_PALETTE: the source datatype, then ARGB8888 entries from entry 0, kept as RGB565
+		reg_w(SCALE_3D_DATATYPE, next(), ~0U);
+		reg_w(MISC_3D_STATE_CNTL_REG, 0x100, ~0U);
+		reg_w(TEX_PALETTE_WR_INDEX, 0x1000, ~0U);
+		while (idx < count)
+			reg_w(TEX_PALETTE_WR, next(), ~0U);
 		break;
-	}
 
 	case 0x2e:  // NEXT_VERTEX_BUNDLE
 		LOGUNIMPL("NEXT_VERTEX_BUNDLE not supported\n");

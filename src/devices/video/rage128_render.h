@@ -252,6 +252,7 @@ struct vram_ranges
 struct scale_job
 {
 	bool replicate, blend, raw, fast, direct16, compare;
+	bool compare_pair;      // pixels are compared by the other pixel of their aligned pair
 	u32 wmask;
 	int src_fmt, sf, df, dtype, bpp;
 	u32 src_base, src_pitch;

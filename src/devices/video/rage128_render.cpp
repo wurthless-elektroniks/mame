@@ -1049,9 +1049,50 @@ void renderer::scale_rows(const scale_job &j, int first, int last)
 			const u32 addr = j.src_base + u32(y) * j.src_pitch * 2 + u32(x) * 2;
 			return decode_texel(j.src_fmt, 0, get_u16le(&m_vram[addr & m_vram_mask & ~1U]), m_tex_palette);
 		}
+		if (j.src_fmt == 1)
+		{
+			// 4 bpp: a byte a texel, unlike textures
+			const u32 addr = j.src_base + u32(y) * j.src_pitch + u32(x);
+			return decode_texel(1, 0, ((addr < AGP_WINDOW_BASE) ? m_vram[addr & m_vram_mask] : system_read8(addr)) & 0xf, m_tex_palette);
+		}
 		return read_texel(j.src_base, j.src_pitch, x, y, j.src_fmt, 0);
 	};
-	auto put = [this, &j] (int x, int y, u32 color) {
+
+	// alpha comes out as all ones, unless it takes part in blending
+	const u32 raw_alpha = (j.dtype == 3) ? 0x8000 : (j.dtype == 6) ? 0xff00'0000 : (j.dtype == 15) ? 0xf000 : 0;
+
+	// a texel in the destination's format, without blending; u and v are its position
+	// from sx0, sy0 in 1/65536 texels
+	auto converted = [this, &j, &fetch, raw_alpha] (u32 u, u32 v) -> u32 {
+		const int sx = j.sx0 + int(u >> 16), sy = j.sy0 + int(v >> 16);
+		if (j.raw)
+			return read_pixel(j.src_base, j.src_pitch * j.bpp, j.bpp, sx, sy) | raw_alpha;
+		u32 texel;
+		if (j.replicate)
+			texel = fetch(sx, sy);
+		else
+			texel = rgbaint_t::bilinear_filter(fetch(sx, sy), fetch(sx + 1, sy), fetch(sx, sy + 1), fetch(sx + 1, sy + 1), u8(u >> 8), u8(v >> 8));
+		return pack_color(j.dtype, float((texel >> 16) & 0xff), float((texel >> 8) & 0xff), float(texel & 0xff), 255.0f);
+	};
+
+	// The colour a pixel is compared by, see scale_block().  Left of the rectangle, the
+	// row before supplies the pair's other pixel; to the right of it, its last pair.
+	auto compared = [&j, &converted] (int col, int row, u32 color) -> u32 {
+		int c = ((j.dst_x + col) ^ 1) - j.dst_x, r = row;
+		if (c < 0)
+		{
+			c = j.w - 1 - (((j.dst_x + j.w - 1) ^ j.dst_x ^ 1) & 1);
+			r--;
+		}
+		else if (c >= j.w)
+			c -= 2;
+		if ((c < 0) || (r < 0))
+			return color;
+		return converted(j.x_phase + u32(c) * j.x_inc, j.y_phase + u32(r) * j.y_inc);
+	};
+
+	auto put = [this, &j, &compared] (int col, int row, u32 color) {
+		const int x = j.dst_x + col, y = j.dst_y + row;
 		if (!j.fast)
 		{
 			m_client.render_plot(x, y, color);
@@ -1060,7 +1101,7 @@ void renderer::scale_rows(const scale_job &j, int first, int last)
 		if (j.compare || (j.wmask != ~0U))
 		{
 			const u32 dst = read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile);
-			const u32 keep = j.compare ? m_client.render_compare(color, dst) : ~0U;
+			const u32 keep = j.compare ? m_client.render_compare(j.compare_pair ? compared(col, row, color) : color, dst) : ~0U;
 			if (!keep)
 				return;
 			color = (color & j.wmask & keep) | (dst & ~(j.wmask & keep));
@@ -1086,14 +1127,14 @@ void renderer::scale_rows(const scale_job &j, int first, int last)
 		u32 h_acc = j.x_phase + u32(col0) * j.x_inc;
 		for (int col = col0; col <= col1; col++, h_acc += j.x_inc)
 		{
-			const int x = j.dst_x + col;
-			const int sx = j.sx0 + int(h_acc >> 16);
-			if (j.raw)
+			if (!j.blend)
 			{
-				put(x, y, read_pixel(j.src_base, j.src_pitch * j.bpp, j.bpp, sx, sy));
+				put(col, row, converted(h_acc, v_acc));
 				continue;
 			}
 
+			const int x = j.dst_x + col;
+			const int sx = j.sx0 + int(h_acc >> 16);
 			u32 texel;
 			if (j.replicate)
 				texel = fetch(sx, sy);
@@ -1101,7 +1142,7 @@ void renderer::scale_rows(const scale_job &j, int first, int last)
 				texel = rgbaint_t::bilinear_filter(fetch(sx, sy), fetch(sx + 1, sy), fetch(sx, sy + 1), fetch(sx + 1, sy + 1), u8(h_acc >> 8), u8(v_acc >> 8));
 
 			float r = float((texel >> 16) & 0xff), g = float((texel >> 8) & 0xff), bl = float(texel & 0xff), a = float(texel >> 24);
-			if (j.blend && (j.fast || m_client.render_clip_test(x, y)))
+			if (j.fast || m_client.render_clip_test(x, y))
 			{
 				float dr, dg, db, da;
 				unpack_color(j.dtype, read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile), dr, dg, db, da);
@@ -1116,7 +1157,7 @@ void renderer::scale_rows(const scale_job &j, int first, int last)
 				}
 				r = out[0]; g = out[1]; bl = out[2]; a = out[3];
 			}
-			put(x, y, pack_color(j.dtype, r, g, bl, a));
+			put(col, row, pack_color(j.dtype, r, g, bl, a));
 		}
 	}
 }

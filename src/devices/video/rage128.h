@@ -190,6 +190,20 @@ private:
 		u32 bus;
 	};
 
+	// a host write held behind a WAIT_UNTIL
+	struct held_write
+	{
+		u32 reg, data, mem_mask;
+		u32 ib_addr;            // PM4_IW_INDOFF at the time, for PM4_IW_INDSIZE
+	};
+
+	// an indirect buffer in progress, and the packet that fired it
+	struct ib_state
+	{
+		u32 addr, left;
+		u32 header, remaining, count;
+	};
+
 	// bus master clients, which BM_CHUNK_0_VAL can route through the PCI GART separately
 	enum bm_client
 	{
@@ -201,6 +215,7 @@ private:
 	static constexpr u32 MMIO_SIZE = 0x2000;       // register file
 	static constexpr u32 REG_BAR_SIZE = 0x4000;    // BAR2: the register file twice
 	static constexpr u32 PACKET_MAX = 0x4000;
+	static constexpr u32 HELD_MAX = 512;           // more than the FIFOs hold together
 	static constexpr u32 I2C_FIFO_SIZE = 16;
 	static constexpr u32 GART_CACHE_SIZE = 64;
 
@@ -226,6 +241,7 @@ private:
 
 	// display
 	u32 m_crtc_offset_latched;
+	bool m_flip_pending;        // CRTC_OFFSET was written and isn't in m_crtc_offset_latched yet
 	u32 m_frame_count;
 	u32 m_int_status;
 	bool m_crtc_vblank_save;
@@ -234,6 +250,9 @@ private:
 	s32 m_cfg_htotal, m_cfg_vtotal, m_cfg_hdisp, m_cfg_vdisp;  // last screen configuration, rebuilt after loading
 	u32 m_cfg_pclk;
 	emu_timer *m_vline_timer;
+	emu_timer *m_flip_timer;
+	bool m_trig_inside;         // the raster is in the CRTC_GUI_TRIG_VLINE window
+	emu_timer *m_trig_timer;
 
 	// cursor
 	u32 m_cursor_offset;
@@ -261,12 +280,20 @@ private:
 
 	// CCE / PM4
 	u32 m_pm4_microcode[256][2];
-	u32 m_pm4_ucode_addr, m_pm4_ucode_raddr;
+	u32 m_pm4_ucode_addr;
+	u32 m_pm4_ucode_high;       // the last DATAH write, stored by the next DATAL one
+	u32 m_pm4_ucode_read[2];    // the word read ahead
 	u32 m_packet[PACKET_MAX];
 	u32 m_packet_count;
 	u32 m_packet_header;
 	u32 m_packet_remaining;
-	int m_cce_depth;            // recursion guard, always 0 between accesses
+	bool m_cce_24bpp;           // SET_MODE_24BPP: X in packet scissors counts 3-byte pixels
+	bool m_cce_running;         // in cce_run(), always false between accesses
+	bool m_stalled;             // a WAIT_UNTIL holds up the command stream
+	held_write m_held[HELD_MAX];
+	u32 m_held_head, m_held_count;
+	ib_state m_ib[3];
+	u32 m_ib_level;
 	u32 m_tex_palette[256];
 	u8 m_tex_pal_index;         // TEX_PALETTE_WR_INDEX, advanced by TEX_PALETTE_WR
 	gart_entry m_gart_cache[GART_CACHE_SIZE];
@@ -283,6 +310,8 @@ private:
 	void mmio_w(offs_t offset, u32 data, u32 mem_mask = ~0);
 	u32 host_reg_r(u32 reg, u32 mem_mask);
 	void host_reg_w(u32 reg, u32 data, u32 mem_mask);
+	void engine_w(u32 reg, u32 data, u32 mem_mask);
+	static bool pm4_fifo_window(u32 reg);
 	u32 reg_r(u32 reg, u32 mem_mask);
 	void reg_w(u32 reg, u32 data, u32 mem_mask);
 	u32 config_mirror_r(u32 reg);
@@ -310,6 +339,11 @@ private:
 	void vblank_w(int state);
 	TIMER_CALLBACK_MEMBER(vline_tick);
 	void arm_vline_timer();
+	void update_flip();
+	void finish_flip();
+	void trig_lines(int &enter, int &leave) const;
+	void arm_trig_timer();
+	TIMER_CALLBACK_MEMBER(raster_tick);
 	bool display_enabled() const;
 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 	void draw_native(bitmap_rgb32 &bitmap, const rectangle &cliprect);
@@ -355,11 +389,17 @@ private:
 	// CCE
 	void cce_write(u32 data);
 	void cce_packet3(u8 opcode, const u32 *data, u32 count);
-	void cce_run_ring();
-	void cce_run_indirect(u32 addr, u32 dwords);
+	void cce_run(u32 edges = 0);
+	void cce_start_indirect(u32 addr, u32 dwords);
+	bool wait_done(u32 edges) const;
+	u32 cce_waiting() const;
+	bool cce_ring_enabled() const;
+	bool cce_freerun() const;
+	u32 stalled_status(u32 free) const;
 	bool cce_pio_mode() const;
 	bool cce_bm_mode() const;
 	u32 pm4_fifo_depth() const;
+	u32 pm4_fifo_free() const;
 	u32 card_read32(u32 addr, bm_client client = BM_DATA);
 	void card_write32(u32 addr, u32 data, bm_client client = BM_DATA);
 	bool card_to_bus(u32 addr, u32 &bus, bm_client client);

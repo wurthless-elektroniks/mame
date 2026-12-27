@@ -129,7 +129,7 @@ enum : u32
 
 	PM4_FIFO_DATA_EVEN      = 0x1000,       // start of the PIO FIFO window, see reg_w
 	PM4_FIFO_DATA_ODD       = 0x1004,
-	PM4_FIFO_WINDOW_END     = 0x1200,
+	PM4_FIFO_WINDOW_END     = 0x1300,
 
 	DST_OFFSET              = 0x1404,
 	DST_PITCH               = 0x1408,
@@ -283,6 +283,17 @@ enum : int
 inline constexpr u32 INT_CRTC_VBLANK = 1U << 0;
 inline constexpr u32 INT_CRTC_VLINE  = 1U << 1;
 inline constexpr u32 INT_CRTC_VSYNC  = 1U << 2;
+
+// CRTC_OFFSET
+inline constexpr u32 CRTC_OFFSET_PENDING = 1U << 30;     // reads set until the flip is done
+inline constexpr u32 CRTC_OFFSET_LOCK    = 1U << 31;
+
+// WAIT_UNTIL
+inline constexpr u32 WAIT_CRTC_OFFSET   = 1U << 0;
+inline constexpr u32 WAIT_RE_CRTC_VLINE = 1U << 1;
+inline constexpr u32 WAIT_FE_CRTC_VLINE = 1U << 2;
+inline constexpr u32 WAIT_CRTC_VLINE    = 1U << 3;
+inline constexpr u32 WAIT_CMDFIFO       = 1U << 10;
 
 // DP_GUI_MASTER_CNTL
 inline constexpr u32 GMC_SRC_PITCH_OFFSET_CNTL = 1U << 0;
