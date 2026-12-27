@@ -165,6 +165,10 @@
 #include "rage128_regs.h"
 #include "rage128_render.h"
 
+#ifdef RAGE128_CAPTURE
+#include "rage128_capture.h"
+#endif
+
 #include "corefloat.h"
 #include "multibyte.h"
 
@@ -465,6 +469,9 @@ ati_rage128_device::ati_rage128_device(const machine_config &mconfig, device_typ
 	, write_irq(*this)
 	, m_chip_flags(chip.flags)
 	, m_vram_size(chip.vram_size)
+#ifdef RAGE128_CAPTURE
+	, m_capture_switch(*this, "CAPTURE")
+#endif
 {
 	// all variants report revision 0 for now; see the TODO about revisions
 	set_ids(0x1002'0000 | chip.device_id, 0x00, 0x03'0000, subsystem);
@@ -673,6 +680,10 @@ void ati_rage128_device::device_pre_save()
 
 void ati_rage128_device::device_stop()
 {
+#ifdef RAGE128_CAPTURE
+	if (m_capture)
+		capture_end("machine stopped", false);
+#endif
 	m_renderer.reset();
 	pci_device::device_stop();
 }
@@ -937,6 +948,10 @@ void ati_rage128_device::aperture_w(u32 byte_addr, u32 data, u32 mem_mask, bool 
 	u32 v = get_u32le(&m_vram[addr]);
 	COMBINE_DATA(&v);
 	put_u32le(&m_vram[addr], v);
+#ifdef RAGE128_CAPTURE
+	if (m_capture)
+		m_capture->vram(addr, mem_mask, data);
+#endif
 }
 
 // A CPU access inside an enabled SURFACEn window (lower bound inclusive, upper
@@ -1032,6 +1047,9 @@ void ati_rage128_device::engine_w(u32 reg, u32 data, u32 mem_mask)
 	}
 	else
 	{
+#ifdef RAGE128_CAPTURE
+		capture_host_write(target, data, mem_mask);
+#endif
 		reg_w(reg, data, mem_mask);
 		if (m_stalled)
 			cce_run();
@@ -1400,7 +1418,12 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 
 	case CRTC_OFFSET:
 		if ((val ^ m_regs[reg / 4]) & 0x07ff'ffff)
+		{
 			m_renderer->frames().flips++;
+#ifdef RAGE128_CAPTURE
+			capture_shown();
+#endif
+		}
 		m_regs[reg / 4] = val & ~CRTC_OFFSET_PENDING;
 		m_flip_pending = true;      // even if it's the offset already in use
 		update_flip();
@@ -1958,6 +1981,9 @@ void ati_rage128_device::vblank_w(int state)
 
 	m_int_status |= INT_CRTC_VBLANK | INT_CRTC_VSYNC;
 	update_irq();
+#ifdef RAGE128_CAPTURE
+	capture_vblank();
+#endif
 }
 
 void ati_rage128_device::arm_vline_timer()
@@ -3043,6 +3069,11 @@ void ati_rage128_device::gui_trigger_rect()
 		// PRESENT_QUEUE) with each band copying the rows of its own stripes.  The
 		// colour compare reads registers, so a copy using it isn't queued.
 		const bool present = to_screen && m_renderer->drew_into(src_lo, src_hi);
+#ifdef RAGE128_CAPTURE
+		// smaller copies too, for 3D in a window
+		if (m_renderer->drew_into(src_lo, src_hi) && !m_renderer->drew_into(dst_lo, dst_hi))
+			capture_shown();
+#endif
 		copy_job job;
 		const bool queue = PRESENT_QUEUE && !DEBUG_NO_QUEUED_2D && present && (src_dtype == 3) &&
 				((src_hi <= dst_lo) || (dst_hi <= src_lo)) && (u64(m_sc_right + 1) * u64(bpp) <= dst_pitch_bytes()) &&
@@ -3744,6 +3775,10 @@ void ati_rage128_device::scale_block(const u32 *b)
 		return;
 	m_host.active = false;
 	m_host.npend = 0;
+#ifdef RAGE128_CAPTURE
+	if (m_renderer->drew_into(j.src_base, j.src_base + j.src_pitch) && !m_renderer->drew_into(m_dst_offset, m_dst_offset + 1))
+		capture_shown();
+#endif
 
 	// a source in the destination's own format is copied without conversion
 	j.raw = j.replicate && !j.blend && (j.src_fmt == j.dtype) && (TEXEL_BITS[j.src_fmt] == j.bpp * 8);
@@ -3991,6 +4026,10 @@ void ati_rage128_device::card_write32(u32 addr, u32 data, bm_client client)
 		const u32 vaddr = addr & m_vram_mask & ~3;
 		m_renderer->wait_for_vram_write(vaddr);
 		put_u32le(&m_vram[vaddr], data);
+#ifdef RAGE128_CAPTURE
+		if (m_capture)
+			m_capture->vram(vaddr, ~0U, data);
+#endif
 		return;
 	}
 
@@ -4036,11 +4075,19 @@ void ati_rage128_device::cce_write(u32 data)
 		const u32 base = (m_packet_header & 0x7ff) << 2;
 		const u32 reg = BIT(m_packet_header, 15) ? base : (base + index * 4);
 		LOGPACKET("  %04x = %08x\n", reg, data);
+#ifdef RAGE128_CAPTURE
+		if (m_capture)
+			m_capture->creg(reg, data);
+#endif
 		reg_w(reg, data, ~0U);
 		break;
 	}
 
 	case 1:
+#ifdef RAGE128_CAPTURE
+		if (m_capture)
+			m_capture->creg(index ? (((m_packet_header >> 11) & 0x7ff) << 2) : ((m_packet_header & 0x7ff) << 2), data);
+#endif
 		reg_w(index ? (((m_packet_header >> 11) & 0x7ff) << 2) : ((m_packet_header & 0x7ff) << 2), data, ~0U);
 		break;
 
@@ -4167,7 +4214,12 @@ void ati_rage128_device::cce_run(u32 edges)
 			if (w.reg == PM4_IW_INDSIZE)
 				cce_start_indirect(w.ib_addr, w.data & 0x007f'ffff);
 			else
+			{
+#ifdef RAGE128_CAPTURE
+				capture_host_write(w.reg, w.data, w.mem_mask);
+#endif
 				reg_w(w.reg, w.data, w.mem_mask);
+			}
 		}
 		else if (ring && guard && ((m_regs[PM4_BUFFER_DL_RPTR / 4] ^ m_regs[PM4_BUFFER_DL_WPTR / 4]) & (size - 1)))
 		{
@@ -4213,6 +4265,11 @@ void ati_rage128_device::cce_start_indirect(u32 addr, u32 dwords)
 
 void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 {
+#ifdef RAGE128_CAPTURE
+	if (m_capture && (opcode != 0x23) && (opcode != 0x25))      // draws: render_prim()
+		m_capture->packet(m_packet_header, data, count);
+#endif
+
 	// 0x28 has a handler only in Windows XP's microcode: BITBLT with a header, whether
 	// or not bit 7 is set.  Words 4-12 of the microcode are the handlers' addresses,
 	// a byte each from 0x10 (NOP) on.
@@ -4770,6 +4827,10 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	gart_flush();
 	m_renderer->setup_raster_state();
 	const raster_state &rs = m_renderer->state();
+#ifdef RAGE128_CAPTURE
+	if (m_capture)
+		capture_draw(vc_format, vc_cntl, inline_data, inline_count, vb_addr, indices, index_count);
+#endif
 
 	m_verts.clear();
 	for (u32 i = 0; i < num; i++)
@@ -4875,3 +4936,151 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	// keep the render threads busy while the CPU builds the next batch
 	m_renderer->kick_full_batch();
 }
+
+#ifdef RAGE128_CAPTURE
+
+/***************************************************************************
+    3D capture, see rage128_capture.h
+***************************************************************************/
+
+void ati_rage128_device::capture_vblank()
+{
+	const bool wanted = m_capture_switch.found() && BIT(m_capture_switch->read(), 0);
+	if (m_capture)
+	{
+		m_capture->frame(++m_capture_frame, u32((machine().time() - m_capture_start).as_double() * 1'000'000));
+		if (!wanted)
+			capture_end("switched off", false);
+		else if (m_capture->full())
+			capture_end("size limit", false);
+	}
+	else if (!wanted)
+	{
+		m_capture_wanted = false;
+	}
+	else if (!m_capture_wanted && !m_host.active)       // not halfway through a host data transfer
+	{
+		m_capture_wanted = true;
+		m_capture = std::make_unique<capture>();
+		capture_begin(false);
+		machine().popmessage("3D capture: waiting for a whole picture");
+	}
+}
+
+void ati_rage128_device::capture_begin(bool shown)
+{
+	m_renderer->wait_for_render();
+	const std::vector<u32> last = m_capture->restart(shown);
+	m_capture_frame = 0;
+	m_capture_start = machine().time();
+	capture_state(0);
+	m_capture->again(last);
+}
+
+// The program is about to show what 3D has drawn: a picture ends here, and the next one starts with the copy
+void ati_rage128_device::capture_shown()
+{
+	if (!m_capture)
+		return;
+	if (m_capture->complete())
+	{
+		m_capture->drop_last();         // the copy itself
+		capture_end("a whole picture", true);
+	}
+	else
+		capture_begin(true);
+}
+
+void ati_rage128_device::capture_state(u32 offset)
+{
+	m_renderer->wait_for_render();
+
+	// the register file, with what the 2D engine keeps elsewhere
+	static constexpr u32 ENGINE[] = {
+			DST_OFFSET, DST_PITCH, SRC_OFFSET, SRC_PITCH, DST_X, DST_Y, SRC_X, SRC_Y, DST_WIDTH, DST_HEIGHT,
+			SC_LEFT, SC_RIGHT, SC_TOP, SC_BOTTOM, SRC_SC_RIGHT, SRC_SC_BOTTOM,
+			DP_GUI_MASTER_CNTL, DP_CNTL, DP_DATATYPE, DP_MIX, TEX_PALETTE_WR_INDEX };
+	std::vector<u32> regs(std::begin(m_regs), std::end(m_regs));
+	for (u32 const reg : ENGINE)
+		regs[reg / 4] = reg_r(reg, ~0U);
+	const u32 misc[4] = { m_dst_tile ? 1U : 0U, m_src_tile ? 1U : 0U, m_cce_24bpp ? 1U : 0U, m_crtc_offset_latched };
+
+	m_capture->block(offset + capture::REGS, regs.data(), u32(regs.size()));
+	m_capture->block(offset + capture::TEX_PALETTE, m_tex_palette, std::size(m_tex_palette));
+	m_capture->block(offset + capture::MISC, misc, std::size(misc));
+	m_capture->image(offset + capture::IMAGE, m_vram, m_vram_size);
+}
+
+void ati_rage128_device::capture_end(const char *reason, bool whole)
+{
+	capture_state(capture::AT_END);
+	const u32 draws = m_capture->draws(), size = m_capture->megabytes();
+	const std::string path = m_capture->write(machine(), main_id, m_vram_size, whole);
+	m_capture.reset();
+	if (path.empty())
+	{
+		machine().popmessage("3D capture: can't write the file");
+		return;
+	}
+	osd_printf_info("3D capture: %s, %u draws, %u MB: %s\n", reason, draws, size, path);
+	machine().popmessage("3D capture: %s, %u draws", reason, draws);
+}
+
+// A register write from the host, but for packets, which are recorded once they're complete, and VRAM
+// through MM_DATA, which aperture_w() records
+void ati_rage128_device::capture_host_write(u32 reg, u32 data, u32 mem_mask)
+{
+	if (m_capture && !pm4_fifo_window(reg) && (reg != MM_DATA) && (reg != MM_INDEX))
+		m_capture->reg(reg, mem_mask, data);
+}
+
+// A draw with its vertices fetched, after any textures it takes from system memory
+void ati_rage128_device::capture_draw(u32 vc_format, u32 vc_cntl, const u32 *inline_data, u32 inline_count, u32 vb_addr, const u32 *indices, u32 index_count)
+{
+	for (const texunit &unit : m_renderer->state().tex)
+	{
+		if (!unit.enabled)
+			continue;
+		const bool mipmapped = !unit.mip_disable && (unit.min_filter >= 2);
+		for (int slot = mipmapped ? 0 : unit.top; slot <= unit.top; slot++)
+		{
+			const u32 base = unit.offset[slot] & TEX_OFFSET_MASK;
+			if (base < AGP_WINDOW_BASE)
+				continue;
+			const int shift = unit.top - slot;
+			const u32 texels = (1U << std::max(unit.width_l2 - shift, 0)) << std::max(unit.height_l2 - shift, 0);
+			std::vector<u32> data((texels * TEXEL_BITS[unit.fmt] + 31) / 32);
+			for (size_t i = 0; i < data.size(); i++)
+				data[i] = card_read32(base + u32(i) * 4);
+			m_capture->texture(base, std::move(data));
+		}
+	}
+
+	const int walk = BIT(vc_cntl, 4, 2);
+	const u32 size = vertex_dwords(vc_format);
+	std::vector<u32> payload{ vc_format, 0 };
+	u32 count = 0;
+	for ( ; count < (vc_cntl >> 16); count++)
+	{
+		if (walk == 3)
+		{
+			if ((count + 1) * size > inline_count)
+				break;
+			payload.insert(payload.end(), inline_data + count * size, inline_data + (count + 1) * size);
+			continue;
+		}
+		u32 index = count;
+		if (walk == 1)
+		{
+			if (!indices || (count >= index_count))
+				break;
+			index = (indices[count >> 1] >> ((count & 1) * 16)) & 0xffff;
+		}
+		for (u32 i = 0; i < size; i++)
+			payload.push_back(card_read32(vb_addr + (index * size + i) * 4));
+	}
+	payload[1] = (count << 16) | (3 << 4) | (vc_cntl & 0xf);
+	m_capture->draw(walk != 3, payload);
+}
+
+#endif // RAGE128_CAPTURE

@@ -71,6 +71,13 @@ static INPUT_PORTS_START( rage128 )
 	PORT_CONFSETTING(    0x03, "Apple Studio Display 15\" LCD (1999, up to 1024x768)" )
 	PORT_CONFSETTING(    0x04, "Apple Studio Display 17\" CRT (1999, up to 1600x1200)" )
 	PORT_CONFSETTING(    0x05, "Apple Studio Display 21\" CRT (1999, up to 1600x1200)" )
+#ifdef RAGE128_CAPTURE
+	// the next whole picture, into the snapshot folder
+	PORT_START("CAPTURE")
+	PORT_CONFNAME( 0x01, 0x00, "3D capture" )
+	PORT_CONFSETTING(    0x00, DEF_STR(Off) )
+	PORT_CONFSETTING(    0x01, DEF_STR(On) )
+#endif
 INPUT_PORTS_END
 
 

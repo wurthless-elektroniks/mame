@@ -13,8 +13,14 @@
 #include <memory>
 #include <vector>
 
+// uncomment for the "3D capture" configuration switch, see rage128_capture.h
+//#define RAGE128_CAPTURE
+
 namespace rage128 {
 
+#ifdef RAGE128_CAPTURE
+class capture;
+#endif
 class renderer;
 struct copy_job;
 struct fill_job;
@@ -304,6 +310,22 @@ private:
 	u32 m_present_frame;        // the vblank count at the last present (see PRESENT_CAP)
 
 	bool m_surf_on;             // a SURFACEn window is enabled
+
+#ifdef RAGE128_CAPTURE
+	optional_ioport m_capture_switch;
+	std::unique_ptr<rage128::capture> m_capture;
+	bool m_capture_wanted = true;       // a switch left on from the last session isn't a request
+	u32 m_capture_frame = 0;
+	attotime m_capture_start;
+
+	void capture_vblank();
+	void capture_begin(bool shown);
+	void capture_shown();
+	void capture_state(u32 offset);
+	void capture_end(const char *reason, bool whole);
+	void capture_host_write(u32 reg, u32 data, u32 mem_mask);
+	void capture_draw(u32 vc_format, u32 vc_cntl, const u32 *inline_data, u32 inline_count, u32 vb_addr, const u32 *indices, u32 index_count);
+#endif
 
 	// register access
 	u32 mmio_r(offs_t offset, u32 mem_mask = ~0);
