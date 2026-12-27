@@ -10,10 +10,11 @@
     a row.  The block does what shade_pixel does, in the same order and
     with the same arithmetic, so the result is identical byte for byte;
     the texture sampler is called through a helper.  Lines, points, the
-    probe build and states the generator refuses stay on the C++ path.
+    probe build, raster operations other than a copy and states the
+    generator refuses stay on the C++ path.
 
     Regions: VRAM (masked by m_vram_mask), STATE (the raster_state, constant
-    offsets only), TRI (the triangle's planes) and STIPPLE (the stipple rows).
+    offsets only) and TRI (the triangle's planes).
 
 ***************************************************************************/
 
@@ -52,9 +53,9 @@ constexpr bool PUML_TEXTURE = RAGE128_PUML_TEXTURE;
 constexpr u32 PUML_VERIFY_LOG_LIMIT = 32;
 
 // CALL parameter for the texture helper: register numbers ride along
-constexpr u64 tex_param(int unit, bool lod, bool key, int sreg, int treg, int rreg, int out, int nearest)
+constexpr u64 tex_param(int unit, bool lod, bool key, int sreg, int treg, int nreg, int qreg, int out, int nearest)
 {
-	return u64(unit) | (u64(lod) << 1) | (u64(key) << 2) | (u64(sreg) << 8) | (u64(treg) << 13) | (u64(rreg) << 18) | (u64(out) << 23) | (u64(nearest) << 28);
+	return u64(unit) | (u64(lod) << 1) | (u64(key) << 2) | (u64(sreg) << 8) | (u64(treg) << 13) | (u64(nreg) << 18) | (u64(out) << 23) | (u64(nearest) << 28) | (u64(qreg) << 33);
 }
 
 } // anonymous namespace
@@ -90,7 +91,7 @@ std::string renderer::puml_key(const raster_state &rs) const
 {
 	std::string key;
 	auto put = [&key] (u32 v) { key.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
-	put(u32(rs.textured) | (u32(rs.perspective) << 1) | (u32(rs.stipple) << 2) | (u32(rs.z_test) << 3) | (u32(rs.z_write) << 4)
+	put(u32(rs.textured) | (u32(rs.perspective) << 1) | (u32(rs.z_test) << 3) | (u32(rs.z_write) << 4)
 			| (u32(rs.stencil) << 5) | (u32(rs.z_tiled && tile_pitch_ok(rs.z_pitch)) << 6) | (u32(rs.specular) << 7) | (u32(rs.fog) << 8)
 			| (u32(rs.alpha_test) << 9) | (u32(rs.chroma_key) << 10) | (u32(rs.alpha_mask) << 11) | (u32(rs.blend) << 12)
 			| (u32(rs.blend_subtract) << 13) | (u32(rs.dst_tiled && tile_pitch_ok(rs.dst_pitch)) << 14) | (u32(rs.write_mask != ~0U) << 15));
@@ -111,27 +112,21 @@ std::string renderer::puml_key(const raster_state &rs) const
 	return key;
 }
 
-// texture helper: param from tex_param; reads s, t and rho^2, writes the texel and the nearest texel
+// texture helper: param from tex_param; reads s, t and what texture_lod() takes, writes the texel and the nearest texel
 void renderer::puml_texture(const puml::ctx &c, puml::frame &f, u64 param)
 {
 	renderer &dev = *reinterpret_cast<renderer *>(c.user);
 	const raster_state &rs = *reinterpret_cast<const raster_state *>(c.base[RGN_STATE]);
-	float lod = 0.0f;
-	if (BIT(param, 1))
-	{
-		const float rho2 = f.fs(BIT(param, 18, 5));
-		lod = ((rho2 > 0.0f) && std::isfinite(rho2)) ? (0.5f * std::log2(rho2)) : 0.0f;
-	}
+	const int lod = BIT(param, 1) ? texture_lod(rs, f.fs(BIT(param, 18, 5)), f.fs(BIT(param, 33, 5))) : -1;
 	u32 nearest = 0;
-	const u32 texel = dev.sample_texture(rs.tex[BIT(param, 0)], rs.palette, f.fs(BIT(param, 8, 5)), f.fs(BIT(param, 13, 5)), lod, BIT(param, 2) ? &nearest : nullptr);
+	const u32 texel = dev.sample_texture(rs.tex[BIT(param, 0)], rs.palette, f.fs(BIT(param, 8, 5)), f.fs(BIT(param, 13, 5)), lod, rs.alpha_mask && !BIT(param, 0), BIT(param, 2) ? &nearest : nullptr);
 	f.i[BIT(param, 23, 5)] = texel;
 	f.i[BIT(param, 28, 5)] = nearest;
 }
 
 // sample_texture() for one 16-bit level read straight from VRAM, as
 // sample_level() does it: texel ends up with the filtered (or point) colour,
-// nearest (if not negative) with the point sample for the colour keys.  The
-// filter is CBILERP, which is rgbaint_t::bilinear_filter on every host.
+// nearest (if not negative) with the point sample for the colour keys.
 void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu, int s, int t, int texel, int nearest, int fzero, int fone)
 {
 	using puml::opnd;
@@ -153,6 +148,19 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 	const int border = g.alloc_i();
 	g.ld(border, RGN_STATE, -1, u32(unit_off + offsetof(texunit, border)), puml::SZ_U32);
 
+	// int(std::floor(x)) into i, and as a float into f, for |x| <= 2^24
+	auto floor_ = [&g, fone] (int fdst, int idst, int x) {
+		const regmark m2 = g.mark();
+		const int p = g.alloc_p(), t1 = g.alloc_i(), f1 = g.alloc_f();
+		g.ftoi(idst, x, puml::CV_S32);
+		g.itof(fdst, idst, puml::CV_S32);
+		g.fcmp(puml::C_GT, p, fdst, x);
+		g.alui(op::SUB, t1, idst, 1);
+		g.sel(idst, p, opnd::i(t1), opnd::i(idst));
+		g.fop(op::FSUB, f1, fdst, fone);
+		g.fsel(fdst, p, f1, fdst);
+		g.release(m2);
+	};
 	// u = tex_coord(s * w), v = tex_coord(t * h)
 	const int u = g.alloc_f(), v = g.alloc_f();
 	{
@@ -171,23 +179,31 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 			g.fcmp(puml::C_GT, p, out[c], lo);
 			g.fop(op::FMIN, mn, out[c], hi_);
 			g.fsel(out[c], p, mn, lo);
+			// tex_fold()
+			const int mode = c ? tu.t_mode : tu.s_mode;
+			if (mode == TEX_MIRROR)
+			{
+				const regmark m3 = g.mark();
+				const int n2 = g.alloc_f(), whole = g.alloc_f(), unused = g.alloc_i();
+				g.fop(op::FADD, n2, k, k);
+				g.fop(op::FDIV, mn, out[c], n2);
+				floor_(whole, unused, mn);
+				g.fop(op::FMUL, whole, whole, n2);
+				g.fop(op::FSUB, out[c], out[c], whole);
+				g.fop(op::FSUB, whole, n2, out[c]);
+				g.fop(op::FMIN, out[c], out[c], whole);
+				g.release(m3);
+			}
+			else if (mode == TEX_BORDER)
+			{
+				g.fldi(mn, RECIPROCAL_ONE);
+				g.fop(op::FMUL, mn, k, mn);
+				g.emit(op::FCLAMP, type::F32, opnd::f(out[c]), opnd::f(out[c]), opnd::f(fzero), opnd::f(mn));
+			}
 		}
 		g.release(m2);
 	}
 
-	// int(std::floor(x)) into i, and as a float into f, for |x| <= 2^24
-	auto floor_ = [&g, fone] (int fdst, int idst, int x) {
-		const regmark m2 = g.mark();
-		const int p = g.alloc_p(), t1 = g.alloc_i(), f1 = g.alloc_f();
-		g.ftoi(idst, x, puml::CV_S32);
-		g.itof(fdst, idst, puml::CV_S32);
-		g.fcmp(puml::C_GT, p, fdst, x);
-		g.alui(op::SUB, t1, idst, 1);
-		g.sel(idst, p, opnd::i(t1), opnd::i(idst));
-		g.fop(op::FSUB, f1, fdst, fone);
-		g.fsel(fdst, p, f1, fdst);
-		g.release(m2);
-	};
 	// tex_wrap(c, n, mode)
 	auto wrap = [&g] (int dst, int c, int n, int mode) {
 		const regmark m2 = g.mark();
@@ -199,14 +215,7 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 			g.alui(op::SUB, a, n, 1);
 			g.alu(op::AND, dst, c, opnd::i(a));
 			break;
-		case 1:     // TEX_MIRROR
-			g.alui(op::SHL, a, n, 1);
-			g.alui(op::SUB, a, a, 1);
-			g.alu(op::AND, b, c, opnd::i(a));
-			g.cmp(puml::C_LT, p, b, opnd::i(n));
-			g.alu(op::SUB, a, a, opnd::i(b));
-			g.sel(dst, p, opnd::i(b), opnd::i(a));
-			break;
+		case 1:     // TEX_MIRROR, folded already
 		case 2:     // TEX_CLAMP: std::clamp(c, 0, n - 1)
 			g.alui(op::SUB, a, n, 1);
 			g.alui(op::MAXS, b, c, 0);
@@ -226,7 +235,8 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 	};
 	// A texel's byte offset splits into a part from its line and a part from its
 	// column, for tiled surfaces too: 16 pitch (y / 16) + 64 (y % 16) plus
-	// 1024 (xb / 64) + xb % 64.  The line part includes the texture's base.
+	// 1024 (xb / 64) + xb % 64.  The line part includes the texture's base.  Their
+	// sum is then XORed in every other row of tiles.
 	auto row_part = [&g, tiled, pitch, vbase] (int dst, int y) {
 		const regmark m2 = g.mark();
 		const int a = g.alloc_i();
@@ -265,6 +275,14 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 		g.alu(op::OR, a, x, opnd::i(y));
 		g.cmp(puml::C_LT, pneg, a, opnd::imm(0));
 		g.alu(op::ADD, b, row, opnd::i(col));
+		if (tiled)
+		{
+			g.alui(op::SHR, d, y, 4);
+			g.alui(op::AND, d, d, 1);
+			g.ld(raw, RGN_TRI, -1, u32(offsetof(puml_tri, tex_swap) + 4 * unit), puml::SZ_U32);
+			g.alu(op::MUL, d, d, opnd::i(raw));
+			g.alu(op::XOR, b, b, opnd::i(d));
+		}
 		g.alui(op::AND, b, b, ~1U);
 		g.ld(raw, RGN_VRAM, b, 0, puml::SZ_U16);
 		// palNbit(raw >> shift) << out, ORed into d
@@ -333,35 +351,33 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 		const int wu = g.alloc_i(), wv = g.alloc_i();
 		const int c00 = g.alloc_i(), c01 = g.alloc_i(), c10 = g.alloc_i(), c11 = g.alloc_i();
 		{
-			// the four texels around (u - 0.5, v - 0.5) and the weights frac8(f) = u8(std::clamp(int(f * 256), 0, 255))
+			// the four texels around (u - 0.5, v - 0.5) and the weights in sixteenths
 			const regmark m3 = g.mark();
 			const int xa = g.alloc_i(), xb = g.alloc_i(), ya = g.alloc_i(), yb = g.alloc_i();
 			{
 				const regmark m4 = g.mark();
-				const int fu = g.alloc_f(), fv = g.alloc_f(), x0f = g.alloc_f(), y0f = g.alloc_f(), k = g.alloc_f();
+				const int f = g.alloc_f(), k = g.alloc_f(), whole = g.alloc_f();
 				const int x0 = g.alloc_i(), y0 = g.alloc_i();
 				g.fldi(k, 0.5f);
-				g.fop(op::FSUB, fu, u, k);
-				g.fop(op::FSUB, fv, v, k);
-				floor_(x0f, x0, fu);
-				floor_(y0f, y0, fv);
+				g.fop(op::FSUB, f, u, k);
+				g.fldi(k, 16.0f);
+				g.fop(op::FMUL, f, f, k);
+				floor_(whole, x0, f);
+				g.fldi(k, 0.5f);
+				g.fop(op::FSUB, f, v, k);
+				g.fldi(k, 16.0f);
+				g.fop(op::FMUL, f, f, k);
+				floor_(whole, y0, f);
+				g.alui(op::AND, wu, x0, 15);
+				g.alui(op::AND, wv, y0, 15);
+				g.alui(op::SAR, x0, x0, 4);
+				g.alui(op::SAR, y0, y0, 4);
 				wrap(xa, x0, wi, tu.s_mode);
 				g.alui(op::ADD, xb, x0, 1);
 				wrap(xb, xb, wi, tu.s_mode);
 				wrap(ya, y0, hi, tu.t_mode);
 				g.alui(op::ADD, yb, y0, 1);
 				wrap(yb, yb, hi, tu.t_mode);
-				g.fldi(k, 256.0f);
-				g.fop(op::FSUB, fu, fu, x0f);
-				g.fop(op::FMUL, fu, fu, k);
-				g.ftoi(wu, fu, puml::CV_S32);
-				g.alui(op::MAXS, wu, wu, 0);
-				g.alui(op::MINS, wu, wu, 255);
-				g.fop(op::FSUB, fv, fv, y0f);
-				g.fop(op::FMUL, fv, fv, k);
-				g.ftoi(wv, fv, puml::CV_S32);
-				g.alui(op::MAXS, wv, wv, 0);
-				g.alui(op::MINS, wv, wv, 255);
 				g.release(m4);
 			}
 			const int ra = g.alloc_i(), rb = g.alloc_i(), ca = g.alloc_i(), cb = g.alloc_i();
@@ -376,7 +392,26 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 			g.release(m3);
 		}
 
-		g.emit(op::CBILERP, type::I32, opnd::i(texel), opnd::i(c00), opnd::i(wu), opnd::i(wv));
+		// filter_texels(): 16 a + (b - a) w for a (16 - w) + b w
+		const int va = g.alloc_v(), vb = g.alloc_v(), vc = g.alloc_v(), vw = g.alloc_v();
+		auto blend = [&g, vw] (int a, int b, int round, int shift) {
+			g.vop(op::SUB, b, b, opnd::v(a));
+			g.vop(op::MUL, b, b, opnd::v(vw));
+			g.vop(op::SHL, a, a, opnd::imm(4));
+			g.vop(op::ADD, a, a, opnd::v(b));
+			g.vop(op::ADD, a, a, opnd::imm(round));
+			g.vop(op::SHR, a, a, opnd::imm(shift));
+		};
+		g.vsplat(vw, wu);
+		g.cunpack(va, c00);
+		g.cunpack(vb, c01);
+		blend(va, vb, 4, 3);
+		g.cunpack(vb, c10);
+		g.cunpack(vc, c11);
+		blend(vb, vc, 4, 3);
+		g.vsplat(vw, wv);
+		blend(va, vb, 16, 5);
+		g.cpack(texel, va);
 		g.release(m2);
 	}
 	g.release(m);
@@ -394,10 +429,9 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	g.region(RGN_VRAM, "VRAM", m_vram_mask + 1, true);
 	g.region(RGN_STATE, "STATE", sizeof(raster_state), false);
 	g.region(RGN_TRI, "TRI", sizeof(puml_tri), false);
-	g.region(RGN_STIPPLE, "STIPPLE", sizeof(rs.stipple_rows), true);
 #define PUML_SYM(f) g.symbol(RGN_STATE, offsetof(raster_state, f), sizeof(rs.f), #f)
-	PUML_SYM(tex_amask); PUML_SYM(dst_base); PUML_SYM(dst_pitch); PUML_SYM(write_mask); PUML_SYM(aux); PUML_SYM(stipple_x);
-	PUML_SYM(stipple_y); PUML_SYM(z_base); PUML_SYM(z_pitch); PUML_SYM(sten_ref); PUML_SYM(sten_mask); PUML_SYM(sten_wmask);
+	PUML_SYM(tex_amask); PUML_SYM(dst_base); PUML_SYM(dst_pitch); PUML_SYM(write_mask); PUML_SYM(aux);
+	 PUML_SYM(z_base); PUML_SYM(z_pitch); PUML_SYM(sten_ref); PUML_SYM(sten_mask); PUML_SYM(sten_wmask);
 	PUML_SYM(const_r); PUML_SYM(const_g); PUML_SYM(const_b); PUML_SYM(const_a); PUML_SYM(fog_r); PUML_SYM(fog_g); PUML_SYM(fog_b);
 	PUML_SYM(alpha_ref); PUML_SYM(clr_cmp_clr); PUML_SYM(clr_cmp_msk); PUML_SYM(chroma_clr); PUML_SYM(chroma_msk);
 #undef PUML_SYM
@@ -458,9 +492,18 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		return pred{ p, false };
 	};
 	// byte offset of byte xb of line y in a surface, as surface_offset
-	auto surface = [&g] (int dst, int xb, int y, int pitch, bool tiled) {
+	auto surface = [&g, &istate] (int dst, int xb, int y, int pitch, bool tiled, size_t swap) {
 		if (tiled)
+		{
 			g.tile_address(dst, xb, y, pitch, 6, 4);
+			const regmark m = g.mark();
+			const int s = istate(swap, puml::SZ_U32), odd = g.alloc_i();
+			g.alui(op::SHR, odd, y, 4);
+			g.alui(op::AND, odd, odd, 1);
+			g.alu(op::MUL, s, s, opnd::i(odd));
+			g.alu(op::XOR, dst, dst, opnd::i(s));
+			g.release(m);
+		}
 		else
 			g.linear_address(dst, xb, y, pitch);
 	};
@@ -473,18 +516,6 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	g.input(iy, puml::IN_Y);
 	fzero = fconst(0.0f);
 	fone = fconst(1.0f);
-	int stip_row = -1;
-	if (rs.stipple)
-	{
-		stip_row = alloc_i();
-		const regmark m = g.mark();
-		const int t = istate(offsetof(raster_state, stipple_y), puml::SZ_U32);
-		g.alu(op::ADD, t, iy, opnd::i(t));
-		g.alui(op::AND, t, t, 31);
-		g.alui(op::SHL, t, t, 2);
-		g.ld(stip_row, RGN_STIPPLE, t, 0, puml::SZ_U32);
-		g.release(m);
-	}
 	g.pixel();
 
 	const int ix = alloc_i();
@@ -506,24 +537,6 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		g.fop(op::FADD, dst, dst, d);
 		g.release(m);
 	};
-
-	// stipple
-	if (rs.stipple)
-	{
-		g.comment("stipple");
-		const regmark m = g.mark();
-		const int t = istate(offsetof(raster_state, stipple_x), puml::SZ_U32);
-		g.alu(op::ADD, t, ix, opnd::i(t));
-		g.alui(op::AND, t, t, 31);
-		g.alui(op::XOR, t, t, 7);       // (sx & ~7) | (~sx & 7)
-		const int bit = alloc_i();
-		g.alu(op::SHR, bit, stip_row, opnd::i(t));
-		g.alui(op::AND, bit, bit, 1);
-		const int p = g.alloc_p();
-		g.cmp(puml::C_EQ, p, bit, opnd::imm(0));
-		g.kill(p);
-		g.release(m);
-	}
 
 	// auxiliary scissors
 	if (rs.aux_cntl & 0x15)
@@ -577,19 +590,20 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		const int xb = alloc_i();
 		g.alui(op::SHL, xb, ix, (rs.z_bytes == 2) ? 1 : 2);
 		const int pitch = istate(offsetof(raster_state, z_pitch), puml::SZ_U32);
-		surface(zaddr, xb, iy, pitch, rs.z_tiled && tile_pitch_ok(rs.z_pitch));
+		surface(zaddr, xb, iy, pitch, rs.z_tiled && tile_pitch_ok(rs.z_pitch), offsetof(raster_state, z_swap));
 		const int zb = istate(offsetof(raster_state, z_base), puml::SZ_U32);
 		g.alu(op::ADD, zaddr, zb, opnd::i(zaddr));
 
-		// zval = u32(double(clamp01(z)) * double(z_max))
+		// zval = std::min(u32(double(clamp01(z)) * (double(z_max) + 1)), z_max)
 		const int z = alloc_f();
 		plane(z, PL_Z);
 		clamp01(z, z);
 		const int zd = alloc_f(), zm = alloc_f();
 		g.fcvt(zd, z, puml::type::F64);
-		g.fldi64(zm, double(rs.z_max));
+		g.fldi64(zm, double(rs.z_max) + 1.0);
 		g.fop(op::FMUL, zd, zd, zm, puml::type::F64);
 		g.ftoi(zval, zd, puml::CV_U32, puml::type::F64);
+		g.alui(op::MINS, zval, zval, rs.z_max);
 
 		const int a = alloc_i();
 		g.alui(op::AND, a, zaddr, (rs.z_bytes == 2) ? ~1U : ~3U);
@@ -636,57 +650,52 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 			const bool lod = tu.need_lod;
 			{
 				const regmark m = g.mark();
-				const int iq = alloc_f();
+				const int iq = alloc_f(), q = alloc_f();
+				if (persp || lod)
+					plane(q, PL_Q);
 				if (persp)
 				{
-					// iq = (Q != 0) ? 1 / Q : 0
+					// iq = (Q != 0) ? RECIPROCAL_ONE / Q : 0
 					const regmark mq = g.mark();
-					const int q = alloc_f(), r = alloc_f();
-					plane(q, PL_Q);
+					const int r = alloc_f(), one = fconst(RECIPROCAL_ONE);
 					const int p = g.alloc_p();
 					g.fcmp(puml::C_NE, p, q, fzero);
-					g.fop(op::FDIV, r, fone, q);
+					g.fop(op::FDIV, r, one, q);
 					g.fsel(iq, p, r, fzero);
 					g.release(mq);
 				}
 				else
 					g.fldi(iq, 1.0f);
-				const int rho = alloc_f();
+				const int n = alloc_f();
 				if (lod)
 				{
-					// rho^2 = max(dudx^2 + dvdx^2, dudy^2 + dvdy^2); unit 0 uses the primary coordinates
+					// for texture_lod(): the largest |dS Q - S dQ|, across and down, in texels, or the same of T
 					const int lsp = unit ? sp : PL_S0, ltp = unit ? tp : PL_T0;
 					const regmark m2 = g.mark();
-					const int ls = alloc_f(), lt = alloc_f();
-					plane(ls, lsp);
-					g.fop(op::FMUL, ls, ls, iq);
-					plane(lt, ltp);
-					g.fop(op::FMUL, lt, lt, iq);
-					// d = ((d[pl] - coord * d[Q]) * iq) * size, for dx and dy
-					auto deriv = [&] (int dst, size_t table, int pl, int coord, size_t size) {
+					const int d = alloc_f();
+					auto change = [&] (int dst, int pl, size_t size) {
 						const regmark m3 = g.mark();
-						g.fld(dst, RGN_TRI, -1, u32(table + 4 * pl));
-						const int dq = ftri(table + 4 * PL_Q);
-						g.fop(op::FMUL, dq, coord, dq);
-						g.fop(op::FSUB, dst, dst, dq);
-						g.fop(op::FMUL, dst, dst, iq);
+						const int value = alloc_f(), dq = alloc_f(), other = alloc_f();
+						plane(value, pl);
+						const size_t tables[2] = { offsetof(puml_tri, dx), offsetof(puml_tri, dy) };
+						const int out[2] = { dst, other };
+						for (int i = 0; i < 2; i++)
+						{
+							g.fld(out[i], RGN_TRI, -1, u32(tables[i] + 4 * pl));
+							g.fop(op::FMUL, out[i], out[i], q);
+							g.fld(dq, RGN_TRI, -1, u32(tables[i] + 4 * PL_Q));
+							g.fop(op::FMUL, dq, value, dq);
+							g.fop(op::FSUB, out[i], out[i], dq);
+							g.fop1(op::FABS, out[i], out[i]);
+						}
+						g.fop(op::FMAX, dst, dst, other);
 						g.fld(dq, RGN_TRI, -1, u32(size));
 						g.fop(op::FMUL, dst, dst, dq);
 						g.release(m3);
 					};
-					const size_t w = offsetof(puml_tri, tex_w) + 4 * unit, h = offsetof(puml_tri, tex_h) + 4 * unit;
-					const int sum = alloc_f(), u = alloc_f(), v = alloc_f();
-					deriv(u, offsetof(puml_tri, dx), lsp, ls, w);
-					deriv(v, offsetof(puml_tri, dx), ltp, lt, h);
-					g.fop(op::FMUL, u, u, u);
-					g.fop(op::FMUL, v, v, v);
-					g.fop(op::FADD, sum, u, v);
-					deriv(u, offsetof(puml_tri, dy), lsp, ls, w);
-					deriv(v, offsetof(puml_tri, dy), ltp, lt, h);
-					g.fop(op::FMUL, u, u, u);
-					g.fop(op::FMUL, v, v, v);
-					g.fop(op::FADD, u, u, v);
-					g.fop(op::FMAX, rho, sum, u);     // std::max(dx term, dy term)
+					change(n, lsp, offsetof(puml_tri, tex_w) + 4 * unit);
+					change(d, ltp, offsetof(puml_tri, tex_h) + 4 * unit);
+					g.fop(op::FMAX, n, n, d);
 					g.release(m2);
 				}
 				const int s = alloc_f(), t = alloc_f();
@@ -696,14 +705,15 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 				g.fop(op::FMUL, t, t, iq);
 				puml::call_info regs;
 				regs.read_i = 0;
-				regs.read_f = (1U << s) | (1U << t) | (lod ? (1U << rho) : 0);
+				regs.read_f = (1U << s) | (1U << t) | (lod ? ((1U << n) | (1U << q)) : 0);
 				regs.write_i = (1U << texel) | (1U << nearest);
 				regs.write_f = 0;
 
 				// One level, read straight from VRAM, as sample_level() does for 16-bit
 				// textures there; other textures, or this one outside VRAM, use the helper.
 				const int fmt = tu.fmt & 15;
-				const bool inline_fetch = PUML_TEXTURE && !lod && ((fmt == 3) || (fmt == 4) || (fmt == 15));
+				// The helper also leaves out masked texels, which inline code doesn't.
+				const bool inline_fetch = PUML_TEXTURE && !lod && !(rs.alpha_mask && !unit) && ((fmt == 3) || (fmt == 4) || (fmt == 15));
 				if (inline_fetch)
 				{
 					const regmark mf = g.mark();
@@ -714,12 +724,12 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 					g.comment(util::string_format("unit %d: fetch and %s inline", unit, tu.linear_mag ? "filter" : "point sample"));
 					puml_fetch_texture(g, unit, tu, s, t, texel, key ? nearest : -1, fzero, fone);
 					g.else_();
-					g.call(tex_helper, tex_param(unit, lod, key, s, t, rho, texel, nearest), regs);
+					g.call(tex_helper, tex_param(unit, lod, key, s, t, n, q, texel, nearest), regs);
 					g.endif();
 					g.release(mf);
 				}
 				else
-					g.call(tex_helper, tex_param(unit, lod, key, s, t, rho, texel, nearest), regs);
+					g.call(tex_helper, tex_param(unit, lod, key, s, t, n, q, texel, nearest), regs);
 				g.release(m);
 			}
 			const int tr = alloc_f(), tg = alloc_f(), tb = alloc_f(), ta = alloc_f();
@@ -1075,7 +1085,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 			{
 				if (k)
 					g.alui(op::ADD, xk, xb, k);
-				surface(caddr[k], k ? xk : xb, iy, pitch, tiled);
+				surface(caddr[k], k ? xk : xb, iy, pitch, tiled, offsetof(raster_state, dst_swap));
 				g.alu(op::ADD, caddr[k], base, opnd::i(caddr[k]));
 			}
 			g.release(m2);
@@ -1355,7 +1365,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 // the C++ path.  Called on the emulation thread only.
 const puml::compiled *renderer::puml_block(const raster_state &rs)
 {
-	if (!PUML_ENABLE || !m_puml || m_probing)
+	if (!PUML_ENABLE || !m_puml || m_probing || (rs.rop != 0xcc))
 		return nullptr;
 
 	const std::string key = puml_key(rs);
@@ -1393,11 +1403,11 @@ void renderer::puml_verify_pixel(const puml::compiled &code, puml::ctx &pc, puml
 	{
 		const u32 xb = u32(x) * rs.dst_bpp;
 		for (int k = 0; k < rs.dst_bpp; k++)
-			addr[count++] = (rs.dst_base + surface_offset(xb + k, u32(y), rs.dst_pitch, rs.dst_tiled)) & m_vram_mask;
+			addr[count++] = (rs.dst_base + surface_offset(rs.dst_base, xb + k, u32(y), rs.dst_pitch, rs.dst_tiled)) & m_vram_mask;
 	}
 	if (rs.z_test || rs.stencil)
 	{
-		const u32 z = ((rs.z_base + surface_offset(u32(x) * rs.z_bytes, u32(y), rs.z_pitch, rs.z_tiled)) & m_vram_mask) & ~3U;
+		const u32 z = ((rs.z_base + surface_offset(rs.z_base, u32(x) * rs.z_bytes, u32(y), rs.z_pitch, rs.z_tiled)) & m_vram_mask) & ~3U;
 		for (int k = 0; k < 4; k++)
 			addr[count++] = (z + k) & m_vram_mask;
 	}

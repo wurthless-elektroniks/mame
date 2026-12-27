@@ -89,6 +89,45 @@ inline u8 stencil_op(int op, u8 value, u8 ref)
 	}
 }
 
+// 4:2:2 and 4:4:4 texels to RGB, exactly as a card does it (pcipoke, rage128_3d_tex.py)
+inline u32 yuv_to_rgb(int y, int u, int v)
+{
+	y = (74 * (std::clamp(y, 16, 235) - 16) + 32) >> 6;
+	u = std::clamp(u, 16, 240) - 128;
+	v = std::clamp(v, 16, 240) - 128;
+	const int r = y + ((100 * v) >> 6), g = y - ((25 * u) >> 6) - ((52 * v) >> 6), b = y + 2 * u;
+	return (u32(std::clamp(r, 0, 255)) << 16) | (u32(std::clamp(g, 0, 255)) << 8) | u32(std::clamp(b, 0, 255));
+}
+
+// ARGB8888 with 16 bits for each channel, for the filters below
+inline u64 spread(u32 c)
+{
+	const u64 v = (u64(c) << 16 | c) & 0x0000'ffff'0000'ffffULL;
+	return (v | (v << 8)) & 0x00ff'00ff'00ff'00ffULL;
+}
+
+inline u32 gather(u64 v)
+{
+	v &= 0x00ff'00ff'00ff'00ffULL;
+	v = (v | (v >> 8)) & 0x0000'ffff'0000'ffffULL;
+	return u32(v | (v >> 16));
+}
+
+// The bilinear filter of a card, bit for bit: weights are in sixteenths, and a bit more is
+// kept between blending across and blending down (pcipoke, rage128_3d_tex.py).
+inline u32 filter_texels(u32 c00, u32 c01, u32 c10, u32 c11, u32 fx, u32 fy)
+{
+	const u64 p = ((spread(c00) * (16 - fx) + spread(c01) * fx + 0x0004'0004'0004'0004ULL) >> 3) & 0x01ff'01ff'01ff'01ffULL;
+	const u64 q = ((spread(c10) * (16 - fx) + spread(c11) * fx + 0x0004'0004'0004'0004ULL) >> 3) & 0x01ff'01ff'01ff'01ffULL;
+	return gather((p * (16 - fy) + q * fy + 0x0010'0010'0010'0010ULL) >> 5);
+}
+
+// two levels blended, also in sixteenths
+inline u32 blend_levels(u32 c0, u32 c1, u32 f)
+{
+	return gather((spread(c0) * (16 - f) + spread(c1) * f + 0x0008'0008'0008'0008ULL) >> 4);
+}
+
 // a texel coordinate wrapped into a level n texels across, or -1 for the border colour
 inline int tex_wrap(int c, int n, int mode)
 {
@@ -96,11 +135,7 @@ inline int tex_wrap(int c, int n, int mode)
 	{
 	case TEX_WRAP:
 		return c & (n - 1);
-	case TEX_MIRROR:
-	{
-		const int m = c & (2 * n - 1);
-		return (m < n) ? m : (2 * n - 1 - m);
-	}
+	case TEX_MIRROR:        // tex_fold() has done the rest
 	case TEX_CLAMP:
 		return std::clamp(c, 0, n - 1);
 	default:
@@ -108,15 +143,27 @@ inline int tex_wrap(int c, int n, int mode)
 	}
 }
 
+// what two of the modes do to a coordinate before texels are looked up, in texels of a level n across
+inline float tex_fold(float c, float n, int mode)
+{
+	switch (mode)
+	{
+	case TEX_MIRROR:
+	{
+		const float m = c - std::floor(c / (n * 2.0f)) * (n * 2.0f);
+		return std::min(m, n * 2.0f - m);
+	}
+	case TEX_BORDER:        // to just below the end
+		return std::clamp(c, 0.0f, n * RECIPROCAL_ONE);
+	default:
+		return c;
+	}
+}
+
 // keep wild texture coordinates in a range that converts to int safely
 inline float tex_coord(float v)
 {
 	return (v > -16'777'216.0f) ? std::min(v, 16'777'216.0f) : -16'777'216.0f;    // also catches NaN
-}
-
-inline u8 frac8(float f)
-{
-	return u8(std::clamp(int(f * 256.0f), 0, 255));
 }
 
 inline void unpack_argb(u32 c, float &r, float &g, float &b, float &a)
@@ -256,8 +303,8 @@ void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const
 			}
 			break;
 		}
-		case PRIM_LINE: draw_line3d(m_rs, v0, v1, 0, 1); break;
-		default: draw_point(m_rs, v0, 0, 1); break;
+		case PRIM_LINE: draw_line3d(m_rs, v0, v1, m_rs.flat_vertex ? v1 : v0, 0, 1); break;
+		default: draw_point(m_rs, v0, v0, 0, 1); break;
 		}
 		return;
 	}
@@ -289,6 +336,89 @@ void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const
 	p.v[0] = v0;
 	p.v[1] = v1;
 	p.v[2] = v2;
+}
+
+// Engine clocks a primitive with the current state takes on a real card, its vertices and state
+// changes aside.  Measured on a Rage 128 GL with full rectangles in each mode, then with the frames
+// of Nanosaur and Unreal a few triangles at a time (pcipoke, rage128_3d_time.py).  The engine draws
+// two pixels a clock.  Reading textures, blending and a 32-bit Z buffer cost more, and whichever is
+// slowest sets the pace; fog, specular, dithering and masks cost nothing, and pixels that fail the
+// Z test as much as others.  Lines take several clocks a pixel, and blended ones far more.
+float renderer::prim_clocks(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2) const
+{
+	const raster_state &rs = m_rs;
+	auto line = [&rs] (const vertex3d &a, const vertex3d &b) {
+		const float dx = std::abs(b.x - a.x), dy = std::abs(b.y - a.y);
+		const float pixel = !rs.blend ? 3.5f : ((dy * 8.0f) < dx) ? 19.0f : 9.0f;
+		return std::clamp(std::max(dx, dy) * pixel, 30.0f, 40000.0f);
+	};
+	if (kind != PRIM_TRIANGLE)
+		return (kind == PRIM_LINE) ? line(v0, v1) : 25.0f;
+
+	const float ex1 = v1.x - v0.x, ey1 = v1.y - v0.y, ex2 = v2.x - v0.x, ey2 = v2.y - v0.y;
+	const float cross = ex1 * ey2 - ex2 * ey1;
+	if (!std::isfinite(cross) || (cross == 0.0f))
+		return 0.0f;
+	const bool front = BIT(rs.fpu_setup, 0) ? (cross < 0.0f) : (cross > 0.0f);
+	switch (BIT(rs.fpu_setup, 18) ? 3 : BIT(rs.fpu_setup, front ? 3 : 1, 2))
+	{
+	case 0: return 0.0f;    // culled
+	case 1: return 75.0f;
+	case 2: return line(v0, v1) + line(v1, v2) + line(v2, v0);
+	}
+
+	// only roughly clipped: no more than the scissor's part of the box around it
+	const float cols = std::min(std::max({ v0.x, v1.x, v2.x }), rs.sc_right + 1.0f) - std::max(std::min({ v0.x, v1.x, v2.x }), float(rs.sc_left));
+	const float rows = std::min(std::max({ v0.y, v1.y, v2.y }), rs.sc_bottom + 1.0f) - std::max(std::min({ v0.y, v1.y, v2.y }), float(rs.sc_top));
+	if (!(cols > 0.0f) || !(rows > 0.0f))
+		return 0.0f;
+	const float area = std::abs(cross) * 0.5f;
+	const float pixels = std::min(area, cols * rows);
+
+	const bool blend_alpha = ((rs.blend_src == 4) && (rs.blend_dst == 5)) || ((rs.blend_src < 2) && (rs.blend_dst < 2));
+	float pixel = 0.5f;
+	if (rs.z_test && (rs.z_bytes == 4))
+		pixel = rs.z_write ? 0.95f : 0.6f;
+	if (rs.blend)
+		pixel = std::max(pixel, !blend_alpha ? 1.0f : (rs.dst_bpp == 4) ? 0.7f : 0.5f);
+
+	float texels = 0.0f;
+	for (int i = 0; i < 2; i++)
+	{
+		const texunit &tu = rs.tex[i];
+		if (!tu.enabled)
+			continue;
+
+		// texels for each pixel along a side, on average over the triangle
+		const bool second = i && tu.sec_st;
+		auto st = [&rs, second] (const vertex3d &v) {
+			const float q = (rs.perspective && !rs.premultiply && (v.w != 0.0f)) ? (1.0f / v.w) : 1.0f;
+			return std::pair<float, float>((second ? v.s1 : v.s0) * q, (second ? v.t1 : v.t0) * q);
+		};
+		const auto [s0, t0] = st(v0);
+		const auto [s1, t1] = st(v1);
+		const auto [s2, t2] = st(v2);
+		const float covered = std::abs((s1 - s0) * (t2 - t0) - (s2 - s0) * (t1 - t0)) * 0.5f * float(1 << (tu.width_l2 + tu.height_l2));
+		float density = std::sqrt(covered / area);
+		if (!std::isfinite(density))
+			density = 1.0f;
+
+		// the filter, and further apart than two texels the cache helps less and less
+		const bool mipmapped = !tu.mip_disable && (tu.min_filter >= 2);
+		const bool linear = (density > 1.0f) ? BIT(tu.min_filter, 0) : tu.linear_mag;
+		float clocks = !linear ? 0.5f : (density < 0.35f) ? 0.65f : 0.87f;
+		if (mipmapped && (density > 1.0f))
+			clocks *= (tu.min_filter >= 4) ? 1.7f : 1.0f;
+		else if (density > 2.0f)
+			clocks = std::max(clocks, 0.31f * std::min(density, 8.0f));
+		texels += clocks * ((TEXEL_BITS[tu.fmt] == 32) ? 1.65f : 1.0f);
+	}
+	if (rs.tex[0].enabled && rs.tex[1].enabled)
+		texels *= 1.4f;     // two textures take more than twice as long as one
+	if (rs.blend && !blend_alpha && (texels > 0.0f))
+		pixel += 0.19f;
+
+	return pixels * std::max(pixel, texels) + rows * 3.0f;
 }
 
 // Submit the queued primitives.  They start at once if nothing else is
@@ -330,6 +460,15 @@ void renderer::kick_render(const std::source_location &where)
 		launch_batch(batch);
 	if (DEBUG_SYNC_RENDER)
 		wait_for_outstanding();
+}
+
+void renderer::kick_if_idle()
+{
+	retire_batches();
+	if (m_outstanding.empty())
+		kick_render();
+	else
+		kick_full_batch();
 }
 
 // Called without m_chain_lock held: with no render threads the work queue
@@ -692,8 +831,8 @@ void renderer::perf_log_detail(u32 frame_count)
 	for (const perf_site *s : sites)
 		if (s->kicks && (kicks.size() < 400))
 			kicks += util::string_format(" %s:%u %ux (%u prims each);", s->func, s->line, s->kicks, u32(s->kick_prims / s->kicks));
-	LOGPERF("3D frames: %u flips, %u copies to the screen (%u presenting 3D, %u held until vblank, %u queued behind the frame), %u vblanks this emulated second\n",
-			m_frames.flips, m_frames.screen_blits, m_frames.presents, m_frames.throttled, m_frames.queued, frame_count - m_perf_last_vblank);
+	LOGPERF("3D frames: %u flips, %u copies to the screen (%u presenting 3D, %u queued behind the frame), %u vblanks this emulated second\n",
+			m_frames.flips, m_frames.screen_blits, m_frames.presents, m_frames.queued, frame_count - m_perf_last_vblank);
 	m_frames = frame_counts();
 	m_perf_last_vblank = frame_count;
 	LOGPERF("3D waits by site:%s\n", waits.empty() ? " none" : waits);
@@ -803,9 +942,9 @@ void renderer::render_batch_band(const render_batch &batch, int band, int bands)
 		switch (p.kind)
 		{
 		case PRIM_TRIANGLE: pixels = draw_triangle(batch.states[p.state], p.v[0], p.v[1], p.v[2], band, bands, batch.blocks[p.state]); break;
-		case PRIM_LINE: draw_line3d(batch.states[p.state], p.v[0], p.v[1], band, bands); break;
+		case PRIM_LINE: draw_line3d(batch.states[p.state], p.v[0], p.v[1], batch.states[p.state].flat_vertex ? p.v[1] : p.v[0], band, bands); break;
 		case PRIM_FILL: do_fill(batch.fills[p.state], band, bands); break;
-		default: draw_point(batch.states[p.state], p.v[0], band, bands); break;
+		default: draw_point(batch.states[p.state], p.v[0], p.v[0], band, bands); break;
 		}
 		if (VERBOSE & LOG_PERF)
 		{
@@ -1049,12 +1188,6 @@ void renderer::scale_rows(const scale_job &j, int first, int last)
 			const u32 addr = j.src_base + u32(y) * j.src_pitch * 2 + u32(x) * 2;
 			return decode_texel(j.src_fmt, 0, get_u16le(&m_vram[addr & m_vram_mask & ~1U]), m_tex_palette);
 		}
-		if (j.src_fmt == 1)
-		{
-			// 4 bpp: a byte a texel, unlike textures
-			const u32 addr = j.src_base + u32(y) * j.src_pitch + u32(x);
-			return decode_texel(1, 0, ((addr < AGP_WINDOW_BASE) ? m_vram[addr & m_vram_mask] : system_read8(addr)) & 0xf, m_tex_palette);
-		}
 		return read_texel(j.src_base, j.src_pitch, x, y, j.src_fmt, 0);
 	};
 
@@ -1173,7 +1306,8 @@ void renderer::setup_texunit(texunit &unit, int which)
 	const u32 cntl = m_regs[(which ? SEC_TEX_CNTL_C : PRIM_TEX_CNTL_C) / 4];
 	const u32 first = (which ? SEC_TEX_0_OFFSET_C : PRIM_TEX_0_OFFSET_C) / 4;
 
-	unit.enabled = m_regs[TEX_CNTL_C / 4] & (which ? TEX_SEC_TEXMAP_ENABLE : TEX_TEXMAP_ENABLE);
+	// the secondary unit does nothing without the primary one
+	unit.enabled = (m_regs[TEX_CNTL_C / 4] & TEX_TEXMAP_ENABLE) && (!which || (m_regs[TEX_CNTL_C / 4] & TEX_SEC_TEXMAP_ENABLE));
 	unit.cntl = cntl;
 	unit.combine = m_regs[(which ? SEC_TEX_COMBINE_CNTL_C : PRIM_TEXTURE_COMBINE_CNTL_C) / 4];
 	unit.sec_st = which && BIT(cntl, 0);
@@ -1224,27 +1358,27 @@ void renderer::setup_raster_state()
 	rs.tex_amask = (m_regs[SCALE_3D_CNTL / 4] & SCALE_TEX_MAP_ALPHA_IN_TEXTURE) ? 0 : 0xff00'0000;
 
 	// Shading for CCE primitives comes from PM4_VC_FPU_SETUP COLOR_FCN (bits 6:5:
-	// solid, flat, Gouraud, Gouraud), with SETUP_CNTL COLOR_FCN (bits 5:3) able to
-	// pick a flat vertex; solid shading uses CONSTANT_COLOR_C, and flat shading
-	// the first vertex, or the third with FLAT_SHADE_VERTEX (bit 14) set.  Mac OS 9
-	// writes SETUP_CNTL = 0, which taken alone would mean solid SOLID_COLOR.
-	// After 86Box.
+	// solid, flat, Gouraud, Gouraud).  Solid shading uses SOLID_COLOR, and flat
+	// shading the first vertex, or the third with FLAT_SHADE_VERTEX (bit 14) set.
+	// SETUP_CNTL's own COLOR_FCN (bits 5:3) does nothing here: the vertex walker
+	// overwrites it (pcipoke, rage128_3d_tri.py r128_tri_first, r128_tri_flat).
 	const u32 setup = m_regs[SETUP_CNTL / 4];
 	const u32 fpu = m_regs[PM4_VC_FPU_SETUP / 4];
-	const int setup_color = BIT(setup, 3, 3);
 	const int fpu_color = BIT(fpu, 5, 2);
-	if (fpu_color == 0)
-		rs.shade = SHADE_SOLID;
-	else if ((fpu_color == 1) || ((setup_color >= 1) && (setup_color <= 3)))
-		rs.shade = SHADE_FLAT;
-	else
-		rs.shade = SHADE_GOURAUD;
-	if (fpu_color == 1)
-		rs.flat_vertex = BIT(fpu, 14) ? 2 : 0;
-	else
-		rs.flat_vertex = (setup_color == 2) ? 1 : (setup_color == 3) ? 2 : 0;
-	rs.solid_color = m_regs[CONSTANT_COLOR_C / 4];
+	rs.shade = (fpu_color == 0) ? SHADE_SOLID : (fpu_color == 1) ? SHADE_FLAT : SHADE_GOURAUD;
+	rs.flat_vertex = BIT(fpu, 14) ? 2 : 0;
+	rs.solid_color = m_regs[SOLID_COLOR / 4];
 	rs.fpu_setup = fpu;
+
+	// Mac OS 9 has positions cut to a quarter of a pixel, Mac OS X's OpenGL to a sixteenth
+	rs.subpixels = (setup & SETUP_SUBPIX_4BIT) ? 16.0f : 4.0f;
+	rs.round_positions = BIT(fpu, 15);
+
+	// WINDOW_XY_OFFSET is X in bits 31:16 and Y in 15:0, signed, in the same steps.  A card
+	// goes by the SETUP_CNTL it had when this was written (pcipoke, rage128_3d_geom.py).
+	const u32 window = m_regs[WINDOW_XY_OFFSET / 4];
+	rs.window_x = float(hi16s(window)) / rs.subpixels;
+	rs.window_y = float(lo16s(window)) / rs.subpixels;
 
 	// Perspective correction divides the interpolated S and T by the interpolated
 	// RHW unless PRIM_TEX_CNTL_C PERSPECTIVE_DIS (bit 14) is set.  The setup engine
@@ -1253,6 +1387,8 @@ void renderer::setup_raster_state()
 	rs.perspective = !BIT(rs.tex[0].cntl, 14);
 	rs.premultiply = !BIT(setup, 9);
 
+	rs.lod_bias = s32(s8(texcntl >> 24)) << 16;     // 1/128 of a level
+
 	// destination
 	const u32 dpo = m_regs[DST_PITCH_OFFSET_C / 4];
 	rs.dst_type = BIT(gmc, 8, 4);
@@ -1260,6 +1396,7 @@ void renderer::setup_raster_state()
 	rs.dst_base = (dpo & 0x1f'ffff) << 5;
 	rs.dst_pitch = ((dpo >> 21) & 0x3ff) * 8 * ((rs.dst_bpp == 3) ? 1 : rs.dst_bpp);
 	rs.dst_tiled = BIT(dpo, 31);
+	rs.dst_swap = rs.dst_tiled ? tile_swap(rs.dst_base, rs.dst_pitch) : 0;
 	if ((rs.dst_tiled != m_dst3d_tile_logged) || (m_regs[Z_PITCH_C / 4] != m_zpitch_logged))
 	{
 		m_dst3d_tile_logged = rs.dst_tiled;
@@ -1282,14 +1419,14 @@ void renderer::setup_raster_state()
 		for (int j = 0; j < 4; j++)
 			rs.aux[i][j] = sc14(m_regs[(AUX1_SC_LEFT + i * 0x10) / 4 + j]);
 
-	// Polygon stipple: a 32x32 "leave alone" mono brush in the 3D context's GUI
-	// master control, as Mesa's r128 driver selects it.  Mac OS 9 rewrites the
-	// BRUSH_Y_X origin (X in bits 4:0, Y in bits 20:16) for every primitive and
-	// loads the rows bottom first, as Mesa does.
-	rs.stipple = BIT(gmc, 4, 4) == BRUSH_32X32_MONO_FG_LA;
-	rs.stipple_x = m_regs[BRUSH_Y_X / 4] & 0x1f;
-	rs.stipple_y = (m_regs[BRUSH_Y_X / 4] >> 16) & 0x1f;
-	std::copy_n(&m_regs[BRUSH_DATA0 / 4], 32, rs.stipple_rows);
+	// The raster operation works on finished 3D pixels too, with the 2D engine's brush.  A
+	// polygon stipple is a 32x32 "leave alone" brush and a ROP that uses the pattern; with
+	// a plain copy, as Mesa's r128 driver and every game seen so far set it, the brush does
+	// nothing.  Its origin and bits are the 2D engine's; lines take it along their length,
+	// as 2D ones do, and points take its first pixel (pcipoke, rage128_3d_geom.py).
+	rs.rop = BIT(gmc, 16, 8);
+	rs.rop_pattern = ((rs.rop >> 4) ^ rs.rop) & 0x0f;
+	rs.rop_dst = ((rs.rop >> 1) ^ rs.rop) & 0x55;
 
 	// depth and stencil; stencil is the top byte of 24-bit Z
 	const u32 zcntl = m_regs[Z_STEN_CNTL_C / 4];
@@ -1312,6 +1449,7 @@ void renderer::setup_raster_state()
 	rs.z_base = m_regs[Z_OFFSET_C / 4] & TEX_OFFSET_MASK;
 	rs.z_pitch = (zpitch & 0x3ff) * 8 * rs.z_bytes;
 	rs.z_tiled = BIT(zpitch, 16);
+	rs.z_swap = rs.z_tiled ? tile_swap(rs.z_base, rs.z_pitch) : 0;
 	rs.stencil = (texcntl & TEX_STENCIL_ENABLE) && (rs.z_width == 1);
 
 	// STEN_REF_MASK_C: reference, compare mask in bits 23:16, write mask in bits
@@ -1325,6 +1463,16 @@ void renderer::setup_raster_state()
 	rs.sten_fail_op = BIT(zcntl, 16, 3);
 	rs.sten_zpass_op = BIT(zcntl, 20, 3);
 	rs.sten_zfail_op = BIT(zcntl, 24, 3);
+
+	// A plane mask of 0 for the byte that holds a pixel's top bits also stops writes to
+	// the Z and stencil buffer, whatever its other bits say; the tests still work
+	// (pcipoke, rage128_3d_stencil.py r128_stencil_mask).  So Mac OS X's Chess never
+	// marks its board in the stencil buffer, and shows no reflections of the pieces.
+	if (((rs.dst_bpp == 4) && !(rs.write_mask >> 24)) || ((rs.dst_bpp == 2) && !BIT(rs.write_mask, 8, 8)))
+	{
+		rs.z_write = false;
+		rs.sten_wmask = 0;
+	}
 
 	unpack_argb(m_regs[CONSTANT_COLOR_C / 4], rs.const_r, rs.const_g, rs.const_b, rs.const_a);
 	rs.specular = texcntl & TEX_SPEC_LIGHT_ENABLE;
@@ -1352,7 +1500,7 @@ void renderer::setup_raster_state()
 
 	// Palettised textures take a copy of the palette.  Levels in system memory can
 	// only be read from the emulation thread.
-	rs.sync = false;
+	rs.sync = rs.rop_pattern;
 	for (const texunit &tu : rs.tex)
 	{
 		if (!tu.enabled)
@@ -1377,7 +1525,9 @@ void renderer::setup_raster_state()
 	// Alpha masking: Mac OS 9 cuts out Nanosaur's leaves and Unreal's masked
 	// textures (1555, with blending and the alpha test off for Nanosaur) by
 	// setting TEX_CNTL_C bit 13.  Like the chroma key it tests the nearest
-	// texel of the first unit.
+	// texel of the first unit.  The filter then takes the nearest texel in place of
+	// texels with alpha 0, so edges are hard and nothing of the masked colour shows
+	// (pcipoke, rage128_scenes.py with a scene from Unreal).
 	rs.alpha_mask = (texcntl & TEX_AMASK_ENABLE) && rs.tex[0].enabled;
 	rs.chroma_msk = m_regs[TEXTURE_CLR_CMP_MSK_C / 4];
 	rs.chroma_clr = m_regs[TEXTURE_CLR_CMP_CLR_C / 4] & rs.chroma_msk;
@@ -1399,15 +1549,22 @@ u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt
 	if (!bits)
 		return 0xffff'ffff;
 
-	// bitofs only selects the nibble for 4-bit texels
-	const u32 bitofs = u32(x) * bits;
-	const u32 addr = (base & TEX_OFFSET_MASK) + surface_offset(bitofs >> 3, u32(y), (pitch * bits) >> 3, tiled);
+	const u32 addr = (base & TEX_OFFSET_MASK) + surface_offset(base & TEX_OFFSET_MASK, (u32(x) * bits) >> 3, u32(y), (pitch * bits) >> 3, tiled);
 	u32 raw;
-	if (addr < AGP_WINDOW_BASE)
+	if (texel_paired(fmt))
+	{
+		// two texels with their own Y and one U and V, as an AYUV texel
+		const u32 pair = (addr < AGP_WINDOW_BASE) ? get_u32le(&m_vram[addr & m_vram_mask & ~3]) : m_client.render_read32(addr & ~3U);
+		const u32 half = pair >> ((addr & 2) * 8);
+		if (fmt == 11)      // Y0 U Y1 V in memory
+			raw = ((pair >> 8) & 0xff'0000) | ((half & 0xff) << 8) | ((pair >> 8) & 0xff);
+		else                // U Y0 V Y1
+			raw = (pair & 0xff'0000) | (half & 0xff00) | (pair & 0xff);
+	}
+	else if (addr < AGP_WINDOW_BASE)
 	{
 		switch (bits)
 		{
-		case 4: raw = (m_vram[addr & m_vram_mask] >> (BIT(bitofs, 2) ? 4 : 0)) & 0xf; break;
 		case 8: raw = m_vram[addr & m_vram_mask]; break;
 		case 16: raw = get_u16le(&m_vram[addr & m_vram_mask & ~1]); break;
 		case 24:
@@ -1421,7 +1578,6 @@ u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt
 		// texture in AGP / PCI GART memory
 		switch (bits)
 		{
-		case 4: raw = (system_read8(addr) >> (BIT(bitofs, 2) ? 4 : 0)) & 0xf; break;
 		case 8: raw = system_read8(addr); break;
 		case 16: raw = (m_client.render_read32(addr & ~3U) >> ((addr & 2) * 8)) & 0xffff; break;
 		case 24: raw = system_read8(addr) | (u32(system_read8(addr + 1)) << 8) | (u32(system_read8(addr + 2)) << 16); break;
@@ -1432,22 +1588,27 @@ u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt
 	return decode_texel(fmt, pal_fmt, raw, palette ? palette : m_tex_palette);
 }
 
-// a texel's raw bits converted to ARGB8888
+// a texel's raw bits converted to ARGB8888; 4:2:2 ones come as AYUV
 u32 renderer::decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) const
 {
 	auto from_palette = [palette, pal_fmt] (u32 index) -> u32 {
 		const u32 e = palette[index & 0xff] & 0xffff;
+		const u32 as1555 = (BIT(e, 15) ? 0xff00'0000 : 0) | (u32(pal5bit(e >> 10)) << 16) | (u32(pal5bit(e >> 5)) << 8) | pal5bit(e);
+		const u32 as4444 = (u32(pal4bit(e >> 12)) << 24) | (u32(pal4bit(e >> 8)) << 16) | (u32(pal4bit(e >> 4)) << 8) | pal4bit(e);
 		switch (pal_fmt)
 		{
-		case 1: return (BIT(e, 15) ? 0xff00'0000 : 0) | (u32(pal5bit(e >> 10)) << 16) | (u32(pal5bit(e >> 5)) << 8) | pal5bit(e);
-		case 2: return (u32(pal4bit(e >> 12)) << 24) | (u32(pal4bit(e >> 8)) << 16) | (u32(pal4bit(e >> 4)) << 8) | pal4bit(e);
+		case 1: return as1555;
+		case 2: return as4444;
+		case 3: return 0xff00'0000 | as1555 | as4444;   // both at once
 		default: return 0xff00'0000 | (u32(pal5bit(e >> 11)) << 16) | (u32(pal6bit(e >> 5)) << 8) | pal5bit(e);
 		}
 	};
 
 	switch (fmt & 0xf)
 	{
-	case 1: case 2: case 10:
+	case 1:
+		return from_palette(raw & 0xf);
+	case 2:
 		return from_palette(raw);
 	case 3:
 		return (BIT(raw, 15) ? 0xff00'0000 : 0) | (u32(pal5bit(raw >> 10)) << 16) | (u32(pal5bit(raw >> 5)) << 8) | pal5bit(raw);
@@ -1459,19 +1620,19 @@ u32 renderer::decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) co
 		return raw;
 	case 7:
 		return 0xff00'0000 | (u32(pal3bit(raw >> 5)) << 16) | (u32(pal3bit(raw >> 2)) << 8) | pal2bit(raw);
-	case 8: case 9:
-		return 0xff00'0000 | (raw << 16) | (raw << 8) | raw;
+	case 8:
+		return 0xff00'0000 | yuv_to_rgb(raw, 128, 128);
+	case 9:
+		return raw * 0x0101'0101;       // alpha too
+	case 10:
+		return ((raw & 0xff00) << 16) | (from_palette(raw) & 0x00ff'ffff);
 	case 11: case 12:
-	{
-		// 4:2:2, use luma of this texel and nominal chroma
-		const u32 yv = (fmt == 11) ? (raw & 0xff) : (raw >> 8);
-		return 0xff00'0000 | (yv << 16) | (yv << 8) | yv;
-	}
+		return 0xff00'0000 | yuv_to_rgb((raw >> 8) & 0xff, raw & 0xff, (raw >> 16) & 0xff);
 	case 13:
 		// alpha in the high byte, intensity in the low byte
 		return ((raw & 0xff00) << 16) | ((raw & 0xff) * 0x01'0101);
 	case 14:
-		return raw;
+		return (raw & 0xff00'0000) | yuv_to_rgb((raw >> 8) & 0xff, raw & 0xff, (raw >> 16) & 0xff);
 	case 15:
 		return (u32(pal4bit(raw >> 12)) << 24) | (u32(pal4bit(raw >> 8)) << 16) | (u32(pal4bit(raw >> 4)) << 8) | pal4bit(raw);
 	default:
@@ -1481,14 +1642,14 @@ u32 renderer::decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) co
 
 // Sample one level with normalised coordinates.  When nearest is given it also
 // gets the texel under the sample point, for the chroma key.
-u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, u32 *nearest)
+u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, bool mask, u32 *nearest)
 {
 	const int shift = unit.top - slot;
 	const int w_l2 = std::max(unit.width_l2 - shift, 0);
 	const int h_l2 = std::max(unit.height_l2 - shift, 0);
 	const int w = 1 << w_l2, h = 1 << h_l2;
-	const float u = tex_coord(s * float(w));
-	const float v = tex_coord(t * float(h));
+	const float u = tex_fold(tex_coord(s * float(w)), float(w), unit.s_mode);
+	const float v = tex_fold(tex_coord(t * float(h)), float(h), unit.t_mode);
 
 	// Each level's pitch is its width; a coordinate wrapped to -1 is the border
 	// colour.  16-bit levels wholly in VRAM, the usual case, are read directly.
@@ -1496,14 +1657,15 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 	const bool tiled = base >> 30;
 	const u32 vbase = base & TEX_OFFSET_MASK;
 	const u32 pitch16 = u32(w) * 2;
-	const bool direct = (TEXEL_BITS[unit.fmt] == 16) && ((vbase + pitch16 * u32(h)) <= AGP_WINDOW_BASE);
+	const bool direct = (TEXEL_BITS[unit.fmt] == 16) && !texel_paired(unit.fmt) && ((vbase + pitch16 * u32(h)) <= AGP_WINDOW_BASE);
 	const bool direct_tiled = tiled && tile_pitch_ok(pitch16);
-	auto texel = [this, &unit, palette, base, vbase, w, pitch16, tiled, direct, direct_tiled] (int x, int y) -> u32 {
+	const u32 swap = tile_swap(vbase, pitch16);
+	auto texel = [this, &unit, palette, base, vbase, w, pitch16, tiled, direct, direct_tiled, swap] (int x, int y) -> u32 {
 		if ((x | y) < 0)
 			return unit.border;
 		if (direct)
 		{
-			const u32 off = direct_tiled ? tile_offset(u32(x) * 2, u32(y), pitch16) : (u32(y) * pitch16 + u32(x) * 2);
+			const u32 off = direct_tiled ? tile_offset(u32(x) * 2, u32(y), pitch16, swap) : (u32(y) * pitch16 + u32(x) * 2);
 			const u32 raw = get_u16le(&m_vram[(vbase + off) & m_vram_mask & ~1U]);
 			// the common 16-bit formats inline, the rest through decode_texel()
 			switch (unit.fmt)
@@ -1521,48 +1683,76 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 		return read_texel(base, w, x, y, unit.fmt, unit.pal_fmt, tiled, palette);
 	};
 
-	if (!linear || nearest)
+	u32 point = 0;
+	if (!linear || nearest || mask)
 	{
-		const u32 c = texel(tex_wrap(int(std::floor(u)), w, unit.s_mode), tex_wrap(int(std::floor(v)), h, unit.t_mode));
+		point = texel(tex_wrap(int(std::floor(u)), w, unit.s_mode), tex_wrap(int(std::floor(v)), h, unit.t_mode));
 		if (nearest)
-			*nearest = c;
+			*nearest = point;
 		if (!linear)
-			return c;
+			return point;
 	}
+	auto masked = [&texel, mask, point] (int x, int y) -> u32 {
+		const u32 c = texel(x, y);
+		return (mask && !(c >> 24)) ? point : c;
+	};
 
-	const float fu = u - 0.5f, fv = v - 0.5f;
-	const float x0f = std::floor(fu), y0f = std::floor(fv);
-	const int x0 = int(x0f), y0 = int(y0f);
+	// in sixteenths of a texel
+	const int fu = int(std::floor((u - 0.5f) * 16.0f)), fv = int(std::floor((v - 0.5f) * 16.0f));
+	const int x0 = fu >> 4, y0 = fv >> 4;
 	const int xa = tex_wrap(x0, w, unit.s_mode), xb = tex_wrap(x0 + 1, w, unit.s_mode);
 	const int ya = tex_wrap(y0, h, unit.t_mode), yb = tex_wrap(y0 + 1, h, unit.t_mode);
-	return rgbaint_t::bilinear_filter(texel(xa, ya), texel(xb, ya), texel(xa, yb), texel(xb, yb), frac8(fu - x0f), frac8(fv - y0f));
+	return filter_texels(masked(xa, ya), masked(xb, ya), masked(xa, yb), masked(xb, yb), fu & 15, fv & 15);
 }
 
-// MIN_BLEND: 0 nearest, 1 linear, 2 nearest on the nearest level, 3 linear on the
-// nearest level, 4 nearest blended between levels, 5 trilinear.  lod is log2 of the
-// texel footprint on the largest level.
-u32 renderer::sample_texture(const texunit &unit, const u32 *palette, float s, float t, float lod, u32 *nearest)
+// The level of detail in sixteenths of a level, as a card works it out (pcipoke,
+// rage128_3d_tex.py r128_tex_lod, r128_tex_slope and r128_tex_far).  S and T are planes
+// divided by Q, so the texels a pixel, say across for S, are (dS Q - S dQ) / Q^2.  n is the
+// largest of those four, before the division.  Then it's log2 n - 2 log2 Q less the bias, with
+// the mantissa less one for log2 of a mantissa, which is what a float's bits already are.
+// The result is rounded up, but for a hair above a sixteenth.  Below 0 the texture is magnified.
+int renderer::texture_lod(const raster_state &rs, float n, float q)
+{
+	constexpr s32 ONE = 0x3f80'0000;        // 1.0f; a level is 1 << 23
+	if (!(n > 0.0f) || !(q > 0.0f) || !std::isfinite(n) || !std::isfinite(q))
+		return -1;
+	const s64 lod = s64(s32(f2u(n)) - ONE) - 2 * s64(s32(f2u(q)) - ONE) - rs.lod_bias;
+	return int((lod + (1 << 19) - (1 << 13)) >> 19);
+}
+
+// MIN_BLEND: 0 nearest, 1 linear, 2 nearest on one level, 3 linear on one level, 4
+// nearest blended between two levels, 5 trilinear.  2 and 3 take the next smaller level
+// as soon as the level of detail has a fraction; drivers set a bias of half a level.
+// mask: texels with alpha 0 don't take part.  Between two levels it's the smaller one whose
+// nearest texel decides whether there's a pixel, and its colour alone if the other's is clear.
+u32 renderer::sample_texture(const texunit &unit, const u32 *palette, float s, float t, int lod, bool mask, u32 *nearest)
 {
 	const int minf = unit.min_filter;
-	if (unit.mip_disable || (minf < 2) || !(lod > 0.0f))
+	if (unit.mip_disable || (minf < 2) || (lod < 0))
 	{
-		const bool linear = (lod > 0.0f) ? BIT(minf, 0) : unit.linear_mag;
-		return sample_level(unit, palette, unit.top, s, t, linear, nearest);
+		const bool linear = (lod >= 0) ? BIT(minf, 0) : unit.linear_mag;
+		return sample_level(unit, palette, unit.top, s, t, linear, mask, nearest);
 	}
 
-	const float level = std::min(lod, float(unit.top));
+	lod = std::min(lod, unit.top * 16);
 	const bool linear = BIT(minf, 0);
 	if (minf >= 4)
 	{
-		const int l0 = int(level);
-		const float f = level - float(l0);
-		const u32 c0 = sample_level(unit, palette, unit.top - l0, s, t, linear, nearest);
-		if ((l0 >= unit.top) || (f <= 0.0f))
+		const int l0 = lod >> 4;
+		const u32 c0 = sample_level(unit, palette, unit.top - l0, s, t, linear, mask, nearest);
+		if (!(lod & 15))
 			return c0;
-		const u32 c1 = sample_level(unit, palette, unit.top - l0 - 1, s, t, linear, nullptr);
-		return rgbaint_t::bilinear_filter(c0, c1, c0, c1, frac8(f), 0);
+		u32 other = ~0U;
+		const u32 c1 = sample_level(unit, palette, unit.top - l0 - 1, s, t, linear, mask, (mask && nearest) ? &other : nullptr);
+		if (mask && nearest)
+		{
+			std::swap(*nearest, other);
+			if (!(other >> 24))
+				return c1;
+		}
+		return blend_levels(c0, c1, lod & 15);
 	}
-	return sample_level(unit, palette, unit.top - int(level + 0.5f), s, t, linear, nearest);
+	return sample_level(unit, palette, unit.top - ((lod + 15) >> 4), s, t, linear, mask, nearest);
 }
 
 // texture combiner; all values 0..1.  i* is the interpolated (diffuse) colour
@@ -1736,7 +1926,7 @@ void renderer::unpack_color(int dtype, u32 p, float &r, float &g, float &b, floa
 }
 
 // One pixel through the 3D pipeline.  lod[n] is texture unit n's level of detail.
-void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const float *lod, bool polygon)
+void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, int step)
 {
 	// 3D scissor (also clamped to the 0-4095 coordinate range)
 	if ((x < rs.sc_left) || (y < rs.sc_top) || (x > rs.sc_right) || (y > rs.sc_bottom))
@@ -1751,12 +1941,9 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 		m_probe.push_back(probe_event{ why, rs.misc, rs.tex_cntl, rs.tex[0].offset[rs.tex[0].top], p.s0, p.t0, probe_texel, old, res, z, zstored });
 	};
 
-	if (polygon && rs.stipple)
-	{
-		const int sx = (x + rs.stipple_x) & 31, sy = (y + rs.stipple_y) & 31;
-		if (!BIT(rs.stipple_rows[sy], (sx & ~7) | (~sx & 7)))
-			return;
-	}
+	u32 pattern = 0;
+	if (rs.rop_pattern && !m_client.render_pattern(x, y, step, pattern))
+		return;
 
 	if (rs.aux_cntl)
 	{
@@ -1786,8 +1973,9 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 	bool zpass = true;
 	if (rs.z_test || rs.stencil)
 	{
-		zaddr = (rs.z_base + surface_offset(u32(x) * rs.z_bytes, u32(y), rs.z_pitch, rs.z_tiled)) & m_vram_mask;
-		zval = u32(double(clamp01(p.z)) * double(rs.z_max));
+		zaddr = (rs.z_base + surface_offset(rs.z_base, u32(x) * rs.z_bytes, u32(y), rs.z_pitch, rs.z_tiled)) & m_vram_mask;
+		// times 2^16 or 2^24, cut (pcipoke, rage128_scenes.py)
+		zval = std::min(u32(double(clamp01(p.z)) * (double(rs.z_max) + 1.0)), rs.z_max);
 		zword = (rs.z_bytes == 2) ? get_u16le(&m_vram[zaddr & ~1]) : get_u32le(&m_vram[zaddr & ~3]);
 		zstored = (zword >> rs.z_shift) & rs.z_max;
 		zpass = !rs.z_test || depth_test(rs.z_func, zval, zstored);
@@ -1816,7 +2004,7 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 			// the chroma key compares the nearest texel before the alpha override
 			u32 nearest = 0;
 			const bool key = (rs.chroma_key || rs.clr_cmp_fn || rs.alpha_mask) && !unit;
-			u32 texel = sample_texture(tu, rs.palette, tu.sec_st ? p.s1 : p.s0, tu.sec_st ? p.t1 : p.t0, lod[unit], key ? &nearest : nullptr);
+			u32 texel = sample_texture(tu, rs.palette, tu.sec_st ? p.s1 : p.s0, tu.sec_st ? p.t1 : p.t0, lod[unit], rs.alpha_mask && !unit, key ? &nearest : nullptr);
 			if (key)
 			{
 				if (rs.alpha_mask && !(nearest >> 24))
@@ -1885,7 +2073,7 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 
 	if (!rs.dst_bpp)
 		return;
-	const u32 old = (rs.blend || (rs.write_mask != ~0U)) ? read_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, rs.dst_tiled) : 0;
+	const u32 old = (rs.blend || rs.rop_dst || (rs.write_mask != ~0U)) ? read_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, rs.dst_tiled) : 0;
 
 	float or_ = r * 255.0f, og = g * 255.0f, ob = b * 255.0f, oa = a * 255.0f;
 	if (rs.blend)
@@ -1906,7 +2094,9 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 		or_ = out[0] * 255.0f; og = out[1] * 255.0f; ob = out[2] * 255.0f; oa = out[3] * 255.0f;
 	}
 
-	const u32 res = pack_color(rs.dst_type, or_, og, ob, oa);
+	u32 res = pack_color(rs.dst_type, or_, og, ob, oa);
+	if (rs.rop != 0xcc)
+		res = rop3(rs.rop, pattern, res, old);
 	if (probe)
 		record('w', zval, zstored, read_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, rs.dst_tiled), res);
 	write_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, (res & rs.write_mask) | (old & ~rs.write_mask), rs.dst_tiled);
@@ -1923,8 +2113,16 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 }
 
 // Only this band's rows are drawn: rows go to the bands in 16-line stripes.
-u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, int band, int bands, const puml::compiled *block)
+u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, int band, int bands, const puml::compiled *block)
 {
+	// The setup engine cuts positions to its sub-pixel grid before anything else, so
+	// edges and every interpolated value follow the moved vertices.  With quarter pixels
+	// a pixel's centre is often exactly on an edge, which the top-left rule decides
+	// (pcipoke, rage128_3d_tri.py r128_tri_cover and rage128_scenes.py).
+	vertex3d v0 = p0, v1 = p1, v2 = p2;
+	for (vertex3d *const v : { &v0, &v1, &v2 })
+		place(rs, *v);
+
 	const float ex1 = v1.x - v0.x, ey1 = v1.y - v0.y;
 	const float ex2 = v2.x - v0.x, ey2 = v2.y - v0.y;
 	const float area = ex1 * ey2 - ex2 * ey1;
@@ -1941,15 +2139,19 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &v0, const ve
 	case 0:
 		return 0;
 	case 1:
-		draw_point(rs, v0, band, bands);
-		draw_point(rs, v1, band, bands);
-		draw_point(rs, v2, band, bands);
-		return 0;
 	case 2:
-		draw_line3d(rs, v0, v1, band, bands);
-		draw_line3d(rs, v1, v2, band, bands);
-		draw_line3d(rs, v2, v0, band, bands);
+	{
+		const vertex3d &c = (rs.flat_vertex == 2) ? p2 : p0;
+		const vertex3d *const p[4] = { &p0, &p1, &p2, &p0 };
+		for (int i = 0; i < 3; i++)
+		{
+			if (face_fn == 1)
+				draw_point(rs, *p[i], c, band, bands);
+			else
+				draw_line3d(rs, *p[i], *p[i + 1], c, band, bands);
+		}
 		return 0;
+	}
 	}
 
 	// flat colour source; the fog factor is still interpolated
@@ -2054,10 +2256,10 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &v0, const ve
 		p.r = val[P_R]; p.g = val[P_G]; p.b = val[P_B]; p.a = val[P_A];
 		p.sr = val[P_SR]; p.sg = val[P_SG]; p.sb = val[P_SB]; p.sf = val[P_SF];
 
-		float lod[2] = { 0.0f, 0.0f };
+		int lod[2] = { -1, -1 };
 		if (rs.textured)
 		{
-			const float iq = persp ? ((val[P_Q] != 0.0f) ? (1.0f / val[P_Q]) : 0.0f) : 1.0f;
+			const float iq = persp ? ((val[P_Q] != 0.0f) ? (RECIPROCAL_ONE / val[P_Q]) : 0.0f) : 1.0f;
 			p.s0 = val[P_S0] * iq; p.t0 = val[P_T0] * iq;
 			p.s1 = val[P_S1] * iq; p.t1 = val[P_T1] * iq;
 
@@ -2067,17 +2269,16 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &v0, const ve
 					continue;
 				const int sp = s_param[unit], tp = t_param[unit];
 
-				// d(S/Q) = (dS - (S/Q) dQ) / Q; without perspective Q is 1 and dQ 0
-				const float s = val[sp] * iq, t = val[tp] * iq;
+				// without perspective Q is 1 and dQ 0
+				const float q = val[P_Q];
 				const float w = float(1 << rs.tex[unit].width_l2), h = float(1 << rs.tex[unit].height_l2);
-				const float dudx = (dx[sp] - s * dx[P_Q]) * iq * w, dvdx = (dx[tp] - t * dx[P_Q]) * iq * h;
-				const float dudy = (dy[sp] - s * dy[P_Q]) * iq * w, dvdy = (dy[tp] - t * dy[P_Q]) * iq * h;
-				const float rho2 = std::max(dudx * dudx + dvdx * dvdx, dudy * dudy + dvdy * dvdy);
-				lod[unit] = ((rho2 > 0.0f) && std::isfinite(rho2)) ? (0.5f * std::log2(rho2)) : 0.0f;
+				const float across = std::max(std::fabs(dx[sp] * q - val[sp] * dx[P_Q]), std::fabs(dy[sp] * q - val[sp] * dy[P_Q])) * w;
+				const float down = std::max(std::fabs(dx[tp] * q - val[tp] * dx[P_Q]), std::fabs(dy[tp] * q - val[tp] * dy[P_Q])) * h;
+				lod[unit] = texture_lod(rs, std::max(across, down), q);
 			}
 		}
 
-		shade_pixel(rs, x, y, p, lod, true);
+		shade_pixel(rs, x, y, p, lod);
 	};
 
 	// With a PUML block the covered pixels of each row are handed over a run at
@@ -2101,16 +2302,15 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &v0, const ve
 			const u32 w = u32(1) << tu.width_l2, h = u32(1) << tu.height_l2;
 			tri.tex_vbase[unit] = tbase & TEX_OFFSET_MASK;
 			tri.tex_pitch[unit] = w * 2;
+			tri.tex_swap[unit] = tile_swap(tbase & TEX_OFFSET_MASK, w * 2);
 			tri.tex_wi[unit] = w;
 			tri.tex_hi[unit] = h;
-			tri.tex_direct[unit] = tu.enabled && (TEXEL_BITS[tu.fmt & 15] == 16) && (((tbase & TEX_OFFSET_MASK) + w * 2 * h) <= AGP_WINDOW_BASE);
+			tri.tex_direct[unit] = tu.enabled && (TEXEL_BITS[tu.fmt & 15] == 16) && !texel_paired(tu.fmt) && (((tbase & TEX_OFFSET_MASK) + w * 2 * h) <= AGP_WINDOW_BASE);
 		}
 		pc.base[RGN_VRAM] = m_vram;
 		pc.mask[RGN_VRAM] = m_vram_mask;
 		pc.base[RGN_STATE] = const_cast<u8 *>(reinterpret_cast<const u8 *>(&rs));
 		pc.base[RGN_TRI] = reinterpret_cast<u8 *>(&tri);
-		pc.base[RGN_STIPPLE] = const_cast<u8 *>(reinterpret_cast<const u8 *>(rs.stipple_rows));
-		pc.mask[RGN_STIPPLE] = sizeof(rs.stipple_rows) - 1;
 		pc.user = this;
 		pc.thread = u32(band);
 	}
@@ -2198,7 +2398,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &v0, const ve
 	return pixels;
 }
 
-// solid shading: CONSTANT_COLOR_C, no specular
+// solid shading: SOLID_COLOR, no specular
 void renderer::apply_solid_color(const raster_state &rs, vertex3d &v)
 {
 	const u32 c = rs.solid_color;
@@ -2221,54 +2421,110 @@ void renderer::direct_st(const raster_state &rs, vertex3d &v)
 	}
 }
 
-void renderer::draw_point(const raster_state &rs, const vertex3d &v, int band, int bands)
+// The setup engine cuts positions toward zero to its sub-pixel grid, or rounds them, then
+// adds the window offset.
+void renderer::place(const raster_state &rs, vertex3d &v)
 {
-	const int y = int(std::floor(v.y));
+	auto grid = [&rs] (float f) { return (rs.round_positions ? std::floor(f * rs.subpixels + 0.5f) : std::trunc(f * rs.subpixels)) / rs.subpixels; };
+	v.x = grid(v.x) + rs.window_x;
+	v.y = grid(v.y) + rs.window_y;
+}
+
+// A point is the one pixel it's in (pcipoke, rage128_3d_geom.py).
+void renderer::draw_point(const raster_state &rs, const vertex3d &v, const vertex3d &flat, int band, int bands)
+{
+	vertex3d p = (rs.shade == SHADE_FLAT) ? flat : v;
+	p.x = v.x;
+	p.y = v.y;
+	place(rs, p);
+	if (!(std::fabs(p.x) < 8192.0f) || !(std::fabs(p.y) < 8192.0f))
+		return;
+	const int y = int(std::floor(p.y));
 	if ((y < 0) || (((y >> 4) % bands) != band))
 		return;
-	const float lod[2] = { 0.0f, 0.0f };
-	vertex3d p = v;
 	direct_st(rs, p);
 	if (rs.shade == SHADE_SOLID)
 		apply_solid_color(rs, p);
-	shade_pixel(rs, int(std::floor(v.x)), y, p, lod, false);
+	const int lod[2] = { -1, -1 };
+	shade_pixel(rs, int(std::floor(p.x)), y, p, lod, 0);
 }
 
-void renderer::draw_line3d(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, int band, int bands)
+// Lines follow OpenGL's diamond exit rule.  Along the longer axis (X at 45 degrees) a pixel is
+// drawn if the line passes its middle, or starts inside its diamond, and doesn't end inside it.
+// On the other axis it's the pixel the line is in there; exactly between two, the lower one, but
+// the higher one if the line is level or upright.  The first pixel drawn has the first vertex's
+// colour, and each further one an equal step more.  This gives every pixel of 454 lines on a card
+// (pcipoke, rage128_3d_geom.py r128_geom_line and r128_geom_ramp).
+void renderer::draw_line3d(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &flat, int band, int bands)
 {
-	const float lod[2] = { 0.0f, 0.0f };
-	const float dx = v1.x - v0.x, dy = v1.y - v0.y;
-	const float len = std::max(std::fabs(dx), std::fabs(dy));
-	if (!std::isfinite(len))
+	constexpr s32 ONE = 16, HALF = ONE / 2;
+	vertex3d e0 = v0, e1 = v1;
+	place(rs, e0);
+	place(rs, e1);
+	for (const float f : { e0.x, e0.y, e1.x, e1.y })
+		if (!(std::fabs(f) < 8192.0f))
+			return;
+	const s32 a[2] = { s32(e0.x * ONE), s32(e0.y * ONE) }, b[2] = { s32(e1.x * ONE), s32(e1.y * ONE) };
+	const int m = (std::abs(b[0] - a[0]) >= std::abs(b[1] - a[1])) ? 0 : 1;
+	const s32 length = std::abs(b[m] - a[m]), across = b[1 - m] - a[1 - m];
+	if (!length)
 		return;
-	const int steps = std::clamp(int(std::ceil(len)), 1, 8192);
-	for (int i = 0; i < steps; i++)
+	const int dir = (b[m] > a[m]) ? 1 : -1;
+
+	auto inside = [m] (const s32 *q, int p, int n) {
+		return (std::abs(q[m] - p * ONE - HALF) + std::abs(q[1 - m] - n * ONE - HALF)) < HALF;
+	};
+
+	const int lod[2] = { -1, -1 };
+	int count = 0;
+	for (int p = a[m] >> 4, last = b[m] >> 4; p != last + dir; p += dir)
 	{
-		const float f = float(i) / float(steps);
-		vertex3d p;
-		p.x = v0.x + dx * f;
-		p.y = v0.y + dy * f;
-		p.z = v0.z + (v1.z - v0.z) * f;
-		p.w = v0.w + (v1.w - v0.w) * f;
-		p.r = v0.r + (v1.r - v0.r) * f;
-		p.g = v0.g + (v1.g - v0.g) * f;
-		p.b = v0.b + (v1.b - v0.b) * f;
-		p.a = v0.a + (v1.a - v0.a) * f;
-		p.sr = v0.sr + (v1.sr - v0.sr) * f;
-		p.sg = v0.sg + (v1.sg - v0.sg) * f;
-		p.sb = v0.sb + (v1.sb - v0.sb) * f;
-		p.sf = v0.sf + (v1.sf - v0.sf) * f;
-		p.s0 = v0.s0 + (v1.s0 - v0.s0) * f;
-		p.t0 = v0.t0 + (v1.t0 - v0.t0) * f;
-		p.s1 = v0.s1 + (v1.s1 - v0.s1) * f;
-		p.t1 = v0.t1 + (v1.t1 - v0.t1) * f;
-		const int y = int(std::floor(p.y));
-		if ((y < 0) || (((y >> 4) % bands) != band))
+		const s32 middle = p * ONE + HALF;
+		const s32 along = (middle - a[m]) * dir;        // from the start to the pixel's middle
+
+		// the place on the other axis, times length
+		const s64 at = s64(a[1 - m]) * length + s64(along) * across, pixel = s64(length) * ONE;
+		int n = int((at >= 0) ? (at / pixel) : ((at - pixel + 1) / pixel));
+		if (across && (at == n * pixel))
+			n--;
+		if ((!((along > 0) && (along <= length)) && !inside(a, p, n)) || inside(b, p, n))
 			continue;
-		direct_st(rs, p);
+
+		const int step = count++;
+		const float f = float(step * ONE) / float(length);
+		const int x = m ? n : p, y = m ? p : n;
+		if ((x < 0) || (y < 0) || (((y >> 4) % bands) != band))
+			continue;
+
+		auto blend = [f] (float from, float to) { return from + (to - from) * f; };
+		vertex3d v;
+		v.x = float(x);
+		v.y = float(y);
+		v.z = blend(v0.z, v1.z);
+		v.w = blend(v0.w, v1.w);
+		v.r = blend(v0.r, v1.r);
+		v.g = blend(v0.g, v1.g);
+		v.b = blend(v0.b, v1.b);
+		v.a = blend(v0.a, v1.a);
+		v.sr = blend(v0.sr, v1.sr);
+		v.sg = blend(v0.sg, v1.sg);
+		v.sb = blend(v0.sb, v1.sb);
+		v.sf = blend(v0.sf, v1.sf);
+		v.s0 = blend(v0.s0, v1.s0);
+		v.t0 = blend(v0.t0, v1.t0);
+		v.s1 = blend(v0.s1, v1.s1);
+		v.t1 = blend(v0.t1, v1.t1);
+		direct_st(rs, v);
 		if (rs.shade == SHADE_SOLID)
-			apply_solid_color(rs, p);
-		shade_pixel(rs, int(std::floor(p.x)), y, p, lod, false);
+		{
+			apply_solid_color(rs, v);
+		}
+		else if (rs.shade == SHADE_FLAT)
+		{
+			v.r = flat.r; v.g = flat.g; v.b = flat.b; v.a = flat.a;
+			v.sr = flat.sr; v.sg = flat.sg; v.sb = flat.sb;
+		}
+		shade_pixel(rs, x, y, v, lod, step);
 	}
 }
 

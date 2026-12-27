@@ -14,6 +14,8 @@
     it's been fetched: vertex buffers become inline vertices, and indirect buffers just their packets.
     pcipoke's tools/rage128_capture.py reads it.
 
+    Version 2 is from when tiled surfaces got the layout a card has; before, tiles went row by row.
+
     The file is little-endian 32-bit words.  A header of eight (MAGIC, VERSION, vendor and device ID, VRAM size, 1 if it's
     a whole picture, draws, 0, 0), then records.  The first word has the kind in 31:28:
 
@@ -157,7 +159,7 @@ public:
 
 private:
 	static constexpr u32 MAGIC = 0x38323152;            // "R128"
-	static constexpr u32 VERSION = 1;
+	static constexpr u32 VERSION = 2;
 	static constexpr size_t LIMIT = size_t(128) << 20;  // words
 
 	void start(u32 kind, u32 value)

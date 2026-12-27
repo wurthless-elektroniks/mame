@@ -55,24 +55,26 @@
           flat/Gouraud shading, two texture units with the combiners,
           perspective correction, mipmapping with per-pixel LOD, nearest,
           bilinear and trilinear filtering, Z test/write,
-          stencil, vertex fog, polygon stipple, alpha test and alpha
-          blending.
+          stencil, vertex fog, alpha test, alpha blending and ROP3s,
+          with a pattern for polygon stipples.  Lines, points and wireframe.
         - Scaler blits (SCALE_* registers) with alpha blending, which is
           how the Mac OS X accelerator draws the mouse cursor.
         - Bus-master GUI DMA from the frame buffer to system memory.
+        - The time drawing takes: commands wait and the status registers read
+          busy as on a 90 MHz Rage 128 GL (other models get the same speed).
 
     TODO:
-        - Tiled scanout (CRTC_OFFSET_CNTL TILE_EN, CRTC2_TILE_EN); textures,
-          2D source/destination, the 3D colour and Z buffers and the SURFACEn
-          aperture windows use the 86Box tile layout
+        - Tiled scanout (CRTC_OFFSET_CNTL TILE_EN, CRTC2_TILE_EN), and the
+          layout textures have with bit 30 of their offset alone
         - CRTC2, LVDS/TMDS panel scaling (registers are kept)
-        - Dithering, table fog, LOD bias, VQ/S3TC textures (datatype 0)
+        - Dithering, table fog, VQ/S3TC textures (datatype 0)
         - Direct (non-CCE) setup engine: the GDI GradientFill path in the
           Windows NT driver programs RED_X_INC...ALPHA_START (0x1a40-0x1a6c)
           and a trigger that hasn't been decoded
         - Trapezoid GUI primitives; packets 0x26, 0x27 and 0x2e
         - Scaler blocks (CNTL_SCALING/CNTL_TRANS_SCALING): source tiling,
-          the source start phase in the filtered path, YUV sources
+          the source start phase in the filtered path; YUV sources are
+          converted as textures are, and filtered with 8-bit weights
         - WAIT_UNTIL's waits for bus master channels and the overlay
         - DVD sub-picture (0x540-0x588) and motion compensation
           (0x1840-0x1898, IDCT at 0x1f80-0x1fbc) blocks, used by the Mac OS X
@@ -90,13 +92,6 @@
               blend function
             - GUI DMA register names (BM_QUEUE_STATUS 0xa10, 0xa50 table
               pointer) and the descriptor direction
-            - polygon stipple bit and row order
-            - TEX_PALETTE_WR_INDEX (0x1968) taking the entry number in its
-              low byte
-            - the texture level layout, taken from 86Box: the base level in
-              PRIM_TEX_n_OFFSET_C slot TEX_SIZE - TEX_MIN_SIZE (Mac OS X's
-              "reverse order"), 2^TEX_PITCH texels wide
-            - CI4 nibble order
             - chip revisions: the Win9x driver only knows Rage 128 GL/VR
               revisions 2 and 3, but the Apple card reports revision 0
               (confirmed on hardware for the Apple card)
@@ -222,16 +217,26 @@ DEFINE_DEVICE_TYPE(ATI_RAGE128PF,        ati_rage128pf_device,        "rage128pf
 
 namespace {
 
-// A hack in place of 3D engine timing, which isn't emulated: the engine finishes
-// everything at once, so games that present as fast as the card allows (Unreal
-// blits each frame to the screen without waiting for vblank) draw far more frames
-// per emulated second than the real card could.  With this set, a second present
-// of a 3D frame within one refresh holds the CPU until the next vblank, so they
-// present at most once per refresh.  Set RAGE128_PRESENT_CAP=0 to turn it off.
-#ifndef RAGE128_PRESENT_CAP
-#define RAGE128_PRESENT_CAP 1
-#endif
-constexpr bool PRESENT_CAP = RAGE128_PRESENT_CAP;
+// How long the engine takes, in its own clocks, measured on a Rage 128 GL with a 90 MHz engine
+// and 100 MHz memory (pcipoke, rage128_3d_time.py).  Everything is drawn as soon as its command
+// arrives; the time it would have taken goes to engine_settle(), which holds up the commands
+// behind it.  The 3D is in the renderer's prim_clocks().  Not measured, and so not counted:
+// 2D lines, mono patterns, host data beyond its pixels, and bus transfers.
+constexpr double ENGINE_CLOCK = 90'000'000.0;
+constexpr float CLOCKS_BYTE_FILL = 1.0f / 16;
+constexpr float CLOCKS_BYTE_FILL_TILED = 1.0f / 12;
+constexpr float CLOCKS_BYTE_COPY = 1.0f / 7.5f;
+constexpr float CLOCKS_PIXEL_SCALE = 0.5f;
+constexpr float CLOCKS_PIXEL_SCALE_FILTER = 0.6f;
+constexpr float CLOCKS_VERTEX_DWORD = 6.0f;
+constexpr float CLOCKS_STATE_REG = 4.0f;        // a write to the 3D state,
+constexpr float CLOCKS_TEX_CNTL = 66.0f;        // more for TEX_CNTL_C, flushing or not,
+constexpr float CLOCKS_PURGE = 65.0f;           // and for PC_GUI_CTLSTAT
+
+// The commands behind are held once the engine is this far behind.  The card's FIFOs and pipeline
+// hold about as much of a game's drawing, and the timer goes off less often than for each triangle.
+const attotime ENGINE_QUEUE = attotime::from_usec(100);
+constexpr float ENGINE_SETTLE = 1000.0f;        // clocks collected before looking at the time
 
 // whether a ROP3 depends on the source: bit (P<<2 | S<<1 | D) gives the result,
 // so compare the S=1 bits with the S=0 bits
@@ -572,6 +577,8 @@ void ati_rage128_device::device_start()
 	m_vline_timer = timer_alloc(FUNC(ati_rage128_device::vline_tick), this);
 	m_flip_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
 	m_trig_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
+	m_engine_timer = timer_alloc(FUNC(ati_rage128_device::engine_tick), this);
+	m_engine_work = 0.0f;
 
 	m_renderer = std::make_unique<renderer>(*this, static_cast<render_client &>(*this), m_vram, m_vram_size, m_regs, m_tex_palette);
 	m_renderer->register_save();
@@ -584,7 +591,6 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_flip_pending));
 	save_item(NAME(m_trig_inside));
 	save_item(NAME(m_frame_count));
-	save_item(NAME(m_present_frame));
 	save_item(NAME(m_int_status));
 	save_item(NAME(m_crtc_vblank_save));
 	save_item(NAME(m_irq_state));
@@ -654,6 +660,8 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_packet_header));
 	save_item(NAME(m_packet_remaining));
 	save_item(NAME(m_stalled));
+	save_item(NAME(m_engine_behind));
+	save_item(NAME(m_engine_free));
 	save_item(STRUCT_MEMBER(m_held, reg));
 	save_item(STRUCT_MEMBER(m_held, data));
 	save_item(STRUCT_MEMBER(m_held, mem_mask));
@@ -769,7 +777,6 @@ void ati_rage128_device::device_reset()
 	m_flip_pending = false;
 	m_trig_inside = false;
 	m_frame_count = 0;
-	m_present_frame = ~0U;
 	m_int_status = 0;
 	m_crtc_vblank_save = false;
 	m_irq_state = false;
@@ -967,7 +974,7 @@ u32 ati_rage128_device::surface_xlate(u32 addr) const
 		if (!pitch || (addr < lower) || (addr >= upper))
 			continue;
 		const u32 off = addr - lower;
-		return (lower + tile_offset(off % pitch, off / pitch, pitch)) & m_vram_mask;
+		return (lower + tile_offset(off % pitch, off / pitch, pitch, tile_swap(lower, pitch))) & m_vram_mask;
 	}
 	return addr;
 }
@@ -1014,8 +1021,9 @@ void ati_rage128_device::host_reg_w(u32 reg, u32 data, u32 mem_mask)
 }
 
 // A register write from the host.  Those from 0x1000 on go through the engine's command
-// FIFO, so with a WAIT_UNTIL holding it up they queue behind it, as does an indirect
-// buffer; the others take effect at once.  The CCE's packets also wait while it's stopped.
+// FIFO, so with a WAIT_UNTIL or a busy engine holding it up they queue behind it, as does
+// an indirect buffer; the others take effect at once.  The CCE's packets also wait while
+// it's stopped.
 void ati_rage128_device::engine_w(u32 reg, u32 data, u32 mem_mask)
 {
 	reg &= (MMIO_SIZE - 1) & ~3;
@@ -1024,15 +1032,19 @@ void ati_rage128_device::engine_w(u32 reg, u32 data, u32 mem_mask)
 		target = m_regs[MM_INDEX / 4] & (MMIO_SIZE - 1) & ~3;
 
 	const bool engine = (target >= 0x1000) || (target == PM4_IW_INDSIZE);
-	if ((m_stalled && engine) || (!cce_freerun() && pm4_fifo_window(target)))
+	if ((held_up() && engine) || (!cce_freerun() && pm4_fifo_window(target)))
 	{
 		if (m_held_count >= HELD_MAX)
 		{
 			// the bus would be held up here; not expected, as drivers check for room first
-			logerror("too many register writes held up (WAIT_UNTIL %08x, PM4_MICRO_CNTL %08x)\n", m_regs[WAIT_UNTIL / 4], m_regs[PM4_MICRO_CNTL / 4]);
-			while (m_stalled)
+			logerror("too many register writes held up (WAIT_UNTIL %08x, PM4_MICRO_CNTL %08x%s)\n", m_regs[WAIT_UNTIL / 4], m_regs[PM4_MICRO_CNTL / 4],
+					m_engine_behind ? ", engine busy" : "");
+			while (held_up() && (m_held_count >= HELD_MAX))
 			{
-				m_regs[WAIT_UNTIL / 4] = 0;
+				if (m_engine_behind)
+					m_engine_behind = false;
+				else
+					m_regs[WAIT_UNTIL / 4] = 0;
 				cce_run();
 			}
 			if (m_held_count >= HELD_MAX)
@@ -1051,9 +1063,33 @@ void ati_rage128_device::engine_w(u32 reg, u32 data, u32 mem_mask)
 		capture_host_write(target, data, mem_mask);
 #endif
 		reg_w(reg, data, mem_mask);
+		engine_settle();
 		if (m_stalled)
 			cce_run();
 	}
+}
+
+// Turn the work collected into time.  The engine starts on it when it's done with what it has,
+// and once it has too much, nothing goes on until it's finished.
+void ati_rage128_device::engine_settle()
+{
+	if (m_engine_work <= 0.0f)
+		return;
+	const attotime now = machine().time();
+	m_engine_free = std::max(m_engine_free, now) + attotime::from_double(m_engine_work / ENGINE_CLOCK);
+	m_engine_work = 0.0f;
+	const attotime left = m_engine_free - now;
+	if (left > ENGINE_QUEUE)
+	{
+		m_engine_behind = true;
+		m_engine_timer->adjust(left);
+	}
+}
+
+TIMER_CALLBACK_MEMBER(ati_rage128_device::engine_tick)
+{
+	m_engine_behind = false;
+	cce_run();
 }
 
 /***************************************************************************
@@ -1184,16 +1220,18 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return m_regs[reg / 4] & ~0x8000'00ffU;
 
 	case GUI_STAT:
-		// The engine executes immediately, so report 64 free FIFO slots and idle,
-		// except while a host data rectangle started through the registers waits
-		// for data (see host_data_w()).  A real card then reads 0xac000040, and
-		// 0xad000040 before a mono transfer has started drawing (pcipoke,
-		// rage128_2d_host.py r128_host_stream).
+		// 64 free FIFO slots and idle, unless something holds up the commands, the
+		// engine still has work, or a host data rectangle started through the
+		// registers waits for data (see host_data_w()).  A real card then reads
+		// 0xac000040, and 0xad000040 before a mono transfer has started drawing
+		// (pcipoke, rage128_2d_host.py r128_host_stream).
+		if (held_up())
+			return stalled_status(64 - std::min<u32>(std::max<u32>(cce_waiting(), 1) - 1, 64));
 		if ((m_host.active || m_host.npend) && !m_host.packet)
 			return 0xac00'0040 | (m_host.started ? 0 : 0x0100'0000);
-		if (m_stalled)
-			return stalled_status(64 - std::min<u32>(std::max<u32>(cce_waiting(), 1) - 1, 64));
-		return m_held_count ? stalled_status(64) : 64;
+		if (m_held_count)
+			return stalled_status(64);
+		return (engine_busy() ? 0x8000'0000 : 0) | 64;
 
 	case PM4_FIFO_FREE:
 		// The Mac OS 9 resource manager polls bits 7:0 (or 8:0) here for free PIO
@@ -1203,11 +1241,13 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 
 	case PM4_STAT:
 		// Bits 11:0 are the free FIFO entries and bit 31 is busy.  Packets run
-		// as soon as they arrive, so except behind a WAIT_UNTIL or with the CCE
-		// stopped the whole FIFO is free and the CCE idle.  Mac OS X waits for at
-		// least 6 free entries in mode 7 before each submission and silently drops
-		// the buffer if it never sees them.
-		return (m_stalled || m_held_count) ? stalled_status(pm4_fifo_free()) : pm4_fifo_depth();
+		// as soon as they arrive, so except behind a WAIT_UNTIL or a busy engine or
+		// with the CCE stopped the whole FIFO is free and the CCE idle.  Mac OS X
+		// waits for at least 6 free entries in mode 7 before each submission and
+		// silently drops the buffer if it never sees them.
+		if (held_up() || m_held_count)
+			return stalled_status(pm4_fifo_free());
+		return (engine_busy() ? 0x8000'0000 : 0) | pm4_fifo_depth();
 
 	case PM4_BUFFER_ADDR:
 		return m_regs[PM4_BUFFER_OFFSET / 4] + m_regs[PM4_BUFFER_DL_RPTR / 4] * 4;
@@ -1292,6 +1332,7 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 	case SC_BOTTOM_RIGHT_C:     return 0;
 	case MISC_3D_STATE_CNTL_REG: return m_regs[reg / 4] & 0xc7ff'73ff;
 	case Z_STEN_CNTL_C:         return m_regs[reg / 4] & 0x0777'7076;
+	case SETUP_CNTL_PM4:        return m_regs[SETUP_CNTL / 4];
 	case DP_CNTL:               return (m_regs[reg / 4] & ~0x7U) | m_dp_cntl;
 	case DP_DATATYPE:           return m_dp_datatype;
 	case DP_MIX:                return m_dp_mix;
@@ -1323,6 +1364,11 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		return;
 	}
 
+	if (reg >= DST_PITCH_OFFSET_C)
+		m_engine_work += CLOCKS_STATE_REG + ((reg == TEX_CNTL_C) ? CLOCKS_TEX_CNTL : 0.0f);
+	else if (reg == PC_GUI_CTLSTAT)
+		m_engine_work += CLOCKS_PURGE;
+
 	if (reg >= HOST_DATA0 && reg <= HOST_DATA_LAST)
 	{
 		m_regs[reg / 4] = val;
@@ -1344,6 +1390,24 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 
 	switch (reg)
 	{
+	// two views of the same fields: what was written last counts (pcipoke, rage128_3d_tri.py r128_3d_regs)
+	case SCALE_3D_CNTL:
+		m_regs[reg / 4] = val;
+		m_regs[MISC_3D_STATE_CNTL_REG / 4] = (m_regs[MISC_3D_STATE_CNTL_REG / 4] & ~(SCALE_MISC_SAME | (SCALE_MISC_SHIFTED << 2)))
+				| (val & SCALE_MISC_SAME) | ((val & SCALE_MISC_SHIFTED) << 2);
+		return;
+
+	case MISC_3D_STATE_CNTL_REG:
+		m_regs[reg / 4] = val;
+		m_regs[SCALE_3D_CNTL / 4] = (m_regs[SCALE_3D_CNTL / 4] & ~(SCALE_MISC_SAME | SCALE_MISC_SHIFTED))
+				| (val & SCALE_MISC_SAME) | ((val >> 2) & SCALE_MISC_SHIFTED);
+		return;
+
+	// another way to write part of SETUP_CNTL
+	case SETUP_CNTL_PM4:
+		m_regs[SETUP_CNTL / 4] = (m_regs[SETUP_CNTL / 4] & ~SETUP_PM4_MASK) | (val & SETUP_PM4_MASK);
+		return;
+
 	case MM_DATA:
 	{
 		// VRAM writes through MM_DATA skip the aperture swapper, though reads use it
@@ -2546,6 +2610,9 @@ void ati_rage128_device::gui_reset()
 	m_packet_count = 0;
 	m_packet_remaining = 0;
 	m_stalled = false;
+	m_engine_behind = false;
+	m_engine_free = attotime::zero;
+	m_engine_work = 0.0f;
 	m_held_head = m_held_count = 0;
 	m_ib_level = 0;
 }
@@ -2591,7 +2658,10 @@ void ati_rage128_device::gmc_w(u32 data)
 		m_regs[CLR_CMP_MASK / 4] = 0xffff'ffff;
 	}
 	if (!(data & GMC_3D_FCN_EN))
+	{
 		m_regs[MISC_3D_STATE_CNTL_REG / 4] &= ~0x300U;
+		m_regs[SCALE_3D_CNTL / 4] &= ~0xc0U;
+	}
 
 	const u32 def_ofs = m_regs[DEFAULT_OFFSET / 4] & 0x03ff'ffff;
 	const u32 def_pitch = m_regs[DEFAULT_PITCH / 4] & 0x3ff;
@@ -2923,6 +2993,15 @@ void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_pt
 	m_renderer->write_pixel(m_dst_offset, pitch, bpp, x, y, res, m_dst_tile);
 }
 
+// the time for a rectangle's pixels inside the scissor
+void ati_rage128_device::engine_rect(s32 x, s32 y, s32 w, s32 h, float clocks)
+{
+	const s32 cols = std::min(x + w - 1, m_sc_right) - std::max({ x, m_sc_left, 0 }) + 1;
+	const s32 rows = std::min(y + h - 1, m_sc_bottom) - std::max({ y, m_sc_top, 0 }) + 1;
+	if ((cols > 0) && (rows > 0))
+		m_engine_work += float(cols) * float(rows) * clocks;
+}
+
 // A rectangle leaves DST_X and DST_Y where they were: a real card doesn't move
 // DST_Y down past the rectangle as the mach64 does, for fills, blits and host
 // data alike (pcipoke, rage128_2d.py, rage128_2d_blit.py, rage128_2d_host.py).
@@ -2952,6 +3031,10 @@ void ati_rage128_device::gui_trigger_rect()
 		return;
 	}
 	m_rect_left = (x_step > 0) ? m_dst_x : (m_dst_x - w + 1);
+
+	const bool reads = (source >= SRC_SOURCE_MEMORY) && rop_uses_source(BIT(m_dp_mix, 16, 8));
+	engine_rect(m_rect_left, (y_step > 0) ? m_dst_y : (m_dst_y - h + 1), w, h,
+			bpp * (reads ? CLOCKS_BYTE_COPY : m_dst_tile ? CLOCKS_BYTE_FILL_TILED : CLOCKS_BYTE_FILL));
 
 	LOGENGINE("rect %dx%d at %d,%d src %d,%d%s source %d dtype %d rop %02x dir %d/%d\n", w, h, m_dst_x, m_dst_y,
 			m_src_x, m_src_y, rop_uses_source(BIT(m_dp_mix, 16, 8)) ? "" : " (unused)", source, m_dp_datatype & 0xf,
@@ -3081,25 +3164,8 @@ void ati_rage128_device::gui_trigger_rect()
 		if (!queue)
 			m_renderer->wait_for_vram_span(src_lo, src_hi, false);
 
-		// at most one present per refresh: a second one holds the CPU until vblank
 		if (present)
-		{
 			m_renderer->frames().presents++;
-			// A held present lands in the next refresh, so it counts against that one:
-			// a further present before the following vblank is held too.
-			bool held = false;
-			if (PRESENT_CAP && (m_present_frame == m_frame_count))
-			{
-				device_execute_interface *const cpu = machine().scheduler().currently_executing();
-				if (cpu)
-				{
-					cpu->spin_until_time(m_screen->time_until_vblank_start());
-					held = true;
-					m_renderer->frames().throttled++;
-				}
-			}
-			m_present_frame = m_frame_count + (held ? 1 : 0);
-		}
 		if (queue)
 		{
 			m_renderer->frames().queued++;
@@ -3248,6 +3314,7 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 
 	m_host.active = false;
 	m_host.npend = 0;
+	engine_rect(m_dst_x, m_dst_y, w, h, bpp * CLOCKS_BYTE_COPY);
 	LOGENGINE("host blit %dx%d at %d,%d queued, dtype %d rop %02x\n", w, h, m_dst_x, m_dst_y, m_dp_datatype & 0xf, rop);
 
 	host_job &j = m_renderer->new_host_job();
@@ -3482,7 +3549,7 @@ void ati_rage128_device::host_pixel(u32 src, bool draw)
 		if (clip_test(m_host.x, m_host.y))
 		{
 			const int bpp = dst_bpp();
-			const u32 blk = (m_dst_offset + surface_offset(u32(m_host.x) * bpp, u32(m_host.y), dst_pitch_bytes(), m_dst_tile))
+			const u32 blk = (m_dst_offset + surface_offset(m_dst_offset, u32(m_host.x) * bpp, u32(m_host.y), dst_pitch_bytes(), m_dst_tile))
 					& m_vram_mask & ~15U;
 			if (!m_host.blk_valid || (blk != m_host.blk))
 			{
@@ -3678,6 +3745,7 @@ void ati_rage128_device::scaler_blit()
 
 	if (!src_w || !src_h || !dst_w || !dst_h || !bpp || !TEXEL_BITS[src_fmt])
 		return;
+	m_engine_work += float(dst_w) * float(dst_h) * CLOCKS_PIXEL_SCALE;
 	gart_flush();
 
 	const u32 tl = m_regs[SC_TOP_LEFT_C / 4], br = m_regs[SC_BOTTOM_RIGHT_C / 4];
@@ -3773,6 +3841,7 @@ void ati_rage128_device::scale_block(const u32 *b)
 			j.w, j.h, j.dst_x, j.dst_y, j.dtype, BIT(m_dp_mix, 16, 8));
 	if (!j.w || !j.h || !j.bpp || !TEXEL_BITS[j.src_fmt] || !j.src_pitch)
 		return;
+	engine_rect(j.dst_x, j.dst_y, j.w, j.h, j.replicate ? CLOCKS_PIXEL_SCALE : CLOCKS_PIXEL_SCALE_FILTER);
 	m_host.active = false;
 	m_host.npend = 0;
 #ifdef RAGE128_CAPTURE
@@ -3809,11 +3878,11 @@ void ati_rage128_device::scale_block(const u32 *b)
 	// rows written.  The extents are conservative: whole 16-line tiles of the
 	// destination, and the extra source row and column the filter reads.
 	const u64 vram_size = u64(m_vram_mask) + 1;
-	const u64 src_pitch_bytes = (u64(j.src_pitch) * std::max(TEXEL_BITS[j.src_fmt], 8)) >> 3;
+	const u64 src_pitch_bytes = (u64(j.src_pitch) * TEXEL_BITS[j.src_fmt]) >> 3;
 	const u64 src_last_row = u64(j.sy0) + ((u64(j.y_phase) + u64(j.h - 1) * j.y_inc) >> 16) + 1;
 	const u64 src_start = u64(j.src_base) + u64(j.sy0) * src_pitch_bytes;
 	const u64 src_end = u64(j.src_base) + (src_last_row + 2) * src_pitch_bytes;
-	j.direct16 = (TEXEL_BITS[j.src_fmt] == 16) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
+	j.direct16 = (TEXEL_BITS[j.src_fmt] == 16) && !texel_paired(j.src_fmt) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
 
 	bool parallel = m_renderer->threaded() && ((u64(j.w) * u64(j.h)) >= 4096) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
 	const s32 dy0 = std::max<s32>(j.dst_y, 0), dy1 = j.dst_y + j.h - 1;
@@ -4042,6 +4111,10 @@ void ati_rage128_device::card_write32(u32 addr, u32 data, bm_client client)
 u32 ati_rage128_device::render_read32(u32 addr) { return card_read32(addr); }
 void ati_rage128_device::render_plot(int x, int y, u32 color) { plot(x, y, color, true, -1); }
 bool ati_rage128_device::render_clip_test(int x, int y) const { return clip_test(x, y); }
+bool ati_rage128_device::render_pattern(int x, int y, int step, u32 &color) const
+{
+	return pattern_pixel(x, y, color, (step >= 0) ? int(BIT(m_regs[BRUSH_Y_X / 4], 16, 5) + step) : -1);
+}
 u32 ati_rage128_device::render_compare(u32 src, u32 dst) const { return color_compare_keep(src, dst); }
 
 void ati_rage128_device::cce_write(u32 data)
@@ -4139,13 +4212,13 @@ u32 ati_rage128_device::cce_waiting() const
 	return count;
 }
 
-// Room in the CCE's primary FIFO.  Behind a wait, packets fill the 64-entry command FIFO
-// first, unless an indirect buffer is in the way.  A stopped CCE takes two dwords out.
+// Room in the CCE's primary FIFO.  Behind a wait or a busy engine, packets fill the 64-entry
+// command FIFO first, unless an indirect buffer is in the way.  A stopped CCE takes two dwords out.
 u32 ati_rage128_device::pm4_fifo_free() const
 {
 	const u32 depth = pm4_fifo_depth();
 	u32 used;
-	if (!m_stalled)
+	if (!held_up())
 		used = std::max<u32>(m_held_count, 2) - 2;
 	else if (m_ib_level)
 		used = m_held_count;
@@ -4155,20 +4228,21 @@ u32 ati_rage128_device::pm4_fifo_free() const
 }
 
 // GUI_STAT and PM4_STAT while something waits: busy, ENG_EV_BUSY (bit 21) behind a
-// WAIT_UNTIL, and bits 17:16 when the CCE is held up, or stopped with packets waiting
+// WAIT_UNTIL (left out behind a busy engine; not checked on a card), and bits 17:16 when
+// the CCE is held up, or stopped with packets waiting
 u32 ati_rage128_device::stalled_status(u32 free) const
 {
-	const bool cce = !m_stalled || ((cce_pio_mode() || cce_bm_mode()) && (cce_waiting() > 65));
+	const bool cce = !held_up() || ((cce_pio_mode() || cce_bm_mode()) && (cce_waiting() > 65));
 	return 0x8000'0000 | (m_stalled ? 0x0020'0000 : 0) | (cce ? 0x0003'0000 : 0) | free;
 }
 
-// Run the command stream until there's nothing left or a WAIT_UNTIL holds it up: the
-// indirect buffer in progress, then host writes held behind an earlier wait, then the
-// ring.  With FREERUN clear only register writes go on.  edges are the window's ends the
+// Run the command stream until there's nothing left, or a WAIT_UNTIL or a busy engine holds
+// it up: the indirect buffer in progress, then host writes held behind an earlier wait, then
+// the ring.  With FREERUN clear only register writes go on.  edges are the window's ends the
 // raster has just passed.
 void ati_rage128_device::cce_run(u32 edges)
 {
-	if (m_cce_running)
+	if (m_cce_running || m_engine_behind)
 		return;
 	if (m_stalled && !wait_done(edges))
 		return;
@@ -4231,11 +4305,17 @@ void ati_rage128_device::cce_run(u32 edges)
 		}
 		else
 			break;
+		if (m_engine_work >= ENGINE_SETTLE)
+			engine_settle();
 	}
-	while (!m_stalled || wait_done(0));
+	while (!m_engine_behind && (!m_stalled || wait_done(0)));
+	engine_settle();
 
 	m_cce_running = false;
-	m_renderer->kick_render();
+	if (m_engine_behind)
+		m_renderer->kick_if_idle();
+	else
+		m_renderer->kick_render();
 
 	if (ring && !(cntl & PM4_BUFFER_CNTL_NOUPDATE) && m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4])
 		card_write32(m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4], m_regs[PM4_BUFFER_DL_RPTR / 4] & (size - 1), BM_PTR);
@@ -4746,6 +4826,14 @@ bool ati_rage128_device::fetch_vertex(u32 f, const u32 *&src, const u32 *end, ve
 
 	auto flt = [&src] () { return u2f(*src++); };
 
+	// A colour or fog factor is multiplied by 256, cut to a whole number and limited to
+	// 0-255 before it's interpolated (pcipoke, rage128_3d_tri.py r128_tri_colour).  The
+	// limit shows: Mac OS X's Chess sends 1.28 for its lit board.
+	auto colour = [&flt] () {
+		const float c = std::floor(flt() * 256.0f);
+		return (c > 0.0f) ? std::min(c, 255.0f) : 0.0f;     // also catches NaN
+	};
+
 	v.x = flt();
 	v.y = flt();
 	v.z = flt();
@@ -4757,12 +4845,12 @@ bool ati_rage128_device::fetch_vertex(u32 f, const u32 *&src, const u32 *end, ve
 
 	if (f & VC_FRMT_DIFFUSE_BGR)
 	{
-		v.b = flt() * 255.0f;
-		v.g = flt() * 255.0f;
-		v.r = flt() * 255.0f;
+		v.b = colour();
+		v.g = colour();
+		v.r = colour();
 	}
 	if (f & VC_FRMT_DIFFUSE_A)
-		v.a = flt() * 255.0f;
+		v.a = colour();
 	if (f & VC_FRMT_DIFFUSE_ARGB)
 	{
 		const u32 c = *src++;
@@ -4773,12 +4861,12 @@ bool ati_rage128_device::fetch_vertex(u32 f, const u32 *&src, const u32 *end, ve
 	}
 	if (f & VC_FRMT_SPEC_BGR)
 	{
-		v.sb = flt() * 255.0f;
-		v.sg = flt() * 255.0f;
-		v.sr = flt() * 255.0f;
+		v.sb = colour();
+		v.sg = colour();
+		v.sr = colour();
 	}
 	if (f & VC_FRMT_SPEC_F)
-		v.sf = flt() * 255.0f;
+		v.sf = colour();
 	if (f & VC_FRMT_SPEC_FRGB)
 	{
 		const u32 c = *src++;
@@ -4800,10 +4888,6 @@ bool ati_rage128_device::fetch_vertex(u32 f, const u32 *&src, const u32 *end, ve
 	if (f & VC_FRMT_RHW2)
 		src++;
 
-	// window offset: X in bits 31:20, Y in bits 19:4
-	const u32 wofs = m_regs[WINDOW_XY_OFFSET / 4];
-	v.x += float(s32(wofs) >> 20);
-	v.y += float(s16((wofs >> 4) & 0xffff));
 	return true;
 }
 
@@ -4897,36 +4981,42 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 
 	const std::vector<vertex3d> &verts = m_verts;
 	const size_t n = verts.size();
+	if (prim >= 4)      // lines and points don't show it
+		m_engine_work += float(n) * float(vertex_dwords(vc_format)) * CLOCKS_VERTEX_DWORD;
+	auto draw = [this] (u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2) {
+		m_engine_work += m_renderer->prim_clocks(kind, v0, v1, v2);
+		m_renderer->queue_prim(kind, v0, v1, v2);
+	};
 	switch (prim)
 	{
 	case 1:     // points
 		for (size_t i = 0; i < n; i++)
-			m_renderer->queue_prim(PRIM_POINT, verts[i], verts[i], verts[i]);
+			draw(PRIM_POINT, verts[i], verts[i], verts[i]);
 		break;
 	case 2:     // lines
 		for (size_t i = 0; i + 1 < n; i += 2)
-			m_renderer->queue_prim(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
+			draw(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
 		break;
 	case 3:     // line strip
 		for (size_t i = 0; i + 1 < n; i++)
-			m_renderer->queue_prim(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
+			draw(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
 		break;
 	case 4:     // triangle list
 	case 7:     // "type 2" triangles behave like a list here
 		for (size_t i = 0; i + 2 < n; i += 3)
-			m_renderer->queue_prim(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
+			draw(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
 		break;
 	case 5:     // fan
 		for (size_t i = 1; i + 1 < n; i++)
-			m_renderer->queue_prim(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1]);
+			draw(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1]);
 		break;
 	case 6:     // strip
 		for (size_t i = 0; i + 2 < n; i++)
 		{
 			if (i & 1)
-				m_renderer->queue_prim(PRIM_TRIANGLE, verts[i + 1], verts[i], verts[i + 2]);
+				draw(PRIM_TRIANGLE, verts[i + 1], verts[i], verts[i + 2]);
 			else
-				m_renderer->queue_prim(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
+				draw(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
 		}
 		break;
 	default:

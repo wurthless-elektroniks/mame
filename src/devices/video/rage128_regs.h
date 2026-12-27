@@ -382,9 +382,14 @@ inline constexpr int PLL_POST_DIV[8] = { 1, 2, 4, 8, 3, 16, 6, 12 };
 // bytes per pixel for each engine datatype (0 means unsupported)
 inline constexpr int DTYPE_BYTES[16] = { 0, 0, 1, 2, 2, 3, 4, 1, 1, 1, 0, 2, 2, 0, 4, 2 };
 
-// bits per texel for each texture datatype; 13 is the undocumented 8:8 alpha/intensity
-// format (86Box found it in Serious Sam), 0 is VQ/S3TC and isn't supported
-inline constexpr int TEXEL_BITS[16] = { 0, 4, 8, 16, 16, 24, 32, 8, 8, 8, 16, 16, 16, 16, 32, 16 };
+// Bits per texel for each texture datatype, as measured (pcipoke, rage128_3d_tex.py).
+// CI4 (1) takes a byte a texel, with the index in its low nibble; 10 is 8-bit alpha over an
+// 8-bit index, 13 alpha over intensity (86Box found it in Serious Sam).  0 is VQ and isn't
+// supported.  RGB888 (5) is for the 2D scaler: as a texture, a card reads it a byte a texel.
+inline constexpr int TEXEL_BITS[16] = { 0, 8, 8, 16, 16, 24, 32, 8, 8, 8, 16, 16, 16, 16, 32, 16 };
+
+// 4:2:2 datatypes, whose chroma is in the other half of an aligned dword
+inline bool texel_paired(int fmt) { return (fmt == 11) || (fmt == 12); }
 
 // texture offsets: bits 25:0 address the card (bit 25 selects the AGP/GART half),
 // bits 31:30 select a tiled layout
@@ -414,23 +419,34 @@ inline u32 aperture_swap(u32 data, int mode)
 
 // Tiled surfaces: 64-byte x 16-line tiles of 1 KiB, stored row by row, so byte xb of
 // line y lands at 16 * pitch * (y / 16) + 1024 * (xb / 64) + 64 * (y % 16) + xb % 64
-// from the surface base.  Only defined for a pitch that is a nonzero multiple of 64
-// bytes; anything else is linear.  After 86Box, which notes that the programming
-// guide misprints the third term.
-inline u32 tile_offset(u32 xb, u32 y, u32 pitch)
-{
-	return 16 * pitch * (y / 16) + 1024 * (xb / 64) + 64 * (y % 16) + (xb % 64);
-}
-
+// from the surface base (the programming guide misprints the third term).  But in every
+// other row of tiles, that address is XORed with tile_swap().  The 2D engine, SURFACE
+// windows, textures and Z buffers of a real card all do it (pcipoke, rage128_2d_tile.py,
+// rage128_3d_tex.py and rage128_scenes.py).  Only for a pitch that is a nonzero multiple of
+// 64 bytes; anything else is linear here, though a card tiles it in a way nobody can use.
 inline bool tile_pitch_ok(u32 pitch)
 {
 	return pitch && !(pitch & 63);
 }
 
-// byte offset of byte xb of line y in a surface, tiled or linear
-inline u32 surface_offset(u32 xb, u32 y, u32 pitch, bool tiled)
+// by how many tiles the pitch and how many KiB the base are a multiple of: 2 or 4 swap
+// neighbours, 8 also the halves of each group of eight
+inline u32 tile_swap(u32 base, u32 pitch)
 {
-	return (tiled && tile_pitch_ok(pitch)) ? tile_offset(xb, y, pitch) : (y * pitch + xb);
+	const u32 k = (base >> 10) | (pitch >> 6);
+	return ((base & 0x3ff) || (k & 1)) ? 0 : (k & 7) ? 0x0400 : 0x1400;
+}
+
+inline u32 tile_offset(u32 xb, u32 y, u32 pitch, u32 swap)
+{
+	// (the base is aligned to twice the swap's top bit, so this is as good as the address)
+	return (16 * pitch * (y / 16) + 1024 * (xb / 64) + 64 * (y % 16) + (xb % 64)) ^ (BIT(y, 4) ? swap : 0);
+}
+
+// byte offset from the base of byte xb of line y in a surface, tiled or linear
+inline u32 surface_offset(u32 base, u32 xb, u32 y, u32 pitch, bool tiled)
+{
+	return (tiled && tile_pitch_ok(pitch)) ? tile_offset(xb, y, pitch, tile_swap(base, pitch)) : (y * pitch + xb);
 }
 
 // SURFACEn_INFO PITCHSEL (bits 4:0): bytes per line; 0 turns the window off
@@ -454,7 +470,19 @@ inline constexpr u32 TEX_AMASK_ENABLE      = 1U << 13;     // name assumed, afte
 // SCALE_3D_CNTL
 inline constexpr u32 SCALE_TEX_MAP_ALPHA_IN_TEXTURE = 1U << 30;
 
-// texture wrap modes (PRIM_TEX_CNTL_C bits 9:8 and 12:11)
+// SETUP_CNTL
+inline constexpr u32 SETUP_SUBPIX_4BIT     = 1U << 19;     // 4 sub-pixel bits rather than 2
+inline constexpr u32 SETUP_PM4_MASK        = 0x003f'c1b8;  // the bits SETUP_CNTL_PM4 writes
+
+// Fields that SCALE_3D_CNTL and MISC_3D_STATE_CNTL_REG share.  SCALE_3D_FN and
+// SCALE_PIX_REP are two bits further up in the second, the others (combining alpha,
+// table fog, the blend factors and the alpha test's function) in the same place.
+inline constexpr u32 SCALE_MISC_SAME       = 0x07ff'7000;
+inline constexpr u32 SCALE_MISC_SHIFTED    = 0x0000'01c0;  // in SCALE_3D_CNTL
+
+// Texture wrap modes (PRIM_TEX_CNTL_C bits 9:8 and 12:11).  TEX_BORDER is OpenGL's old
+// CLAMP: S or T is held to 0 to 1, so the filter blends in up to half of the border colour
+// and point sampling none of it.
 enum : int
 {
 	TEX_WRAP = 0,

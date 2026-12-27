@@ -34,6 +34,7 @@ public:
 	virtual u32 render_read32(u32 addr) = 0;                        // system memory, on the emulation thread only
 	virtual void render_plot(int x, int y, u32 color) = 0;          // one pixel through the 2D engine
 	virtual bool render_clip_test(int x, int y) const = 0;          // the 2D scissors
+	virtual bool render_pattern(int x, int y, int step, u32 &color) const = 0;  // the brush, for a line's pixel number step if not negative; false leaves the pixel alone
 	virtual u32 render_compare(u32 src, u32 dst) const = 0;         // the 2D colour compare: bits that may change
 
 protected:
@@ -259,6 +260,7 @@ private:
 	emu_timer *m_flip_timer;
 	bool m_trig_inside;         // the raster is in the CRTC_GUI_TRIG_VLINE window
 	emu_timer *m_trig_timer;
+	emu_timer *m_engine_timer;
 
 	// cursor
 	u32 m_cursor_offset;
@@ -296,6 +298,9 @@ private:
 	bool m_cce_24bpp;           // SET_MODE_24BPP: X in packet scissors counts 3-byte pixels
 	bool m_cce_running;         // in cce_run(), always false between accesses
 	bool m_stalled;             // a WAIT_UNTIL holds up the command stream
+	bool m_engine_behind;       // the engine's work does, until m_engine_timer
+	attotime m_engine_free;     // when the engine is done with all it has
+	float m_engine_work;        // clocks not in m_engine_free yet, 0 between accesses
 	held_write m_held[HELD_MAX];
 	u32 m_held_head, m_held_count;
 	ib_state m_ib[3];
@@ -307,7 +312,6 @@ private:
 	// drawing: the 3D pipeline, and the 2D operations that go to its threads
 	std::unique_ptr<rage128::renderer> m_renderer;
 	std::vector<rage128::vertex3d> m_verts;
-	u32 m_present_frame;        // the vblank count at the last present (see PRESENT_CAP)
 
 	bool m_surf_on;             // a SURFACEn window is enabled
 
@@ -404,6 +408,7 @@ private:
 	void host_data_w(u32 data, bool last);
 	void host_data_decode(u32 data);
 	void host_pixel(u32 src, bool draw = true);
+	void engine_rect(s32 x, s32 y, s32 w, s32 h, float clocks);
 	void scaler_blit();
 	void scale_block(const u32 *b);
 	void gui_dma_run(u32 table);
@@ -414,6 +419,10 @@ private:
 	void cce_run(u32 edges = 0);
 	void cce_start_indirect(u32 addr, u32 dwords);
 	bool wait_done(u32 edges) const;
+	bool held_up() const { return m_stalled || m_engine_behind; }
+	bool engine_busy() const { return m_engine_free > machine().time(); }
+	void engine_settle();
+	TIMER_CALLBACK_MEMBER(engine_tick);
 	u32 cce_waiting() const;
 	bool cce_ring_enabled() const;
 	bool cce_freerun() const;
@@ -437,6 +446,7 @@ private:
 	virtual u32 render_read32(u32 addr) override;
 	virtual void render_plot(int x, int y, u32 color) override;
 	virtual bool render_clip_test(int x, int y) const override;
+	virtual bool render_pattern(int x, int y, int step, u32 &color) const override;
 	virtual u32 render_compare(u32 src, u32 dst) const override;
 };
 

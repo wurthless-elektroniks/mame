@@ -65,11 +65,17 @@ inline constexpr bool PRESENT_QUEUE = RAGE128_PRESENT_QUEUE;
 inline constexpr bool PUML_ENABLE = RAGE128_PUML;
 inline constexpr bool PUML_VERIFY = RAGE128_PUML_VERIFY;
 
-// The regions a PUML block sees: VRAM, the raster_state, the triangle's planes and the stipple rows
-enum : int { RGN_VRAM = 0, RGN_STATE, RGN_TRI, RGN_STIPPLE };
+// The regions a PUML block sees: VRAM, the raster_state and the triangle's planes
+enum : int { RGN_VRAM = 0, RGN_STATE, RGN_TRI };
 
 // plane order, as in draw_triangle
 enum : int { PL_Z, PL_R, PL_G, PL_B, PL_A, PL_SR, PL_SG, PL_SB, PL_SF, PL_Q, PL_S0, PL_T0, PL_S1, PL_T1, PL_COUNT };
+
+// A card's 1 / Q comes out a little low, by 2^-17 for a Q of 1 and by about half of that on
+// average.  So a coordinate that's exactly on a sixteenth of a texel gets the filter weights of
+// the one before, and a picture drawn 1:1 with bilinear filtering is blurred by a sixteenth
+// (pcipoke, rage128_3d_tex.py).
+inline constexpr float RECIPROCAL_ONE = 1.0f - 0x1p-18f;
 
 inline u8 clamp8(float v)
 {
@@ -122,28 +128,33 @@ struct raster_state
 	bool textured;
 	bool perspective;
 	bool premultiply;       // the setup engine multiplies S and T by RHW
+	s32 lod_bias;           // taken off the level of detail, in 2^-23 levels
 	u32 tex_amask;          // forced texture alpha when TEX_MAP_ALPHA_IN_TEXTURE is clear
 	int shade;              // SHADE_SOLID, SHADE_FLAT or SHADE_GOURAUD
 	int flat_vertex;        // vertex giving the colour in flat shading
-	u32 solid_color;        // CONSTANT_COLOR_C, for solid shading
+	u32 solid_color;        // SOLID_COLOR, for solid shading
 	u32 fpu_setup;
+	float subpixels;        // positions a pixel, 4 or 16
+	bool round_positions;   // to the nearest of them, not cut toward zero
+	float window_x, window_y;   // added to every position
 
 	u32 dst_base, dst_pitch;
 	int dst_type, dst_bpp;
 	bool dst_tiled;
+	u32 dst_swap;           // tile_swap() of the destination
 	u32 write_mask;
 	s32 sc_left, sc_top, sc_right, sc_bottom;
 	u32 aux_cntl;
 	s32 aux[3][4];
-	bool stipple;
-	int stipple_x, stipple_y;
-	u32 stipple_rows[32];
+	u8 rop;                 // ROP3 with the finished pixel as the source; PUML only does copies
+	bool rop_pattern, rop_dst;      // what else it uses.  The 2D brush's registers need the emulation thread.
 
 	u32 tex_cntl, misc;
 	bool z_test, z_write, stencil;
 	int z_func, z_width, z_bytes, z_shift;
 	bool z_tiled;
 	u32 z_base, z_pitch, z_max;     // z_pitch in bytes
+	u32 z_swap;             // tile_swap() of the Z buffer
 	u8 sten_ref, sten_mask, sten_wmask;
 	int sten_func, sten_fail_op, sten_zpass_op, sten_zfail_op;
 
@@ -161,7 +172,7 @@ struct raster_state
 	u32 clr_cmp_clr, clr_cmp_msk;
 	u32 chroma_clr, chroma_msk;
 
-	bool sync;              // samples system memory, so can't leave the emulation thread
+	bool sync;              // samples system memory or uses a pattern, so can't leave the emulation thread
 	u32 palette[256];       // texture palette, for palettised textures only
 };
 
@@ -177,6 +188,7 @@ struct puml_tri
 	u32 tex_vbase[2], tex_pitch[2]; // VRAM byte address, bytes per line (16-bit texels)
 	u32 tex_wi[2], tex_hi[2];       // size in texels
 	u32 tex_direct[2];              // 16-bit and wholly in VRAM, so read directly
+	u32 tex_swap[2];                // tile_swap()
 };
 
 // 3D primitives waiting for the render threads, each with its state
@@ -332,8 +344,7 @@ public:
 		u32 flips = 0;
 		u32 screen_blits = 0;       // copies to the screen,
 		u32 presents = 0;           // those of a 3D frame,
-		u32 throttled = 0;          // held until vblank,
-		u32 queued = 0;             // or queued behind the frame
+		u32 queued = 0;             // and those queued behind it
 	};
 
 	// regs and tex_palette are the chip's own: the register file, dword-indexed, and the texture
@@ -351,7 +362,9 @@ public:
 	void setup_raster_state();
 	const raster_state &state() const { return m_rs; }
 	void queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2);
+	float prim_clocks(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2) const;   // the time it takes on a card
 	void kick_full_batch() { if (m_pending->prims.size() >= RENDER_BATCH_PRIMS) kick_render(); }
+	void kick_if_idle();    // or full: more will follow soon
 
 	// 2D operations for the render threads
 	void queue_fill(const fill_job &f);
@@ -523,7 +536,8 @@ private:
 	void render_batch_band(const render_batch &batch, int band, int bands);
 	static void apply_solid_color(const raster_state &rs, vertex3d &v);
 	static void direct_st(const raster_state &rs, vertex3d &v);
-	u32 draw_triangle(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, int band, int bands, const puml::compiled *block = nullptr);
+	static void place(const raster_state &rs, vertex3d &v);
+	u32 draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, int band, int bands, const puml::compiled *block = nullptr);
 	std::string puml_key(const raster_state &rs) const;
 	bool puml_generate(const raster_state &rs, puml::block &b) const;
 	const puml::compiled *puml_block(const raster_state &rs);
@@ -531,11 +545,12 @@ private:
 	static void puml_fetch_texture(puml::builder &g, int unit, const texunit &tu, int s, int t, int texel, int nearest, int fzero, int fone);
 	void puml_verify_pixel(const puml::compiled &code, puml::ctx &pc, puml::frame &pf, const raster_state &rs, int x, int y, const std::function<void ()> &cpp);
 	void puml_flush_log();
-	void draw_point(const raster_state &rs, const vertex3d &v, int band, int bands);
-	void draw_line3d(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, int band, int bands);
-	void shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const float *lod, bool polygon);
-	u32 sample_texture(const texunit &unit, const u32 *palette, float s, float t, float lod, u32 *nearest);
-	u32 sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, u32 *nearest);
+	void draw_point(const raster_state &rs, const vertex3d &v, const vertex3d &flat, int band, int bands);
+	void draw_line3d(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &flat, int band, int bands);
+	void shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, int step = -1);     // step: along a line
+	static int texture_lod(const raster_state &rs, float n, float q);
+	u32 sample_texture(const texunit &unit, const u32 *palette, float s, float t, int lod, bool mask, u32 *nearest);
+	u32 sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, bool mask, u32 *nearest);
 	u32 decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) const;
 	static void combine(u32 cntl, bool first, float tr, float tg, float tb, float ta, float ir, float ig, float ib, float ia,
 			float cr, float cg, float cb, float ca, float &or_, float &og, float &ob, float &oa);
@@ -547,15 +562,15 @@ private:
 inline u32 renderer::read_pixel(u32 base, u32 pitch, int bpp, int x, int y, bool tiled) const
 {
 	const u32 xb = u32(x) * bpp;
-	const u32 addr = base + surface_offset(xb, u32(y), pitch, tiled);
+	const u32 addr = base + surface_offset(base, xb, u32(y), pitch, tiled);
 	switch (bpp)
 	{
 	case 1: return m_vram[addr & m_vram_mask];
 	case 2: return get_u16le(&m_vram[addr & m_vram_mask & ~1]);
 	case 3:
 		return m_vram[addr & m_vram_mask]
-				| (m_vram[(base + surface_offset(xb + 1, u32(y), pitch, tiled)) & m_vram_mask] << 8)
-				| (m_vram[(base + surface_offset(xb + 2, u32(y), pitch, tiled)) & m_vram_mask] << 16);
+				| (m_vram[(base + surface_offset(base, xb + 1, u32(y), pitch, tiled)) & m_vram_mask] << 8)
+				| (m_vram[(base + surface_offset(base, xb + 2, u32(y), pitch, tiled)) & m_vram_mask] << 16);
 	case 4: return get_u32le(&m_vram[addr & m_vram_mask & ~3]);
 	default: return 0;
 	}
@@ -564,15 +579,15 @@ inline u32 renderer::read_pixel(u32 base, u32 pitch, int bpp, int x, int y, bool
 inline void renderer::write_pixel(u32 base, u32 pitch, int bpp, int x, int y, u32 data, bool tiled)
 {
 	const u32 xb = u32(x) * bpp;
-	const u32 addr = base + surface_offset(xb, u32(y), pitch, tiled);
+	const u32 addr = base + surface_offset(base, xb, u32(y), pitch, tiled);
 	switch (bpp)
 	{
 	case 1: m_vram[addr & m_vram_mask] = u8(data); break;
 	case 2: put_u16le(&m_vram[addr & m_vram_mask & ~1], data); break;
 	case 3:
 		m_vram[addr & m_vram_mask] = u8(data);
-		m_vram[(base + surface_offset(xb + 1, u32(y), pitch, tiled)) & m_vram_mask] = u8(data >> 8);
-		m_vram[(base + surface_offset(xb + 2, u32(y), pitch, tiled)) & m_vram_mask] = u8(data >> 16);
+		m_vram[(base + surface_offset(base, xb + 1, u32(y), pitch, tiled)) & m_vram_mask] = u8(data >> 8);
+		m_vram[(base + surface_offset(base, xb + 2, u32(y), pitch, tiled)) & m_vram_mask] = u8(data >> 16);
 		break;
 	case 4: put_u32le(&m_vram[addr & m_vram_mask & ~3], data); break;
 	}
