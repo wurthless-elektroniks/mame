@@ -52,11 +52,13 @@
           relies on.  The microcode is accepted but packets are interpreted
           directly.
         - 3D: Type 3 vertex packets rendered with a software rasteriser:
-          flat/Gouraud shading, two texture units with the combiners,
+          flat/Gouraud shading, two texture units with the combiners and
+          texture lighting,
           perspective correction, mipmapping with per-pixel LOD, nearest,
           bilinear and trilinear filtering, Z test/write,
-          stencil, vertex fog, alpha test, alpha blending and ROP3s,
-          with a pattern for polygon stipples.  Lines, points and wireframe.
+          stencil, vertex and table fog, alpha test, alpha blending,
+          dithering and ROP3s, with a pattern for polygon stipples.  Lines,
+          points and wireframe.
         - Scaler blits (SCALE_* registers) with alpha blending, which is
           how the Mac OS X accelerator draws the mouse cursor.
         - Bus-master GUI DMA from the frame buffer to system memory.
@@ -67,7 +69,7 @@
         - Tiled scanout (CRTC_OFFSET_CNTL TILE_EN, CRTC2_TILE_EN), and the
           layout textures have with bit 30 of their offset alone
         - CRTC2, LVDS/TMDS panel scaling (registers are kept)
-        - Dithering, table fog, VQ/S3TC textures (datatype 0)
+        - VQ/S3TC textures (datatype 0)
         - Direct (non-CCE) setup engine: the GDI GradientFill path in the
           Windows NT driver programs RED_X_INC...ALPHA_START (0x1a40-0x1a6c)
           and a trigger that hasn't been decoded
@@ -562,6 +564,7 @@ void ati_rage128_device::device_start()
 		w[0] = w[1] = 0;
 	std::fill(std::begin(m_tex_palette), std::end(m_tex_palette), 0);
 	m_tex_pal_index = 0;
+	std::fill(std::begin(m_fog_table), std::end(m_fog_table), 0);
 	std::fill(std::begin(m_packet), std::end(m_packet), 0);
 	std::fill(std::begin(m_held), std::end(m_held), held_write{ });
 	std::fill(std::begin(m_ib), std::end(m_ib), ib_state{ });
@@ -580,7 +583,7 @@ void ati_rage128_device::device_start()
 	m_engine_timer = timer_alloc(FUNC(ati_rage128_device::engine_tick), this);
 	m_engine_work = 0.0f;
 
-	m_renderer = std::make_unique<renderer>(*this, static_cast<render_client &>(*this), m_vram, m_vram_size, m_regs, m_tex_palette);
+	m_renderer = std::make_unique<renderer>(*this, static_cast<render_client &>(*this), m_vram, m_vram_size, m_regs, m_tex_palette, m_fog_table);
 	m_renderer->register_save();
 
 	save_item(NAME(m_regs));
@@ -676,6 +679,7 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_ib_level));
 	save_item(NAME(m_tex_palette));
 	save_item(NAME(m_tex_pal_index));
+	save_item(NAME(m_fog_table));
 }
 
 void ati_rage128_device::device_pre_save()
@@ -1330,6 +1334,7 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 	case DP_GUI_MASTER_CNTL_C:
 	case SC_TOP_LEFT_C:
 	case SC_BOTTOM_RIGHT_C:     return 0;
+	case FOG_TABLE_DATA:        return m_fog_table[m_regs[FOG_TABLE_INDEX / 4] & ((m_regs[MISC_3D_STATE_CNTL_REG / 4] & 0x300) ? 0xff : 1)];
 	case MISC_3D_STATE_CNTL_REG: return m_regs[reg / 4] & 0xc7ff'73ff;
 	case Z_STEN_CNTL_C:         return m_regs[reg / 4] & 0x0777'7076;
 	case SETUP_CNTL_PM4:        return m_regs[SETUP_CNTL / 4];
@@ -1771,11 +1776,10 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 	// engine's destination, GUI master control and scissor.  The Mac OS X
 	// accelerator sets up its 2D blits through them alone: after its GUI soft
 	// reset it never writes DP_GUI_MASTER_CNTL, so without this every rectangle
-	// it draws has destination datatype 0.  The 3D state keeps reading its own
-	// copies; whether 2D writes reach the context registers isn't known, so they
-	// don't here.  On a real card the copies load their twins with every side
-	// effect, DP_GUI_MASTER_CNTL_C's DP_CNTL bits included, whatever SCALE_3D_FN
-	// is, and read 0 (pcipoke, rage128_2d_gmc.py r128_gmc_c_copies).
+	// it draws has destination datatype 0.  On a real card the copies load their
+	// twins with every side effect, DP_GUI_MASTER_CNTL_C's DP_CNTL bits included,
+	// whatever SCALE_3D_FN is, and read 0 (pcipoke, rage128_2d_gmc.py
+	// r128_gmc_c_copies).  It works the other way round too: see load_context().
 	case DST_PITCH_OFFSET_C:
 	case DP_GUI_MASTER_CNTL_C:
 	case SC_TOP_LEFT_C:
@@ -1786,6 +1790,12 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		reg_w(twins[(reg - DST_PITCH_OFFSET_C) / 4], val, ~0U);
 		return;
 	}
+
+	// one register with two addresses (pcipoke, rage128_3d_pipe.py r128_pipe_mask, r128_pipe_regs)
+	case PLANE_3D_MASK_C:
+	case DP_WRITE_MASK:
+		m_regs[PLANE_3D_MASK_C / 4] = m_regs[DP_WRITE_MASK / 4] = val;
+		return;
 
 	case DP_CNTL:
 		// directions and Y major in m_dp_cntl; the rest (DST_LAST_PEL) in m_regs.
@@ -1869,6 +1879,18 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		m_tex_palette[m_tex_pal_index++] = entry;
 		return;
 	}
+
+	// Entries can't be written while SCALE_3D_FN is 0, but the index still moves on
+	// (pcipoke, rage128_3d_fog.py).
+	case FOG_TABLE_INDEX:
+		m_regs[reg / 4] = val & 0xff;
+		return;
+
+	case FOG_TABLE_DATA:
+		if (m_regs[MISC_3D_STATE_CNTL_REG / 4] & 0x300)
+			m_fog_table[m_regs[FOG_TABLE_INDEX / 4]] = u8(val);
+		m_regs[FOG_TABLE_INDEX / 4] = (m_regs[FOG_TABLE_INDEX / 4] + 1) & 0xff;
+		return;
 
 	case SCALE_DST_HEIGHT_WIDTH:
 		m_regs[reg / 4] = val;
@@ -2654,7 +2676,7 @@ void ati_rage128_device::gmc_w(u32 data)
 		m_regs[AUX_SC_CNTL / 4] &= ~0x15U;
 	if (data & GMC_WR_MSK_DIS)
 	{
-		m_regs[DP_WRITE_MASK / 4] = 0xffff'ffff;
+		m_regs[PLANE_3D_MASK_C / 4] = m_regs[DP_WRITE_MASK / 4] = 0xffff'ffff;
 		m_regs[CLR_CMP_MASK / 4] = 0xffff'ffff;
 	}
 	if (!(data & GMC_3D_FCN_EN))
@@ -3730,10 +3752,7 @@ void ati_rage128_device::scaler_blit()
 	const u32 x_inc = m_regs[SCALE_X_INC / 4], y_inc = m_regs[SCALE_Y_INC / 4];
 	const u32 hacc = m_regs[SCALE_HACC / 4], vacc = m_regs[SCALE_VACC / 4];
 
-	// the destination format comes from the 3D context's GUI master control
-	int dtype = BIT(m_regs[DP_GUI_MASTER_CNTL_C / 4], 8, 4);
-	if (!dtype)
-		dtype = m_dp_datatype & 0xf;
+	const int dtype = m_dp_datatype & 0xf;
 	const int bpp = DTYPE_BYTES[dtype];
 
 	const u32 misc = m_regs[MISC_3D_STATE_CNTL_REG / 4];
@@ -3748,9 +3767,10 @@ void ati_rage128_device::scaler_blit()
 	m_engine_work += float(dst_w) * float(dst_h) * CLOCKS_PIXEL_SCALE;
 	gart_flush();
 
+	load_context();
 	const u32 tl = m_regs[SC_TOP_LEFT_C / 4], br = m_regs[SC_BOTTOM_RIGHT_C / 4];
 	const u32 dpitch = m_dst_pitch * 8 * ((bpp == 3) ? 1 : bpp);
-	const u32 wmask = m_regs[PLANE_3D_MASK_C / 4] & m_regs[DP_WRITE_MASK / 4];
+	const u32 wmask = m_regs[DP_WRITE_MASK / 4];
 
 	for (int row = 0; row < dst_h; row++)
 	{
@@ -4836,7 +4856,8 @@ bool ati_rage128_device::fetch_vertex(u32 f, const u32 *&src, const u32 *end, ve
 
 	v.x = flt();
 	v.y = flt();
-	v.z = flt();
+	// Z is limited to 0-1 here, not in each pixel (pcipoke, rage128_3d_pipe.py r128_pipe_range)
+	v.z = std::clamp(flt(), 0.0f, 1.0f);
 	v.w = (f & VC_FRMT_RHW) ? flt() : 1.0f;
 	v.r = v.g = v.b = v.a = 255.0f;
 	v.sr = v.sg = v.sb = 0.0f;
@@ -4901,6 +4922,19 @@ bool ati_rage128_device::fetch_vertex_mem(u32 f, u32 addr, vertex3d &v)
 	return fetch_vertex(f, p, buf + n, v);
 }
 
+// The 3D engine draws where the 2D engine does: the destination, its datatype, the raster
+// operation and the scissors exist once, whichever address they're written by (pcipoke,
+// rage128_3d_pipe.py r128_pipe_regs).  Here the 2D engine has them; this puts them where the
+// renderer reads them.
+void ati_rage128_device::load_context()
+{
+	constexpr u32 GMC_SHARED = 0x07ff'fff0;
+	m_regs[DST_PITCH_OFFSET_C / 4] = ((m_dst_offset >> 5) & 0x1f'ffff) | ((m_dst_pitch & 0x3ff) << 21) | (m_dst_tile ? 0x8000'0000 : 0);
+	m_regs[DP_GUI_MASTER_CNTL_C / 4] = (m_regs[DP_GUI_MASTER_CNTL_C / 4] & ~GMC_SHARED) | (gmc_r() & GMC_SHARED);
+	m_regs[SC_TOP_LEFT_C / 4] = (u32(m_sc_top & 0xffff) << 16) | (m_sc_left & 0xffff);
+	m_regs[SC_BOTTOM_RIGHT_C / 4] = (u32(m_sc_bottom & 0xffff) << 16) | (m_sc_right & 0xffff);
+}
+
 void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inline_data, u32 inline_count, u32 vb_addr, const u32 *indices, u32 index_count)
 {
 	const int prim = vc_cntl & 0xf;
@@ -4908,7 +4942,12 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	const u32 num = vc_cntl >> 16;
 	const u32 stride = vertex_dwords(vc_format) * 4;
 
+	// a 2D DP_GUI_MASTER_CNTL turns 3D drawing off (pcipoke, rage128_3d_pipe.py r128_pipe_regs)
+	if (!(m_regs[MISC_3D_STATE_CNTL_REG / 4] & 0x300))
+		return;
+
 	gart_flush();
+	load_context();
 	m_renderer->setup_raster_state();
 	const raster_state &rs = m_renderer->state();
 #ifdef RAGE128_CAPTURE

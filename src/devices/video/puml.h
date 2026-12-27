@@ -32,7 +32,7 @@
         per-pixel ordered (side effect) region
       - registers live in a puml::frame; a backend may keep some of them
         in host registers (a static map, as UML's backends do), the rest
-        stay in the frame ("cold"): I0-I31, F0-F31, V0-V15, P0-P15
+        stay in the frame ("cold"): I0-I31, F0-F31, V0-V31, P0-P15
       - from one call to the next, only registers the block may read before
         writing them carry over through the frame; every other register is
         scratch, and a backend needn't store it back (the arm64 backend
@@ -92,7 +92,7 @@ namespace puml {
 // generous register file costs only frame space; generators stay simple.
 constexpr int REG_I = 32;           // integer registers I0-I31 (32 or 64 bits)
 constexpr int REG_F = 32;           // scalar float registers F0-F31 (f32 or f64)
-constexpr int REG_V = 16;           // vector registers V0-V15 (four 32-bit lanes: I4 or F4)
+constexpr int REG_V = 32;           // vector registers V0-V31 (four 32-bit lanes: I4 or F4)
 constexpr int REG_P = 16;           // predicate registers P0-P15
 constexpr int MAX_REGIONS = 16;     // memory regions per block
 constexpr int MAX_HELPERS = 16;     // C helpers per block

@@ -223,6 +223,8 @@ enum : u32
 	SCALE_DST_X_Y           = 0x19b0,
 	SCALE_DST_HEIGHT_WIDTH  = 0x19b4,
 	SCALE_3D_CNTL           = 0x1a00,
+	FOG_TABLE_INDEX         = 0x1a14,
+	FOG_TABLE_DATA          = 0x1a18,
 	SCALE_3D_DATATYPE       = 0x1a20,       // name assumed; the Mac OS X cursor puts the source format here
 	CLR_CMP_CLR_3D          = 0x1a24,
 	CLR_CMP_MSK_3D          = 0x1a28,
@@ -461,6 +463,7 @@ inline constexpr u32 TEX_STENCIL_ENABLE    = 1U << 3;
 inline constexpr u32 TEX_TEXMAP_ENABLE     = 1U << 4;
 inline constexpr u32 TEX_SEC_TEXMAP_ENABLE = 1U << 5;
 inline constexpr u32 TEX_FOG_ENABLE        = 1U << 7;
+inline constexpr u32 TEX_DITHER_ENABLE     = 1U << 8;
 inline constexpr u32 TEX_ALPHA_ENABLE      = 1U << 9;
 inline constexpr u32 TEX_ALPHA_TEST_ENABLE = 1U << 10;
 inline constexpr u32 TEX_SPEC_LIGHT_ENABLE = 1U << 11;
@@ -468,6 +471,9 @@ inline constexpr u32 TEX_CHROMA_KEY_ENABLE = 1U << 12;
 inline constexpr u32 TEX_AMASK_ENABLE      = 1U << 13;     // name assumed, after the Rage Pro's TEX_AMASK_AEN; effect checked on hardware
 
 // SCALE_3D_CNTL
+inline constexpr u32 SCALE_DITHER_TABLE    = 1U << 1;       // rather than error diffusion
+inline constexpr u32 SCALE_DITHER_RESET    = 1U << 3;       // DITHER_INIT: diffusion starts each row afresh; no table while blending
+inline constexpr u32 SCALE_ROUND_EN        = 1U << 4;
 inline constexpr u32 SCALE_TEX_MAP_ALPHA_IN_TEXTURE = 1U << 30;
 
 // SETUP_CNTL

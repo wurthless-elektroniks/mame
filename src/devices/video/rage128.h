@@ -306,6 +306,7 @@ private:
 	ib_state m_ib[3];
 	u32 m_ib_level;
 	u32 m_tex_palette[256];
+	u8 m_fog_table[256];
 	u8 m_tex_pal_index;         // TEX_PALETTE_WR_INDEX, advanced by TEX_PALETTE_WR
 	gart_entry m_gart_cache[GART_CACHE_SIZE];
 
@@ -437,6 +438,7 @@ private:
 
 	// 3D
 	void render_prim(u32 vc_format, u32 vc_cntl, const u32 *inline_data, u32 inline_count, u32 vb_addr, const u32 *indices, u32 index_count);
+	void load_context();
 	bool fetch_vertex(u32 vc_format, const u32 *&src, const u32 *end, rage128::vertex3d &v);
 	bool fetch_vertex_mem(u32 vc_format, u32 addr, rage128::vertex3d &v);
 	static u32 vertex_dwords(u32 vc_format);

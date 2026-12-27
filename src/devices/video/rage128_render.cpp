@@ -166,24 +166,32 @@ inline float tex_coord(float v)
 	return (v > -16'777'216.0f) ? std::min(v, 16'777'216.0f) : -16'777'216.0f;    // also catches NaN
 }
 
-inline void unpack_argb(u32 c, float &r, float &g, float &b, float &a)
+inline color4 unpack_argb(u32 c)
 {
-	a = float(c >> 24) * (1.0f / 255.0f);
-	r = float((c >> 16) & 0xff) * (1.0f / 255.0f);
-	g = float((c >> 8) & 0xff) * (1.0f / 255.0f);
-	b = float(c & 0xff) * (1.0f / 255.0f);
+	return color4{ int(c >> 24), int((c >> 16) & 0xff), int((c >> 8) & 0xff), int(c & 0xff) };
 }
+
+inline color4 same(int v) { return color4{ v, v, v, v }; }
+
+// The card's arithmetic on channels, where 255 stands for 1 (pcipoke, rage128_3d_pipe.py)
+inline int clamp255(int v) { return std::clamp(v, 0, 255); }
+inline int multiply(int a, int b) { return (a * (b + 1)) >> 8; }
+inline int mix(int a, int b, int weight) { return b + (((a - b) * (weight ? (weight + 1) : 0)) >> 8); }
+
+// an interpolated colour or fog factor, cut to a whole number
+inline int channel(float v) { return (v > 0.0f) ? int(std::min(v, 255.0f)) : 0; }
 
 } // anonymous namespace
 
 
-renderer::renderer(device_t &device, render_client &client, u8 *vram, u32 vram_size, const u32 *regs, const u32 *tex_palette)
+renderer::renderer(device_t &device, render_client &client, u8 *vram, u32 vram_size, const u32 *regs, const u32 *tex_palette, const u8 *fog_table)
 	: m_device(device)
 	, m_client(client)
 	, m_vram(vram)
 	, m_vram_mask(vram_size - 1)
 	, m_regs(regs)
 	, m_tex_palette(tex_palette)
+	, m_fog_table(fog_table)
 	, m_probing(VERBOSE & LOG_PROBE)
 {
 	std::memset(&m_rs, 0, sizeof(m_rs));
@@ -785,7 +793,7 @@ u32 renderer::perf_state_id(const raster_state &rs, const puml::compiled *block)
 	else
 		desc += "untextured; ";
 	if (rs.blend)
-		desc += util::string_format("blend %d/%d%s; ", rs.blend_src, rs.blend_dst, rs.blend_subtract ? " sub" : "");
+		desc += util::string_format("blend %d/%d%s; ", rs.blend_src, rs.blend_dst, (rs.blend_how & 2) ? " sub" : "");
 	if (rs.z_test)
 		desc += util::string_format("z fn %d%s %d-bit; ", rs.z_func, rs.z_write ? " write" : "", rs.z_bytes * 8);
 	if (rs.stencil)
@@ -796,6 +804,8 @@ u32 renderer::perf_state_id(const raster_state &rs, const puml::compiled *block)
 		desc += "fog; ";
 	if (rs.specular)
 		desc += "spec; ";
+	if (rs.dither)
+		desc += "dither; ";
 	if (rs.chroma_key || rs.alpha_mask || rs.clr_cmp_fn)
 		desc += "keys; ";
 	desc += util::string_format("dst %d%s; %s", rs.dst_type, rs.dst_tiled ? " tiled" : "", block ? block->backend_name : "C++ path");
@@ -1405,7 +1415,7 @@ void renderer::setup_raster_state()
 				rs.dst_tiled ? "tiled" : "linear", dpo, m_regs[Z_OFFSET_C / 4], m_regs[Z_PITCH_C / 4],
 				(m_regs[Z_PITCH_C / 4] & 0x3ff) * 8, BIT(m_regs[Z_PITCH_C / 4], 16) ? ", tiled" : "");
 	}
-	rs.write_mask = m_regs[PLANE_3D_MASK_C / 4] & m_regs[DP_WRITE_MASK / 4];
+	rs.write_mask = m_regs[PLANE_3D_MASK_C / 4];
 
 	const u32 tl = m_regs[SC_TOP_LEFT_C / 4], br = m_regs[SC_BOTTOM_RIGHT_C / 4];
 	rs.sc_left = std::max<s32>(lo16s(tl), 0);
@@ -1474,29 +1484,52 @@ void renderer::setup_raster_state()
 		rs.sten_wmask = 0;
 	}
 
-	unpack_argb(m_regs[CONSTANT_COLOR_C / 4], rs.const_r, rs.const_g, rs.const_b, rs.const_a);
+	rs.const_color = m_regs[CONSTANT_COLOR_C / 4];
+	rs.light_fn = rs.textured ? BIT(texcntl, 14, 4) : 0;
+	rs.light_alpha_fn = rs.textured ? BIT(texcntl, 18, 3) : 0;
 	rs.specular = texcntl & TEX_SPEC_LIGHT_ENABLE;
 	rs.fog = texcntl & TEX_FOG_ENABLE;
-	float fog_a;
-	unpack_argb(m_regs[FOG_COLOR_C / 4], rs.fog_r, rs.fog_g, rs.fog_b, fog_a);
+	rs.fog_table = rs.fog && BIT(misc, 14);
+	rs.fog_color = m_regs[FOG_COLOR_C / 4] & 0x00ff'ffff;
+	if (rs.fog_table)
+	{
+		std::copy_n(m_fog_table, 256, rs.fog_entries);
+		rs.fog_entries[256] = m_fog_table[254];     // what the last entry is blended with
+	}
 
 	rs.alpha_test = texcntl & TEX_ALPHA_TEST_ENABLE;
 	rs.alpha_func = BIT(misc, 24, 3);
 	rs.alpha_ref = misc & 0xff;
 
-	// blending ONE/ZERO is a plain write (Unreal draws most of its world that way);
-	// the destination's INVSRCALPHA-style 11 is taken as 12
+	// blending ONE/ZERO is a plain write (Unreal draws most of its world that way)
 	rs.blend_src = BIT(misc, 16, 4);
 	rs.blend_dst = BIT(misc, 20, 4);
 	if (rs.blend_dst == 11)
-		rs.blend_dst = 12;
+		rs.blend_dst = 5;
+	else if (rs.blend_dst == 12)
+		rs.blend_dst = 4;
 	// BOTHSRCALPHA and BOTHINVSRCALPHA set the destination factor as well
 	if (rs.blend_src == 11)
+	{
+		rs.blend_src = 4;
 		rs.blend_dst = 5;
+	}
 	else if (rs.blend_src == 12)
+	{
+		rs.blend_src = 5;
 		rs.blend_dst = 4;
-	rs.blend_subtract = BIT(misc, 13);
-	rs.blend = (texcntl & TEX_ALPHA_ENABLE) && !((rs.blend_src == 1) && (rs.blend_dst == 0) && !rs.blend_subtract);
+	}
+	rs.blend_how = BIT(misc, 12, 2);
+	rs.blend = (texcntl & TEX_ALPHA_ENABLE) && !((rs.blend_src == 1) && (rs.blend_dst == 0));
+
+	// ARGB4444 and 32-bit pixels are never dithered, and what's dithered isn't rounded
+	const u32 scale = m_regs[SCALE_3D_CNTL / 4];
+	const bool shortened = (rs.dst_type == 3) || (rs.dst_type == 4) || (rs.dst_type == 7);
+	if (shortened && (texcntl & TEX_DITHER_ENABLE))
+		rs.dither = !(scale & SCALE_DITHER_TABLE) ? DITHER_DIFFUSE
+				: ((scale & SCALE_DITHER_RESET) && (texcntl & TEX_ALPHA_ENABLE)) ? DITHER_NONE : DITHER_TABLE;
+	rs.dither_reset = (rs.dither == DITHER_DIFFUSE) && (scale & SCALE_DITHER_RESET);
+	rs.round_color = shortened && !rs.dither && (scale & SCALE_ROUND_EN);
 
 	// Palettised textures take a copy of the palette.  Levels in system memory can
 	// only be read from the emulation thread.
@@ -1520,6 +1553,9 @@ void renderer::setup_raster_state()
 		}
 	}
 
+	// Neither this key nor the one below has rejected anything on a real card yet, with keys
+	// that matched exactly (pcipoke, rage128_3d_pipe.py r128_pipe_key), so something else may
+	// have to be set up first.  No program captured so far uses either.
 	rs.chroma_key = (texcntl & TEX_CHROMA_KEY_ENABLE) && rs.tex[0].enabled;
 
 	// Alpha masking: Mac OS 9 cuts out Nanosaur's leaves and Unreal's masked
@@ -1755,101 +1791,169 @@ u32 renderer::sample_texture(const texunit &unit, const u32 *palette, float s, f
 	return sample_level(unit, palette, unit.top - ((lod + 15) >> 4), s, t, linear, mask, nearest);
 }
 
-// texture combiner; all values 0..1.  i* is the interpolated (diffuse) colour
-// for the primary stage and the previous stage's output for the secondary one.
-// Function 0 ("disable") outputs the texture colour, or with COMB_FCN_MSB (bit 8)
-// the colour factor minus the input clamped at 0; its alpha is the texture alpha
-// in the first stage and the incoming alpha in the second.  After 86Box.
-void renderer::combine(u32 cntl, bool first, float tr, float tg, float tb, float ta, float ir, float ig, float ib, float ia,
-		float cr, float cg, float cb, float ca, float &or_, float &og, float &ob, float &oa)
+// A texture combiner, as a card does it (pcipoke, rage128_3d_pipe.py).  t is the texel, input the
+// vertex colour, c the result so far (the same for the primary unit) and k the constant colour.
+// Reserved input codes give 0, and so do reserved factors in the primary unit; in the secondary
+// one those are the texel.  Function 0 is "disable": the primary unit then outputs its texel and
+// the secondary one what it got.  COMB_FCN_MSB (bit 8) doesn't exist on the GL.
+// Not a card's result: the secondary unit's alpha blends of the primary's alpha, where it gives
+// half the texel's.
+color4 renderer::combine(u32 cntl, bool first, const color4 &t, const color4 &input, const color4 &c, const color4 &k)
 {
-	const int comb = cntl & 0xf;
-	const int cfac = BIT(cntl, 4, 4);
-	const int ifac = BIT(cntl, 10, 4);
-	const int acomb = BIT(cntl, 14, 4);
-	const int afac = BIT(cntl, 18, 4);
-	const int iafac = BIT(cntl, 25, 3);
+	auto twice = [] (int a, int b, int shift) { return std::min((a * (b + 1)) >> (8 - shift), 255); };
+	auto rounded = [] (int a, int b, int weight) { return b + (((a - b) * (weight ? (weight + 1) : 0) + 128) >> 8); };
+	// without its lowest bit, and 256 at the top
+	auto coarse = [] (int weight) { return (weight >= 254) ? 256 : (weight & ~1); };
 
-	float fr, fg, fb;
-	switch (cfac)
+	color4 f = first ? same(0) : t;
+	switch (BIT(cntl, 4, 4))
 	{
-	case 0: fr = cr; fg = cg; fb = cb; break;
-	case 1: fr = 1 - cr; fg = 1 - cg; fb = 1 - cb; break;
-	case 5: fr = 1 - tr; fg = 1 - tg; fb = 1 - tb; break;
-	case 6: fr = fg = fb = ta; break;
-	case 7: fr = fg = fb = 1 - ta; break;
-	case 8: fr = ir; fg = ig; fb = ib; break;
-	default: fr = tr; fg = tg; fb = tb; break;     // 4: texture
+	case 4: f = t; break;
+	case 5: f = color4{ 0, 255 - t[1], 255 - t[2], 255 - t[3] }; break;
+	case 6: f = same(t[0]); break;
+	case 7: f = same(255 - t[0]); break;
+	}
+	color4 x = same(0);
+	switch (BIT(cntl, 10, 4))
+	{
+	case 2: x = k; break;
+	case 3: x = same(k[0]); break;
+	case 4: x = input; break;
+	case 5: x = same(input[0]); break;
+	case 8: if (!first) x = c; break;
+	case 9: if (!first) x = same(c[0]); break;
 	}
 
-	float xr, xg, xb;
-	switch (ifac)
+	color4 out;
+	const int fn = cntl & 0xf;
+	for (int i = 1; i < 4; i++)
 	{
-	case 2: xr = cr; xg = cg; xb = cb; break;
-	case 3: xr = xg = xb = ca; break;
-	case 5: case 9: xr = xg = xb = ia; break;
-	default: xr = ir; xg = ig; xb = ib; break;    // 4: interpolated, 8: previous
-	}
-
-	auto op = [] (int mode, float f, float x, float blend_a, float tex_a, float c) -> float {
-		switch (mode)
+		switch (fn)
 		{
-		case 0: return x;
-		case 1: return f;
-		case 2: return x;
-		case 3: return f * x;
-		case 4: return clamp01(2 * f * x);
-		case 5: return clamp01(4 * f * x);
-		case 6: return clamp01(f + x);
-		case 7: return clamp01(f + x - 0.5f);
-		case 8: case 9: case 10: case 12: return f * blend_a + x * (1 - blend_a);
-		case 11: return clamp01(f + x * (1 - tex_a));
-		case 13: return clamp01(f * (1 - tex_a) + x);
-		case 14: return clamp01(2 * (f + x - 0.5f));
-		case 15: return f * c + x * (1 - c);
-		default: return x;
+		case 0: out[i] = first ? t[i] : c[i]; break;
+		case 1: out[i] = f[i]; break;
+		case 2: out[i] = x[i]; break;
+		case 3: case 4: case 5: out[i] = twice(f[i], x[i], fn - 3); break;
+		case 6: out[i] = std::min(f[i] + x[i], 255); break;
+		case 7: out[i] = clamp255(f[i] + x[i] - 128); break;
+		case 8: out[i] = rounded(f[i], x[i], input[0]); break;
+		case 9: out[i] = rounded(f[i], x[i], t[0]); break;
+		case 10: out[i] = rounded(f[i], x[i], k[0]); break;
+		case 11: out[i] = std::min(f[i] + ((x[i] * coarse(255 - t[0]) + 128) >> 8), 255); break;
+		case 12: out[i] = rounded(f[i], x[i], first ? t[0] : c[0]); break;
+		case 13: out[i] = std::min(f[i] + ((x[i] * coarse(t[0]) + 128) >> 8), 255); break;
+		case 14: out[i] = clamp255((f[i] + x[i] - 128) * 2); break;
+		default: out[i] = rounded(f[i], x[i], k[i]); break;
 		}
-	};
-
-	float blend_a;
-	switch (comb)
-	{
-	case 8: blend_a = ia; break;
-	case 9: blend_a = ta; break;
-	case 10: blend_a = ca; break;
-	default: blend_a = ia; break;
 	}
 
-	if (comb == 0)
+	const int afac = BIT(cntl, 18, 4), iafac = BIT(cntl, 25, 3), afn = BIT(cntl, 14, 4);
+	const int fa = (afac == 7) ? (255 - t[0]) : ((afac == 6) || !first) ? t[0] : 0;
+	const int xa = (iafac == 1) ? k[0] : (iafac == 2) ? input[0] : ((iafac == 4) && !first) ? c[0] : 0;
+	switch (afn)
 	{
-		if (BIT(cntl, 8))
+	case 0: out[0] = first ? t[0] : c[0]; break;
+	case 1: out[0] = fa; break;
+	case 2: out[0] = xa; break;
+	case 3: case 4: case 5: out[0] = twice(fa, xa, afn - 3); break;
+	case 6: out[0] = std::min(fa + xa, 255); break;
+	case 7: out[0] = clamp255(fa + xa - 128); break;
+	case 14: out[0] = clamp255((fa + xa - 128) * 2); break;
+	default: out[0] = mix(fa, xa, xa); break;       // all the blends, by the input itself
+	}
+	return out;
+}
+
+// The factor for table fog, 255 for none.  Z in 256ths is the entry, blended with the next one in
+// sixteenths (pcipoke, rage128_3d_pipe.py r128_pipe_table).
+int renderer::table_fog(const raster_state &rs, float z)
+{
+	const int e = std::min(int(clamp01(z) * 4096.0f), 4095);
+	return (rs.fog_entries[e >> 4] * (16 - (e & 15)) + rs.fog_entries[(e >> 4) + 1] * (e & 15) + 8) >> 4;
+}
+
+// Dithering, as a card does it (pcipoke, rage128_3d_pipe.py r128_pipe_dither).  A channel is first
+// scaled to sixteenths of the destination's steps, see pack_pixel().  With the table, 0 to 15 is
+// added by position: a 4x4 pattern, moved two pixels along in every other four rows.  With
+// diffusion, even and odd pixels each add what the one before them dropped.
+u32 renderer::dither_row(int y)
+{
+	u32 row = 0;
+	for (int x = 0; x < 4; x++)
+	{
+		const int u = (x + ((y >> 1) & 2)) & 3;
+		const int rank = (((u ^ y) & 1) << 3) | ((y & 1) << 2) | ((u ^ y) & 2) | ((y >> 1) & 1);
+		row |= u32(15 - rank) << (x * 4);
+	}
+	return row;
+}
+
+// Unless DITHER_INIT resets it, a card carries diffusion's error over from the last pixel of the
+// row or triangle before, undrawn ones included.  That order is lost when threads share the rows
+// out, so each run starts from an error that only depends on where it is.  Pixels that aren't drawn
+// don't change it either.  The four channels have a byte each.
+void renderer::diffuse_start(const raster_state &rs, int x, int y, u32 *error)
+{
+	if (rs.dither_reset)
+	{
+		error[0] = error[1] = 0;
+		return;
+	}
+	u32 h = u32(x) * 0x9e37'79b1U + u32(y) * 0x85eb'ca77U;
+	h = (h ^ (h >> 15)) * 0xc2b2'ae3dU;
+	h ^= h >> 13;
+	error[0] = h & 0x0f0f'0f0f;
+	error[1] = (h >> 4) & 0x0f0f'0f0f;
+}
+
+// a finished colour in the destination's format
+u32 renderer::pack_pixel(const raster_state &rs, const color4 &c, int x, int y, u32 *error)
+{
+	int bits[4];        // of each channel
+	switch (rs.dst_type)
+	{
+	case 3: bits[0] = 1; bits[1] = bits[2] = bits[3] = 5; break;
+	case 4: bits[0] = 0; bits[1] = bits[3] = 5; bits[2] = 6; break;
+	case 7: bits[0] = 0; bits[1] = bits[2] = 3; bits[3] = 2; break;
+	case 15: bits[0] = bits[1] = bits[2] = bits[3] = 4; break;
+	case 2: case 9: return c[1];
+	case 5: return (c[1] << 16) | (c[2] << 8) | c[3];
+	default: return (u32(c[0]) << 24) | (c[1] << 16) | (c[2] << 8) | c[3];
+	}
+
+	u32 res = bits[0] ? (c[0] >> (8 - bits[0])) : 0;
+	const int offset = (rs.dither == DITHER_TABLE) ? BIT(dither_row(y), (x & 3) * 4, 4) : 0;
+	for (int i = 1; i < 4; i++)
+	{
+		const int n = bits[i];
+		int v = c[i];
+		if (rs.dither)
 		{
-			or_ = std::max(fr - xr, 0.0f);
-			og = std::max(fg - xg, 0.0f);
-			ob = std::max(fb - xb, 0.0f);
+			// Sixteenths of a step.  Green goes by its two top bits where the others go by one.
+			const int top = (i == 2) ? 2 : 1, unit = 1 << (n - top);
+			int s = (v * ((1 << n) - 1) + ((v >> (8 - top)) + 1) * unit - 1) >> 4;
+			if (rs.dither == DITHER_TABLE)
+			{
+				s += offset;
+			}
+			else
+			{
+				const int at = 24 - i * 8;
+				u32 &e = error[x & 1];
+				s += BIT(e, at, 4);
+				e = (e & ~(0xffU << at)) | (u32(s & 15) << at);
+			}
+			v = s >> 4;
 		}
 		else
 		{
-			or_ = tr;
-			og = tg;
-			ob = tb;
+			if (rs.round_color)
+				v = std::min(v + (0x80 >> n), 255);
+			v >>= 8 - n;
 		}
+		res = (res << n) | u32(v);
 	}
-	else
-	{
-		or_ = op(comb, fr, xr, blend_a, ta, cr);
-		og = op(comb, fg, xg, blend_a, ta, cg);
-		ob = op(comb, fb, xb, blend_a, ta, cb);
-	}
-
-	const float fa = (afac == 7) ? (1 - ta) : ta;
-	float xa;
-	switch (iafac)
-	{
-	case 1: xa = ca; break;
-	default: xa = ia; break;      // 2: interpolated, 4: previous
-	}
-	oa = (acomb == 0) ? (first ? ta : ia) : op(acomb, fa, xa, blend_a, ta, ca);
+	return res;
 }
 
 float renderer::blend_factor(int mode, bool alpha, float sr, float sg, float sb, float sa, float dr, float dg, float db, float da, int chan)
@@ -1875,23 +1979,23 @@ float renderer::blend_factor(int mode, bool alpha, float sr, float sg, float sb,
 	}
 }
 
-// All four channels of a 3D blend function at once (s and d are RGBA, 0..1).  The
-// destination's 11 behaves as 12, as in the per-channel version's callers.
-void renderer::blend_factors(int mode, const float *s, const float *d, float *f)
+// All four channels of a 3D blend function at once.  Codes 13 to 15 are reserved, as is 10 for
+// the destination.
+color4 renderer::blend_factors(int mode, const color4 &s, const color4 &d)
 {
 	switch (mode)
 	{
-	case 0: f[0] = f[1] = f[2] = f[3] = 0.0f; break;
-	case 2: for (int i = 0; i < 4; i++) f[i] = s[i]; break;
-	case 3: for (int i = 0; i < 4; i++) f[i] = 1.0f - s[i]; break;
-	case 4: case 11: f[0] = f[1] = f[2] = f[3] = s[3]; break;
-	case 5: case 12: f[0] = f[1] = f[2] = f[3] = 1.0f - s[3]; break;
-	case 6: f[0] = f[1] = f[2] = f[3] = d[3]; break;
-	case 7: f[0] = f[1] = f[2] = f[3] = 1.0f - d[3]; break;
-	case 8: for (int i = 0; i < 4; i++) f[i] = d[i]; break;
-	case 9: for (int i = 0; i < 4; i++) f[i] = 1.0f - d[i]; break;
-	case 10: f[0] = f[1] = f[2] = std::min(s[3], 1.0f - d[3]); f[3] = 1.0f; break;
-	default: f[0] = f[1] = f[2] = f[3] = 1.0f; break;
+	case 0: return same(0);
+	case 2: return s;
+	case 3: return color4{ 255 - s[0], 255 - s[1], 255 - s[2], 255 - s[3] };
+	case 4: return same(s[0]);
+	case 5: return same(255 - s[0]);
+	case 6: return same(d[0]);
+	case 7: return same(255 - d[0]);
+	case 8: return d;
+	case 9: return color4{ 255 - d[0], 255 - d[1], 255 - d[2], 255 - d[3] };
+	case 10: { const int v = std::min(s[0], 255 - d[0]); return color4{ 255, v, v, v }; }
+	default: return same(255);
 	}
 }
 
@@ -1925,8 +2029,9 @@ void renderer::unpack_color(int dtype, u32 p, float &r, float &g, float &b, floa
 	}
 }
 
-// One pixel through the 3D pipeline.  lod[n] is texture unit n's level of detail.
-void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, int step)
+// One pixel through the 3D pipeline.  The arithmetic is a card's, bit for bit (pcipoke,
+// rage128_3d_pipe.py).  lod[n] is texture unit n's level of detail.
+void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, u32 *error, int step)
 {
 	// 3D scissor (also clamped to the 0-4095 coordinate range)
 	if ((x < rs.sc_left) || (y < rs.sc_top) || (x > rs.sc_right) || (y > rs.sc_bottom))
@@ -1990,11 +2095,12 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 	}
 
 	// colour
-	float r = p.r * (1.0f / 255.0f), g = p.g * (1.0f / 255.0f), b = p.b * (1.0f / 255.0f), a = p.a * (1.0f / 255.0f);
+	const color4 input{ channel(p.a), channel(p.r), channel(p.g), channel(p.b) };
+	color4 c = input;
 
 	if (rs.textured)
 	{
-		const float dr = r, dg = g, db = b, da = a;
+		const color4 k = unpack_argb(rs.const_color);
 		for (int unit = 0; unit < 2; unit++)
 		{
 			const texunit &tu = rs.tex[unit];
@@ -2027,35 +2133,41 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 			texel |= rs.tex_amask;
 			if (!unit)
 				probe_texel = texel;
-
-			float tr, tg, tb, ta;
-			unpack_argb(texel, tr, tg, tb, ta);
-			const float ir = unit ? r : dr, ig = unit ? g : dg, ib = unit ? b : db, ia = unit ? a : da;
-			combine(tu.combine, !unit, tr, tg, tb, ta, ir, ig, ib, ia, rs.const_r, rs.const_g, rs.const_b, rs.const_a, r, g, b, a);
+			c = combine(tu.combine, !unit, unpack_argb(texel), input, c, k);
 		}
+
+		// Texture lighting combines the result with the vertex colour once more, by the
+		// combiners' functions: as a primary unit would with that result for its texel.
+		// (functions 11 and 13 give the average of the two on a card)
+		if (rs.light_fn | rs.light_alpha_fn)
+			c = combine(LIGHT_COMBINE | rs.light_fn | (u32(rs.light_alpha_fn) << 14), true, c, input, c, k);
 	}
 
+	// Specular colour and fog.  Their sum isn't clamped in between.
 	if (rs.specular)
 	{
-		r = clamp01(r + p.sr * (1.0f / 255.0f));
-		g = clamp01(g + p.sg * (1.0f / 255.0f));
-		b = clamp01(b + p.sb * (1.0f / 255.0f));
+		c[1] += channel(p.sr);
+		c[2] += channel(p.sg);
+		c[3] += channel(p.sb);
 	}
 
-	// Vertex fog: the factor arrives in the specular alpha (SPEC_F), 1.0 meaning
-	// no fog.  Mac OS 9 computes it on the CPU for every fog mode.
-	// TODO: table fog (MISC_3D_STATE_CNTL_REG bit 14)
+	// Vertex fog: the factor arrives in the specular alpha (SPEC_F), 255 meaning
+	// no fog.  Mac OS 9 computes it on the CPU for every fog mode.  Table fog
+	// takes it from a table indexed by Z.
 	if (rs.fog)
 	{
-		const float f = clamp01(p.sf * (1.0f / 255.0f));
-		r = r * f + rs.fog_r * (1.0f - f);
-		g = g * f + rs.fog_g * (1.0f - f);
-		b = b * f + rs.fog_b * (1.0f - f);
+		const int f = rs.fog_table ? table_fog(rs, p.z) : channel(p.sf);
+		const color4 fog = unpack_argb(rs.fog_color);
+		for (int i = 1; i < 4; i++)
+			c[i] = mix(c[i], fog[i], f);
 	}
+	if (rs.specular)
+		for (int i = 1; i < 4; i++)
+			c[i] = std::min(c[i], 255);
 
-	if (rs.alpha_test && !depth_test(rs.alpha_func, u32(a * 255.0f + 0.5f), rs.alpha_ref))
+	if (rs.alpha_test && !depth_test(rs.alpha_func, u32(c[0]), rs.alpha_ref))
 	{
-		record('a', zval, zstored, 0, u32(a * 255.0f + 0.5f));
+		record('a', zval, zstored, 0, u32(c[0]));
 		return;
 	}
 
@@ -2075,26 +2187,26 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 		return;
 	const u32 old = (rs.blend || rs.rop_dst || (rs.write_mask != ~0U)) ? read_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, rs.dst_tiled) : 0;
 
-	float or_ = r * 255.0f, og = g * 255.0f, ob = b * 255.0f, oa = a * 255.0f;
 	if (rs.blend)
 	{
 		float dr, dg, db, da;
 		unpack_color(rs.dst_type, old, dr, dg, db, da);
-		const float sv[4] = { r, g, b, a };
-		const float dv[4] = { dr * (1.0f / 255.0f), dg * (1.0f / 255.0f), db * (1.0f / 255.0f), da * (1.0f / 255.0f) };
-		float sf[4], df[4];
-		blend_factors(rs.blend_src, sv, dv, sf);
-		blend_factors(rs.blend_dst, sv, dv, df);
-		float out[4];
-		for (int ch = 0; ch < 4; ch++)
+		const color4 d{ int(da), int(dr), int(dg), int(db) };
+		const color4 sf = blend_factors(rs.blend_src, c, d), df = blend_factors(rs.blend_dst, c, d);
+		for (int i = 0; i < 4; i++)
 		{
-			const float s = sv[ch] * sf[ch], d = dv[ch] * df[ch];
-			out[ch] = clamp01(rs.blend_subtract ? (s - d) : (s + d));
+			int v;
+			if (rs.blend_how & 2)
+				v = multiply(c[i], sf[i]) - multiply(d[i], df[i]);
+			else if (blend_by_one(rs.blend_src, rs.blend_dst))
+				v = mix(c[i], d[i], sf[i]);
+			else
+				v = multiply(c[i], sf[i]) + multiply(d[i], df[i]);
+			c[i] = (rs.blend_how & 1) ? (v & 0xff) : clamp255(v);
 		}
-		or_ = out[0] * 255.0f; og = out[1] * 255.0f; ob = out[2] * 255.0f; oa = out[3] * 255.0f;
 	}
 
-	u32 res = pack_color(rs.dst_type, or_, og, ob, oa);
+	u32 res = pack_pixel(rs, c, x, y, error);
 	if (rs.rop != 0xcc)
 		res = rop3(rs.rop, pattern, res, old);
 	if (probe)
@@ -2243,6 +2355,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	float row[P_COUNT];
 	float val[P_COUNT];
 	vertex3d p;
+	puml_tri tri;       // for the C++ pipeline only the error in it matters
 
 	// one pixel through the C++ pipeline
 	auto shade_cpp = [&] (int x, int y, float px, float py) {
@@ -2278,13 +2391,12 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 			}
 		}
 
-		shade_pixel(rs, x, y, p, lod);
+		shade_pixel(rs, x, y, p, lod, tri.dither_error);
 	};
 
 	// With a PUML block the covered pixels of each row are handed over a run at
 	// a time; the block repeats the per-pixel work above.
 	static_assert((puml_tri::PLANES == int(P_COUNT)) && (int(PL_COUNT) == int(P_COUNT)) && (int(PL_Q) == int(P_Q)) && (int(PL_T1) == int(P_T1)));
-	puml_tri tri;
 	puml::ctx pc{};
 	puml::frame pf{};
 	if (block)
@@ -2349,11 +2461,12 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 		if (block)
 		{
 			std::copy_n(row, P_COUNT, tri.row);
+			tri.dither_row = dither_row(y);
 			pc.y = y;
 		}
 
 		int run = 0;
-		bool in_run = false;
+		bool in_run = false, before = false;
 		for (int x = minx; x <= maxx + (block ? 1 : 0); x++)
 		{
 			const float px = float(x) + 0.5f;
@@ -2368,6 +2481,9 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 			}
 
 			pixels += inside ? 1 : 0;
+			if (inside && !before && (rs.dither == DITHER_DIFFUSE))
+				diffuse_start(rs, x, y, tri.dither_error);
+			before = inside;
 			if (block)
 			{
 				if (inside && !in_run)
@@ -2446,7 +2562,10 @@ void renderer::draw_point(const raster_state &rs, const vertex3d &v, const verte
 	if (rs.shade == SHADE_SOLID)
 		apply_solid_color(rs, p);
 	const int lod[2] = { -1, -1 };
-	shade_pixel(rs, int(std::floor(p.x)), y, p, lod, 0);
+	const int x = int(std::floor(p.x));
+	u32 error[2];
+	diffuse_start(rs, x, y, error);
+	shade_pixel(rs, x, y, p, lod, error, 0);
 }
 
 // Lines follow OpenGL's diamond exit rule.  Along the longer axis (X at 45 degrees) a pixel is
@@ -2524,7 +2643,9 @@ void renderer::draw_line3d(const raster_state &rs, const vertex3d &v0, const ver
 			v.r = flat.r; v.g = flat.g; v.b = flat.b; v.a = flat.a;
 			v.sr = flat.sr; v.sg = flat.sg; v.sb = flat.sb;
 		}
-		shade_pixel(rs, x, y, v, lod, step);
+		u32 error[2];
+		diffuse_start(rs, x, y, error);
+		shade_pixel(rs, x, y, v, lod, error, step);
 	}
 }
 

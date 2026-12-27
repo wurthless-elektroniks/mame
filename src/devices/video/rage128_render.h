@@ -20,6 +20,7 @@
 #include "multibyte.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -82,6 +83,26 @@ inline u8 clamp8(float v)
 	return u8(std::clamp(v, 0.0f, 255.0f) + 0.5f);
 }
 
+
+// A colour in the 3D pipeline: alpha, red, green and blue, normally 0 to 255
+using color4 = std::array<int, 4>;
+
+// what a 16- or 8-bit destination does with the bits it drops
+enum : int
+{
+	DITHER_NONE = 0,
+	DITHER_TABLE,
+	DITHER_DIFFUSE
+};
+
+// Two blend factors that add up to 1 are one mix, by the source's
+inline bool blend_by_one(int src, int dst)
+{
+	return ((src ^ 1) == dst) && (src >= 2) && (src <= 9);
+}
+
+// for texture lighting: the texel and the interpolated colour, for both functions
+inline constexpr u32 LIGHT_COMBINE = (4U << 4) | (4U << 10) | (6U << 18) | (2U << 25);
 
 // a resolved 3D vertex
 struct vertex3d
@@ -158,16 +179,22 @@ struct raster_state
 	u8 sten_ref, sten_mask, sten_wmask;
 	int sten_func, sten_fail_op, sten_zpass_op, sten_zfail_op;
 
-	float const_r, const_g, const_b, const_a;
-	bool specular, fog;
-	float fog_r, fog_g, fog_b;
+	u32 const_color;
+	u8 light_fn, light_alpha_fn;    // TEX_LIGHT_FN and ALPHA_LIGHT_FN
+	bool specular, fog, fog_table;
+	u32 fog_color;
+	u8 fog_entries[257];            // for table fog only
 	bool alpha_test;
 	int alpha_func;
 	u32 alpha_ref;
-	bool blend, blend_subtract;
+	bool blend;
+	int blend_how;          // ALPHA_COMB_FCN: bit 1 subtracts, bit 0 doesn't clamp
 	int blend_src, blend_dst;
 	bool chroma_key;
 	bool alpha_mask;        // TEX_CNTL_C bit 13: texels with alpha 0 aren't drawn
+	int dither;             // DITHER_NONE, DITHER_TABLE or DITHER_DIFFUSE
+	bool dither_reset;      // diffusion starts each row without an error
+	bool round_color;       // half a step is added before bits are dropped
 	u8 clr_cmp_fn;          // MISC_3D_STATE_CNTL_REG CLR_CMP_FCN_3D
 	u32 clr_cmp_clr, clr_cmp_msk;
 	u32 chroma_clr, chroma_msk;
@@ -189,6 +216,8 @@ struct puml_tri
 	u32 tex_wi[2], tex_hi[2];       // size in texels
 	u32 tex_direct[2];              // 16-bit and wholly in VRAM, so read directly
 	u32 tex_swap[2];                // tile_swap()
+	u32 dither_row;                 // this row of the dither table, four bits for each of four pixels
+	u32 dither_error[2];            // what diffusion has left over at the start of the run, see diffuse_start()
 };
 
 // 3D primitives waiting for the render threads, each with its state
@@ -347,9 +376,9 @@ public:
 		u32 queued = 0;             // and those queued behind it
 	};
 
-	// regs and tex_palette are the chip's own: the register file, dword-indexed, and the texture
-	// palette.  Only setup_raster_state() and work on the emulation thread read them.
-	renderer(device_t &device, render_client &client, u8 *vram, u32 vram_size, const u32 *regs, const u32 *tex_palette);
+	// regs, tex_palette and fog_table are the chip's own: the register file, dword-indexed, the texture
+	// palette and the 256 entries for table fog.  Only setup_raster_state() and work on the emulation thread read them.
+	renderer(device_t &device, render_client &client, u8 *vram, u32 vram_size, const u32 *regs, const u32 *tex_palette, const u8 *fog_table);
 	~renderer();
 
 	device_t &device() const { return m_device; }
@@ -461,6 +490,7 @@ private:
 	const u32 m_vram_mask;
 	const u32 *const m_regs;
 	const u32 *const m_tex_palette;
+	const u8 *const m_fog_table;
 	const bool m_probing;               // LOG_PROBE
 
 	raster_state m_rs;
@@ -547,14 +577,18 @@ private:
 	void puml_flush_log();
 	void draw_point(const raster_state &rs, const vertex3d &v, const vertex3d &flat, int band, int bands);
 	void draw_line3d(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &flat, int band, int bands);
-	void shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, int step = -1);     // step: along a line
+	void shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, u32 *error, int step = -1);     // error: dither_error, step: along a line
 	static int texture_lod(const raster_state &rs, float n, float q);
 	u32 sample_texture(const texunit &unit, const u32 *palette, float s, float t, int lod, bool mask, u32 *nearest);
 	u32 sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, bool mask, u32 *nearest);
 	u32 decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) const;
-	static void combine(u32 cntl, bool first, float tr, float tg, float tb, float ta, float ir, float ig, float ib, float ia,
-			float cr, float cg, float cb, float ca, float &or_, float &og, float &ob, float &oa);
-	static void blend_factors(int mode, const float *s, const float *d, float *f);
+	static color4 combine(u32 cntl, bool first, const color4 &t, const color4 &input, const color4 &c, const color4 &k);
+	static int table_fog(const raster_state &rs, float z);
+	static void diffuse_start(const raster_state &rs, int x, int y, u32 *error);
+	static u32 dither_row(int y);
+	static u32 pack_pixel(const raster_state &rs, const color4 &c, int x, int y, u32 *error);
+	static void puml_table_fog(const puml::ctx &c, puml::frame &f, u64 param);
+	static color4 blend_factors(int mode, const color4 &s, const color4 &d);
 };
 
 

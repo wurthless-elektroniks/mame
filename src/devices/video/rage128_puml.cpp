@@ -94,11 +94,12 @@ std::string renderer::puml_key(const raster_state &rs) const
 	put(u32(rs.textured) | (u32(rs.perspective) << 1) | (u32(rs.z_test) << 3) | (u32(rs.z_write) << 4)
 			| (u32(rs.stencil) << 5) | (u32(rs.z_tiled && tile_pitch_ok(rs.z_pitch)) << 6) | (u32(rs.specular) << 7) | (u32(rs.fog) << 8)
 			| (u32(rs.alpha_test) << 9) | (u32(rs.chroma_key) << 10) | (u32(rs.alpha_mask) << 11) | (u32(rs.blend) << 12)
-			| (u32(rs.blend_subtract) << 13) | (u32(rs.dst_tiled && tile_pitch_ok(rs.dst_pitch)) << 14) | (u32(rs.write_mask != ~0U) << 15));
+			| (u32(rs.round_color) << 13) | (u32(rs.dst_tiled && tile_pitch_ok(rs.dst_pitch)) << 14) | (u32(rs.write_mask != ~0U) << 15));
 	put(u32(rs.aux_cntl & 0x3f) | (u32(rs.z_func & 7) << 8) | (u32(rs.z_width & 3) << 11) | (u32(rs.sten_func & 7) << 13)
 			| (u32(rs.sten_fail_op & 7) << 16) | (u32(rs.sten_zpass_op & 7) << 19) | (u32(rs.sten_zfail_op & 7) << 22) | (u32(rs.alpha_func & 7) << 25)
-			| (u32(rs.clr_cmp_fn & 3) << 28));
-	put(u32(rs.dst_type & 15) | (u32(rs.dst_bpp & 7) << 4) | (u32(rs.blend_src & 15) << 8) | (u32(rs.blend_dst & 15) << 12));
+			| (u32(rs.clr_cmp_fn & 3) << 28) | (u32(rs.dither) << 30));
+	put(u32(rs.dst_type & 15) | (u32(rs.dst_bpp & 7) << 4) | (u32(rs.blend_src & 15) << 8) | (u32(rs.blend_dst & 15) << 12)
+			| (u32(rs.blend_how) << 16) | (u32(rs.light_fn) << 18) | (u32(rs.light_alpha_fn) << 22) | (u32(rs.fog_table) << 25));
 	if (rs.textured)
 	{
 		for (const texunit &tu : rs.tex)
@@ -122,6 +123,12 @@ void renderer::puml_texture(const puml::ctx &c, puml::frame &f, u64 param)
 	const u32 texel = dev.sample_texture(rs.tex[BIT(param, 0)], rs.palette, f.fs(BIT(param, 8, 5)), f.fs(BIT(param, 13, 5)), lod, rs.alpha_mask && !BIT(param, 0), BIT(param, 2) ? &nearest : nullptr);
 	f.i[BIT(param, 23, 5)] = texel;
 	f.i[BIT(param, 28, 5)] = nearest;
+}
+
+// table fog helper: param has the numbers of the F register with Z and the I register for the factor
+void renderer::puml_table_fog(const puml::ctx &c, puml::frame &f, u64 param)
+{
+	f.i[BIT(param, 8, 5)] = u32(table_fog(*reinterpret_cast<const raster_state *>(c.base[RGN_STATE]), f.fs(BIT(param, 0, 5))));
 }
 
 // sample_texture() for one 16-bit level read straight from VRAM, as
@@ -432,7 +439,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 #define PUML_SYM(f) g.symbol(RGN_STATE, offsetof(raster_state, f), sizeof(rs.f), #f)
 	PUML_SYM(tex_amask); PUML_SYM(dst_base); PUML_SYM(dst_pitch); PUML_SYM(write_mask); PUML_SYM(aux);
 	 PUML_SYM(z_base); PUML_SYM(z_pitch); PUML_SYM(sten_ref); PUML_SYM(sten_mask); PUML_SYM(sten_wmask);
-	PUML_SYM(const_r); PUML_SYM(const_g); PUML_SYM(const_b); PUML_SYM(const_a); PUML_SYM(fog_r); PUML_SYM(fog_g); PUML_SYM(fog_b);
+	PUML_SYM(const_color); PUML_SYM(fog_color);
 	PUML_SYM(alpha_ref); PUML_SYM(clr_cmp_clr); PUML_SYM(clr_cmp_msk); PUML_SYM(chroma_clr); PUML_SYM(chroma_msk);
 #undef PUML_SYM
 	g.symbol(RGN_TRI, offsetof(puml_tri, row), sizeof(puml_tri::row), "row");
@@ -440,7 +447,9 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	g.symbol(RGN_TRI, offsetof(puml_tri, dy), sizeof(puml_tri::dy), "dy");
 	g.symbol(RGN_TRI, offsetof(puml_tri, tex_w), sizeof(puml_tri::tex_w), "tex_w");
 	g.symbol(RGN_TRI, offsetof(puml_tri, tex_h), sizeof(puml_tri::tex_h), "tex_h");
+	g.symbol(RGN_TRI, offsetof(puml_tri, dither_error), sizeof(puml_tri::dither_error), "dither_error");
 	const int tex_helper = g.add_helper(&renderer::puml_texture, "sample_texture");
+	const int fog_helper = g.add_helper(&renderer::puml_table_fog, "table_fog");
 
 	// a predicate that may be known at generation time
 	struct pred { int reg; bool k; };
@@ -449,12 +458,10 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	auto alloc_f = [&g] { return g.alloc_f(); };
 	auto alloc_i = [&g] { return g.alloc_i(); };
 	auto fconst = [&g] (float v) { const int r = g.alloc_f(); g.fldi(r, v); return r; };
-	auto fstate = [&g] (size_t off) { const int r = g.alloc_f(); g.fld(r, RGN_STATE, -1, u32(off)); return r; };
 	auto istate = [&g] (size_t off, puml::msize sz) { const int r = g.alloc_i(); g.ld(r, RGN_STATE, -1, u32(off), sz); return r; };
 	auto ftri = [&g] (size_t off) { const int r = g.alloc_f(); g.fld(r, RGN_TRI, -1, u32(off)); return r; };
 	int fzero = -1, fone = -1;      // loaded in the span prologue
 	auto clamp01 = [&g, &fzero, &fone] (int dst, int src) { g.clamp01(dst, src, fzero, fone); };
-	auto one_minus = [&g, &fone] (int dst, int src) { g.fop(op::FSUB, dst, fone, src); };
 	auto kill_if = [&g] (pred p, int any_i) {
 		if (p.reg >= 0)
 			g.kill(p.reg);
@@ -516,6 +523,66 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	g.input(iy, puml::IN_Y);
 	fzero = fconst(0.0f);
 	fone = fconst(1.0f);
+
+	// colours are vectors: alpha, red, green, blue
+	auto alloc_v = [&g] { return g.alloc_v(); };
+	auto vconst = [&g] (int l0, int l1, int l2, int l3) { const int r = g.alloc_v(); g.vldi(r, l0, l1, l2, l3); return r; };
+	auto vstate = [&g, &istate] (size_t off) {
+		const int r = g.alloc_v();
+		const regmark m = g.mark();
+		g.cunpack(r, istate(off, puml::SZ_U32));
+		g.release(m);
+		return r;
+	};
+	// four planes' values at the row's start and their steps; the first may be missing
+	auto vplanes = [&] (int p0, int p1, int &vrow, int &vdx) {
+		vrow = g.alloc_v();
+		vdx = g.alloc_v();
+		const int planes[4] = { p0, p1, p1 + 1, p1 + 2 };
+		if (p0 < 0)
+		{
+			g.vfldi(vrow, 0.0f);
+			g.vfldi(vdx, 0.0f);
+		}
+		const regmark m = g.mark();
+		const int t = alloc_f();
+		for (int lane = 0; lane < 4; lane++)
+		{
+			if (planes[lane] < 0)
+				continue;
+			g.fld(t, RGN_TRI, -1, u32(offsetof(puml_tri, row) + 4 * planes[lane]));
+			g.vfinsert(vrow, lane, t);
+			g.fld(t, RGN_TRI, -1, u32(offsetof(puml_tri, dx) + 4 * planes[lane]));
+			g.vfinsert(vdx, lane, t);
+		}
+		g.release(m);
+	};
+	int crow, cdx, srow = -1, sdx = -1;
+	vplanes(PL_A, PL_R, crow, cdx);
+	if (rs.specular)
+		vplanes(-1, PL_SR, srow, sdx);
+
+	// dithering: see pack_pixel().  The errors stay in registers, as a run is one call.
+	int dmul = -1, dtop = -1, dunit = -1, derr[2] = { -1, -1 };
+	if (rs.dither)
+	{
+		switch (rs.dst_type)
+		{
+		case 3: dmul = vconst(0, 31, 31, 31); dtop = vconst(0, 7, 6, 7); dunit = vconst(0, 16, 8, 16); break;
+		case 4: dmul = vconst(0, 31, 63, 31); dtop = vconst(0, 7, 6, 7); dunit = vconst(0, 16, 16, 16); break;
+		default: dmul = vconst(0, 7, 7, 3); dtop = vconst(0, 7, 6, 7); dunit = vconst(0, 4, 2, 2); break;
+		}
+	}
+	if (rs.dither == DITHER_DIFFUSE)
+		for (int k = 0; k < 2; k++)
+		{
+			derr[k] = alloc_v();
+			const regmark m = g.mark();
+			const int t = alloc_i();
+			g.ld(t, RGN_TRI, -1, u32(offsetof(puml_tri, dither_error) + 4 * k), puml::SZ_U32);
+			g.cunpack(derr[k], t);
+			g.release(m);
+		}
 	g.pixel();
 
 	const int ix = alloc_i();
@@ -620,23 +687,228 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 
 	// colour
 	g.comment("colour");
-	const int cr = alloc_f(), cg = alloc_f(), cb = alloc_f(), ca = alloc_f();
-	const int col[4] = { cr, cg, cb, ca };
+	int vpx;
+	// channel() of four planes at this pixel
+	auto channels = [&] (int dst, int vrow, int vdx) {
+		const regmark m = g.mark();
+		const int t = alloc_v();
+		g.vop(op::FMUL, t, vdx, opnd::v(vpx), puml::type::F4);
+		g.vop(op::FADD, t, vrow, opnd::v(t), puml::type::F4);
+		g.vftoi(dst, t, puml::CV_S32);
+		g.vop(op::MAXS, dst, dst, opnd::imm(0));
+		g.vop(op::MINS, dst, dst, opnd::imm(255));
+		g.release(m);
+	};
+	const int col = alloc_v();
 	{
 		const regmark m = g.mark();
-		const int inv = fconst(1.0f / 255.0f);
-		for (int c = 0; c < 4; c++)
-		{
-			plane(col[c], PL_R + c);
-			g.fop(op::FMUL, col[c], col[c], inv);
-		}
+		vpx = alloc_v();
+		g.vfsplat(vpx, px);
+		channels(col, crow, cdx);
 		g.release(m);
 	}
+
+	// w = weight ? (weight + 1) : 0
+	auto weigh = [&g] (int dst, int src) {
+		const regmark m = g.mark();
+		const int t = g.alloc_v();
+		g.vop(op::MINU, t, src, opnd::imm(1));
+		g.vop(op::ADD, dst, src, opnd::v(t));
+		g.release(m);
+	};
+	// mix(a, b, weight), before the shift plus round; dst may be any of them
+	auto vmix = [&g, &weigh] (int dst, int a, int b, int weight, int round) {
+		const regmark m = g.mark();
+		const int w = g.alloc_v(), t = g.alloc_v();
+		weigh(w, weight);
+		g.vop(op::SUB, t, a, opnd::v(b));
+		g.vop(op::MUL, t, t, opnd::v(w));
+		if (round)
+			g.vop(op::ADD, t, t, opnd::imm(round));
+		g.vop(op::SAR, t, t, opnd::imm(8));
+		g.vop(op::ADD, dst, b, opnd::v(t));
+		g.release(m);
+	};
+
+	// combine(): c becomes the result.  Colour and alpha are worked out together where they
+	// have the same function.
+	auto combine_block = [&] (u32 cntl, bool first, int t, int input, int c) {
+		const regmark mc = g.mark();
+		const int fn = cntl & 0xf, cfac = BIT(cntl, 4, 4), ifac = BIT(cntl, 10, 4);
+		const int afn = BIT(cntl, 14, 4), afac = BIT(cntl, 18, 4), iafac = BIT(cntl, 25, 3);
+		const bool uses_f = (fn != 0) && (fn != 2), uses_x = fn > 1;
+		const bool uses_fa = (afn != 0) && (afn != 2), uses_xa = afn > 1;
+
+		int k = -1;
+		if ((uses_x && ((ifac == 2) || (ifac == 3))) || (fn == 10) || (fn == 15) || (uses_xa && (iafac == 1)))
+			k = vstate(offsetof(raster_state, const_color));
+
+		// A colour operand and alpha's in its lane.  negate: 1 - v.
+		auto operand = [&] (int src, bool splat, bool negate, int asrc, bool anegate, bool used, bool aused) {
+			// src and asrc are vectors, or -1 for 0
+			if (!used && !aused)
+				return -1;
+			if (!used)
+			{
+				src = asrc;
+				splat = false;
+				negate = anegate;
+			}
+			if (!used || ((asrc == src) && (anegate == negate)))
+				aused = false;      // it comes with the rest
+			if (!aused && !splat && !negate && (src >= 0))
+				return src;
+
+			const int dst = alloc_v();
+			if (src < 0)
+				g.vldi(dst, 0);
+			else
+			{
+				if (splat)
+					g.vsplat_lane(dst, src, 0);
+				if (negate)
+					g.vop(op::XOR, dst, splat ? dst : src, opnd::imm(255));
+				else if (!splat)
+					g.vmov(dst, src);
+			}
+			if (aused)
+			{
+				const regmark m = g.mark();
+				const int a = alloc_i();
+				if (asrc < 0)
+					g.ldi(a, 0);
+				else
+				{
+					g.vextract(a, asrc, 0);
+					if (anegate)
+						g.alui(op::XOR, a, a, 255);
+				}
+				g.vinsert(dst, 0, a);
+				g.release(m);
+			}
+			return dst;
+		};
+
+		int f = -1, x = -1;
+		if (uses_f || uses_fa)
+		{
+			const bool some = (cfac >= 4) && (cfac <= 7), asome = (afac == 6) || (afac == 7);
+			f = operand((some || !first) ? t : -1, some && (cfac >= 6), some && (cfac & 1), (asome || !first) ? t : -1, asome && (afac & 1), uses_f, uses_fa);
+		}
+		if (uses_x || uses_xa)
+		{
+			int src = -1;
+			switch (ifac)
+			{
+			case 2: case 3: src = k; break;
+			case 4: case 5: src = input; break;
+			case 8: case 9: src = first ? -1 : c; break;
+			}
+			const int asrc = (iafac == 1) ? k : (iafac == 2) ? input : ((iafac == 4) && !first) ? c : -1;
+			x = operand(src, BIT(ifac, 0) && (src >= 0), false, asrc, false, uses_x, uses_xa);
+		}
+
+		auto splat = [&] (int src) { const int v = alloc_v(); g.vsplat_lane(v, src, 0); return v; };
+		auto apply = [&] (int dst, int mode, bool alpha) {
+			const regmark m = g.mark();
+			switch (mode)
+			{
+			case 0:
+				if (first && (dst != t))
+					g.vmov(dst, t);
+				else if (!first && (dst != c))
+					g.vmov(dst, c);
+				break;
+			case 1: g.vmov(dst, f); break;
+			case 2: g.vmov(dst, x); break;
+			case 3: case 4: case 5:
+			{
+				// f * (x + 1); dst may be f
+				const int v = alloc_v();
+				g.vop(op::ADD, v, x, opnd::imm(1));
+				g.vop(op::MUL, v, v, opnd::v(f));
+				g.vop(op::SHR, dst, v, opnd::imm(11 - mode));
+				if (mode != 3)
+					g.vop(op::MINU, dst, dst, opnd::imm(255));
+				break;
+			}
+			case 6:
+				g.vop(op::ADD, dst, f, opnd::v(x));
+				g.vop(op::MINU, dst, dst, opnd::imm(255));
+				break;
+			case 7: case 14:
+				g.vop(op::ADD, dst, f, opnd::v(x));
+				g.vop(op::SUB, dst, dst, opnd::imm(128));
+				if (mode == 14)
+					g.vop(op::SHL, dst, dst, opnd::imm(1));
+				g.vop(op::MAXS, dst, dst, opnd::imm(0));
+				g.vop(op::MINS, dst, dst, opnd::imm(255));
+				break;
+			case 11: case 13:
+				if (!alpha)
+				{
+					// the weight without its lowest bit, 256 at the top
+					const int h = alloc_i(), p = g.alloc_p(), v = alloc_v();
+					g.vextract(h, t, 0);
+					if (mode == 11)
+						g.alui(op::XOR, h, h, 255);
+					g.cmp(puml::C_GEU, p, h, opnd::imm(254));
+					g.alui(op::AND, h, h, ~1U);
+					g.sel(h, p, opnd::imm(256), opnd::i(h));
+					g.vsplat(v, h);
+					g.vop(op::MUL, v, v, opnd::v(x));
+					g.vop(op::ADD, v, v, opnd::imm(128));
+					g.vop(op::SHR, v, v, opnd::imm(8));
+					g.vop(op::ADD, dst, f, opnd::v(v));
+					g.vop(op::MINU, dst, dst, opnd::imm(255));
+					break;
+				}
+				[[fallthrough]];
+			default:
+				if (alpha)
+					vmix(dst, f, x, x, 0);
+				else
+				{
+					const int w = (mode == 8) ? splat(input) : (mode == 9) ? splat(t) : (mode == 10) ? splat(k)
+							: (mode == 12) ? splat(first ? t : c) : k;
+					vmix(dst, f, x, w, 128);
+				}
+				break;
+			}
+			g.release(m);
+		};
+
+		if ((fn == afn) && ((fn < 8) || (fn == 14)))
+			apply(c, fn, false);
+		else
+		{
+			// alpha first, kept in an I register; the colour then replaces c
+			const int va = alloc_v(), a = alloc_i(), res = alloc_v();
+			if (afn)
+			{
+				apply(va, afn, true);
+				g.vextract(a, va, 0);
+			}
+			else
+				g.vextract(a, first ? t : c, 0);
+			if (fn)
+			{
+				apply(res, fn, false);
+				g.vmov(c, res);
+			}
+			else
+				apply(c, 0, false);
+			g.vinsert(c, 0, a);
+		}
+		g.release(mc);
+	};
 
 	if (rs.textured)
 	{
 		const bool persp = rs.perspective;
 		const regmark mt = g.mark();
+		const int input = alloc_v();
+		g.vmov(input, col);
 		for (int unit = 0; unit < 2; unit++)
 		{
 			const texunit &tu = rs.tex[unit];
@@ -732,7 +1004,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 					g.call(tex_helper, tex_param(unit, lod, key, s, t, n, q, texel, nearest), regs);
 				g.release(m);
 			}
-			const int tr = alloc_f(), tg = alloc_f(), tb = alloc_f(), ta = alloc_f();
+			const int vt = alloc_v();
 			{
 				if (key)
 				{
@@ -768,164 +1040,19 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 					g.release(mk);
 				}
 
-				// texel |= tex_amask, then unpack_argb
 				const regmark m2 = g.mark();
 				const int am = istate(offsetof(raster_state, tex_amask), puml::SZ_U32);
 				g.alu(op::OR, texel, texel, opnd::i(am));
-				const int k = alloc_i(), inv = fconst(1.0f / 255.0f);
-				const int dsts[4] = { ta, tr, tg, tb };
-				for (int c = 0; c < 4; c++)
-				{
-					g.alui(op::SHR, k, texel, 24 - 8 * c);
-					if (c)
-						g.alui(op::AND, k, k, 0xff);
-					g.itof(dsts[c], k, puml::CV_U32);
-					g.fop(op::FMUL, dsts[c], dsts[c], inv);
-				}
+				g.cunpack(vt, texel);
 				g.release(m2);
 			}
-
-			// combine(tu.combine, !unit, ...), with i = the current colour
-			const u32 cntl = tu.combine;
-			const bool first = !unit;
-			const int comb = cntl & 0xf, cfac = BIT(cntl, 4, 4), ifac = BIT(cntl, 10, 4);
-			const int acomb = BIT(cntl, 14, 4), afac = BIT(cntl, 18, 4), iafac = BIT(cntl, 25, 3);
-			const int texc[3] = { tr, tg, tb };
-			const size_t constoff[4] = { offsetof(raster_state, const_r), offsetof(raster_state, const_g), offsetof(raster_state, const_b), offsetof(raster_state, const_a) };
-
-			const regmark mc = g.mark();
-			int blend_a = ca;
-			if (comb == 9)
-				blend_a = ta;
-			else if (comb == 10)
-				blend_a = fstate(constoff[3]);
-
-			// op(mode, f, x, blend_a, tex_a, c), writing dst last so that it may alias an input
-			auto combine_op = [&] (int dst, int mode, int f, int x, int c) {
-				const regmark m = g.mark();
-				switch (mode)
-				{
-				case 1: g.fmov(dst, f); break;
-				case 3: g.fop(op::FMUL, dst, f, x); break;
-				case 4: case 5:
-				{
-					const int t = alloc_f(), k = fconst((mode == 4) ? 2.0f : 4.0f);
-					g.fop(op::FMUL, t, k, f);
-					g.fop(op::FMUL, t, t, x);
-					clamp01(dst, t);
-					break;
-				}
-				case 6:
-				{
-					const int t = alloc_f();
-					g.fop(op::FADD, t, f, x);
-					clamp01(dst, t);
-					break;
-				}
-				case 7: case 14:
-				{
-					const int t = alloc_f(), k = fconst(0.5f);
-					g.fop(op::FADD, t, f, x);
-					g.fop(op::FSUB, t, t, k);
-					if (mode == 14)
-					{
-						g.fldi(k, 2.0f);
-						g.fop(op::FMUL, t, k, t);
-					}
-					clamp01(dst, t);
-					break;
-				}
-				case 8: case 9: case 10: case 12: case 15:
-				{
-					const int w = (mode == 15) ? c : blend_a;
-					const int t = alloc_f(), u = alloc_f();
-					g.fop(op::FMUL, t, f, w);
-					one_minus(u, w);
-					g.fop(op::FMUL, u, x, u);
-					g.fop(op::FADD, dst, t, u);
-					break;
-				}
-				case 11: case 13:
-				{
-					const int t = alloc_f(), u = alloc_f();
-					one_minus(u, ta);
-					if (mode == 11)
-					{
-						g.fop(op::FMUL, u, x, u);
-						g.fop(op::FADD, t, f, u);
-					}
-					else
-					{
-						g.fop(op::FMUL, u, f, u);
-						g.fop(op::FADD, t, u, x);
-					}
-					clamp01(dst, t);
-					break;
-				}
-				default:        // 0, 2
-					g.fmov(dst, x);
-					break;
-				}
-				g.release(m);
-			};
-
-			const bool needs_c = (cfac == 0) || (cfac == 1) || (ifac == 2) || (comb == 15);
-			for (int ch = 0; ch < 3; ch++)
-			{
-				const regmark m = g.mark();
-				const int c = needs_c ? fstate(constoff[ch]) : -1;
-				int f;
-				switch (cfac)
-				{
-				case 0: f = c; break;
-				case 1: f = alloc_f(); one_minus(f, c); break;
-				case 5: f = alloc_f(); one_minus(f, texc[ch]); break;
-				case 6: f = ta; break;
-				case 7: f = alloc_f(); one_minus(f, ta); break;
-				case 8: f = col[ch]; break;
-				default: f = texc[ch]; break;
-				}
-				int x;
-				switch (ifac)
-				{
-				case 2: x = c; break;
-				case 3: x = fstate(constoff[3]); break;
-				case 5: case 9: x = ca; break;
-				default: x = col[ch]; break;
-				}
-				// the result replaces this channel of the colour; alpha is done last
-				if (comb == 0)
-				{
-					if (BIT(cntl, 8))
-					{
-						g.fop(op::FSUB, col[ch], f, x);
-						g.fop(op::FMAX, col[ch], col[ch], fzero);     // std::max(f - x, 0.0f)
-					}
-					else
-						g.fmov(col[ch], texc[ch]);
-				}
-				else
-					combine_op(col[ch], comb, f, x, c);
-				g.release(m);
-			}
-			{
-				const regmark m = g.mark();
-				const int c = fstate(constoff[3]);
-				int fa = ta;
-				if (afac == 7)
-				{
-					fa = alloc_f();
-					one_minus(fa, ta);
-				}
-				const int xa = (iafac == 1) ? c : ca;
-				if (acomb == 0)
-					g.fmov(ca, first ? ta : ca);
-				else
-					combine_op(ca, acomb, fa, xa, c);
-				g.release(m);
-			}
-			g.release(mc);
+			combine_block(tu.combine, !unit, vt, input, col);
 			g.release(mu);
+		}
+		if (rs.light_fn | rs.light_alpha_fn)
+		{
+			g.comment("texture lighting");
+			combine_block(LIGHT_COMBINE | rs.light_fn | (u32(rs.light_alpha_fn) << 14), true, col, input, col);
 		}
 		g.release(mt);
 	}
@@ -934,14 +1061,11 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	{
 		g.comment("specular");
 		const regmark m = g.mark();
-		const int inv = fconst(1.0f / 255.0f), s = alloc_f();
-		for (int c = 0; c < 3; c++)
-		{
-			plane(s, PL_SR + c);
-			g.fop(op::FMUL, s, s, inv);
-			g.fop(op::FADD, s, col[c], s);
-			clamp01(col[c], s);
-		}
+		const int s = alloc_v();
+		vpx = alloc_v();
+		g.vfsplat(vpx, px);
+		channels(s, srow, sdx);
+		g.vop(op::ADD, col, col, opnd::v(s));
 		g.release(m);
 	}
 
@@ -949,30 +1073,44 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	{
 		g.comment("fog");
 		const regmark m = g.mark();
-		const int inv = fconst(1.0f / 255.0f), f = alloc_f(), omf = alloc_f(), t = alloc_f(), u = alloc_f();
-		plane(f, PL_SF);
-		g.fop(op::FMUL, f, f, inv);
-		clamp01(f, f);
-		one_minus(omf, f);
-		const size_t fogoff[3] = { offsetof(raster_state, fog_r), offsetof(raster_state, fog_g), offsetof(raster_state, fog_b) };
-		for (int c = 0; c < 3; c++)
+		const int f = alloc_i(), w = alloc_v(), full = alloc_i();
 		{
-			g.fop(op::FMUL, t, col[c], f);
-			g.fld(u, RGN_STATE, -1, u32(fogoff[c]));
-			g.fop(op::FMUL, u, u, omf);
-			g.fop(op::FADD, col[c], t, u);
+			const regmark m2 = g.mark();
+			const int v = alloc_f();
+			if (rs.fog_table)
+			{
+				plane(v, PL_Z);
+				puml::call_info regs;
+				regs.read_i = 0;
+				regs.read_f = 1U << v;
+				regs.write_i = 1U << f;
+				regs.write_f = 0;
+				g.call(fog_helper, u64(v) | (u64(f) << 8), regs);
+			}
+			else
+			{
+				plane(v, PL_SF);
+				g.ftoi(f, v, puml::CV_S32);
+				g.alui(op::MAXS, f, f, 0);
+				g.alui(op::MINS, f, f, 255);
+			}
+			g.release(m2);
 		}
+		g.vsplat(w, f);
+		g.ldi(full, 255);
+		g.vinsert(w, 0, full);      // alpha stays as it is
+		vmix(col, col, vstate(offsetof(raster_state, fog_color)), w, 0);
 		g.release(m);
 	}
+	if (rs.specular)
+		g.vop(op::MINS, col, col, opnd::imm(255));
 
 	if (rs.alpha_test)
 	{
 		g.comment("alpha test");
 		const regmark m = g.mark();
-		const int t = alloc_f(), k = fconst(255.0f), h = fconst(0.5f), v = alloc_i();
-		g.fop(op::FMUL, t, ca, k);
-		g.fop(op::FADD, t, t, h);
-		g.ftoi(v, t, puml::CV_U32);
+		const int v = alloc_i();
+		g.vextract(v, col, 0);
 		const int ref = istate(offsetof(raster_state, alpha_ref), puml::SZ_U32);
 		kill_unless(dtest(rs.alpha_func, v, opnd::i(ref)), ix);
 		g.release(m);
@@ -1122,178 +1260,210 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 			}
 		}
 
-		// output colour, 0..255
-		const int o[4] = { alloc_f(), alloc_f(), alloc_f(), alloc_f() };
+		if (rs.blend)
 		{
+			g.comment("blend");
 			const regmark m2 = g.mark();
-			const int k255 = fconst(255.0f);
-			if (rs.blend)
+			const int d = alloc_v();
 			{
-				g.comment("blend");
-				// unpack_color: dv = channel (0..255) / 255
-				const int d[4] = { alloc_f(), alloc_f(), alloc_f(), alloc_f() };
-				const int t = alloc_i();
-				auto expand = [&] (int dst, int shift, int bits) {
-					const regmark m3 = g.mark();
-					g.alui(op::SHR, t, old, shift);
-					g.alui(op::AND, t, t, (1U << bits) - 1);
-					const int u = alloc_i();
-					switch (bits)
-					{
-					case 2: g.alui(op::MUL, t, t, 0x55); break;
-					case 3:
-					{
-						const int w = alloc_i();
-						g.alui(op::SHL, u, t, 5);
-						g.alui(op::SHL, w, t, 2);
-						g.alu(op::OR, u, u, opnd::i(w));
-						g.alui(op::SHR, w, t, 1);
-						g.alu(op::OR, t, u, opnd::i(w));
-						break;
-					}
-					case 4: g.alui(op::MUL, t, t, 0x11); break;
-					case 5: g.alui(op::SHL, u, t, 3); g.alui(op::SHR, t, t, 2); g.alu(op::OR, t, u, opnd::i(t)); break;
-					case 6: g.alui(op::SHL, u, t, 2); g.alui(op::SHR, t, t, 4); g.alu(op::OR, t, u, opnd::i(t)); break;
-					default: break;     // 8 bits
-					}
-					g.itof(d[dst], t, puml::CV_U32);
-					g.release(m3);
+				// the pixel as ARGB8888: every field's bits, repeated below
+				const regmark m3 = g.mark();
+				const int argb = alloc_i(), t = alloc_i();
+				auto piece = [&] (int shift, u32 mask) {        // to the left if positive
+					if (shift >= 0)
+						g.alui(op::SHL, t, old, shift);
+					else
+						g.alui(op::SHR, t, old, -shift);
+					g.alui(op::AND, t, t, mask);
+					g.alu(op::OR, argb, argb, opnd::i(t));
 				};
-				auto opaque = [&] (int dst) { g.fmov(d[dst], k255); };
+				g.ldi(argb, 0xff00'0000);
 				switch (rs.dst_type & 15)
 				{
-				case 2: case 9: expand(0, 0, 8); g.fmov(d[1], d[0]); g.fmov(d[2], d[0]); opaque(3); break;
+				case 2: case 9:
+					g.alui(op::AND, t, old, 0xff);
+					g.alui(op::MUL, t, t, 0x01'0101);
+					g.alu(op::OR, argb, argb, opnd::i(t));
+					break;
 				case 3:
 				{
-					const regmark m3 = g.mark();
-					const int p = g.alloc_p(), zero = fconst(0.0f);
+					const int p = g.alloc_p();
 					g.tst(p, old, opnd::imm(0x8000));
-					g.fsel(d[3], p, k255, zero);
-					g.release(m3);
-					expand(0, 10, 5); expand(1, 5, 5); expand(2, 0, 5);
+					g.sel(argb, p, opnd::i(argb), opnd::imm(0));
+					piece(9, 0xf8'0000); piece(4, 0x07'0000); piece(6, 0xf800); piece(1, 0x0700); piece(3, 0xf8); piece(-2, 0x07);
 					break;
 				}
-				case 4: opaque(3); expand(0, 11, 5); expand(1, 5, 6); expand(2, 0, 5); break;
-				case 5: opaque(3); expand(0, 16, 8); expand(1, 8, 8); expand(2, 0, 8); break;
-				case 7: opaque(3); expand(0, 5, 3); expand(1, 2, 3); expand(2, 0, 2); break;
-				case 15: expand(3, 12, 4); expand(0, 8, 4); expand(1, 4, 4); expand(2, 0, 4); break;
-				default: expand(3, 24, 8); expand(0, 16, 8); expand(1, 8, 8); expand(2, 0, 8); break;
+				case 4: piece(8, 0xf8'0000); piece(3, 0x07'0000); piece(5, 0xfc00); piece(-1, 0x0300); piece(3, 0xf8); piece(-2, 0x07); break;
+				case 5: piece(0, 0xff'ffff); break;
+				case 7:
+					piece(16, 0xe0'0000); piece(13, 0x1c'0000); piece(10, 0x03'0000);
+					piece(11, 0xe000); piece(8, 0x1c00); piece(5, 0x0300);
+					g.alui(op::AND, t, old, 3);
+					g.alui(op::MUL, t, t, 0x55);
+					g.alu(op::OR, argb, argb, opnd::i(t));
+					break;
+				case 15:
+					g.ldi(argb, 0);
+					piece(12, 0x0f00'0000); piece(8, 0x0f'0000); piece(4, 0x0f00); piece(0, 0x0f);
+					g.alui(op::MUL, argb, argb, 0x11);
+					break;
+				default: g.mov(argb, old); break;
 				}
-				{
-					const int inv = fconst(1.0f / 255.0f);
-					for (int c = 0; c < 4; c++)
-						g.fop(op::FMUL, d[c], d[c], inv);
-				}
+				g.cunpack(d, argb);
+				g.release(m3);
+			}
 
-				// blend_factors for source and destination, channel by channel
-				auto factor = [&] (int dst, int mode, int ch) {
-					switch (mode)
-					{
-					case 0: g.fldi(dst, 0.0f); break;
-					case 2: g.fmov(dst, col[ch]); break;
-					case 3: one_minus(dst, col[ch]); break;
-					case 4: case 11: g.fmov(dst, ca); break;
-					case 5: case 12: one_minus(dst, ca); break;
-					case 6: g.fmov(dst, d[3]); break;
-					case 7: one_minus(dst, d[3]); break;
-					case 8: g.fmov(dst, d[ch]); break;
-					case 9: one_minus(dst, d[ch]); break;
-					case 10:
-						if (ch == 3)
-							g.fldi(dst, 1.0f);
-						else
-						{
-							const regmark m3 = g.mark();
-							const int t2 = alloc_f();
-							one_minus(t2, d[3]);
-							g.fop(op::FMIN, dst, ca, t2);     // std::min(s[3], 1 - d[3])
-							g.release(m3);
-						}
-						break;
-					default: g.fldi(dst, 1.0f); break;
-					}
-				};
-				const int sf = alloc_f(), df = alloc_f();
-				for (int c = 0; c < 4; c++)
+			// blend_factors()
+			auto factor = [&] (int mode) {
+				const int src = (mode & 8) || (BIT(mode, 1, 2) == 3) ? d : col;     // 2-5 the source, 6-9 the destination
+				if (mode == 2)
+					return col;
+				if (mode == 8)
+					return d;
+				const int f = alloc_v();
+				switch (mode)
 				{
-					factor(sf, rs.blend_src & 15, c);
-					factor(df, rs.blend_dst & 15, c);
-					g.fop(op::FMUL, sf, col[c], sf);
-					g.fop(op::FMUL, df, d[c], df);
-					g.fop(rs.blend_subtract ? op::FSUB : op::FADD, sf, sf, df);
-					clamp01(sf, sf);
-					g.fop(op::FMUL, o[c], sf, k255);
+				case 0: g.vldi(f, 0); break;
+				case 3: case 9: g.vop(op::XOR, f, src, opnd::imm(255)); break;
+				case 4: case 6: g.vsplat_lane(f, src, 0); break;
+				case 5: case 7: g.vsplat_lane(f, src, 0); g.vop(op::XOR, f, f, opnd::imm(255)); break;
+				case 10:
+				{
+					const regmark m3 = g.mark();
+					const int a = alloc_i(), b2 = alloc_i();
+					g.vextract(a, col, 0);
+					g.vextract(b2, d, 0);
+					g.alui(op::XOR, b2, b2, 255);
+					g.alu(op::MINU, a, a, opnd::i(b2));
+					g.vsplat(f, a);
+					g.ldi(a, 255);
+					g.vinsert(f, 0, a);
+					g.release(m3);
+					break;
 				}
+				default: g.vldi(f, 255); break;
+				}
+				return f;
+			};
+			const int how = rs.blend_how, sf = rs.blend_src, df = rs.blend_dst;
+			if (!(how & 2) && blend_by_one(sf, df))
+				vmix(col, col, d, factor(sf), 0);       // stays within 0 to 255
+			else
+			{
+				// multiply(v, factor), which is v for 1 and 0 for 0
+				auto product = [&] (int v, int mode) {
+					if ((mode == 1) || (mode > 10))
+						return v;
+					const int p = alloc_v(), f = factor(mode);
+					if (!mode)
+						return f;
+					g.vop(op::ADD, p, f, opnd::imm(1));
+					g.vop(op::MUL, p, p, opnd::v(v));
+					g.vop(op::SHR, p, p, opnd::imm(8));
+					return p;
+				};
+				const int s2 = product(col, sf), d2 = product(d, df);
+				g.vop((how & 2) ? op::SUB : op::ADD, col, s2, opnd::v(d2));
+				if (how & 1)
+					g.vop(op::AND, col, col, opnd::imm(255));
+				else if (how & 2)
+					g.vop(op::MAXS, col, col, opnd::imm(0));
+				else
+					g.vop(op::MINU, col, col, opnd::imm(255));
+			}
+			g.release(m2);
+		}
+
+		// pack_pixel()
+		g.comment("pack");
+		const int dtype = rs.dst_type & 15;
+		const int res = alloc_i(), t = alloc_i();
+		if (rs.dither)
+		{
+			const regmark m2 = g.mark();
+			const int s = alloc_v(), v = alloc_v(), a = alloc_i();
+			if (dtype == 3)
+				g.vextract(a, col, 0);
+			g.vop(op::SHR, s, col, opnd::v(dtop));
+			g.vop(op::ADD, s, s, opnd::imm(1));
+			g.vop(op::MUL, s, s, opnd::v(dunit));
+			g.vop(op::MUL, v, col, opnd::v(dmul));
+			g.vop(op::ADD, s, s, opnd::v(v));
+			g.vop(op::SUB, s, s, opnd::imm(1));
+			g.vop(op::SAR, s, s, opnd::imm(4));
+			if (rs.dither == DITHER_TABLE)
+			{
+				const int e = alloc_i(), x = alloc_i();
+				g.ld(e, RGN_TRI, -1, u32(offsetof(puml_tri, dither_row)), puml::SZ_U32);
+				g.alui(op::AND, x, ix, 3);
+				g.alui(op::SHL, x, x, 2);
+				g.alu(op::SHR, e, e, opnd::i(x));
+				g.alui(op::AND, e, e, 15);
+				g.vsplat(v, e);
+				g.vop(op::ADD, s, s, opnd::v(v));
 			}
 			else
 			{
-				for (int c = 0; c < 4; c++)
-					g.fop(op::FMUL, o[c], col[c], k255);
+				const int odd = g.alloc_p();
+				g.tst(odd, ix, opnd::imm(1));
+				g.vsel(v, odd, derr[1], derr[0]);
+				g.vop(op::ADD, s, s, opnd::v(v));
+				g.vop(op::AND, v, s, opnd::imm(15));
+				g.vsel(derr[1], odd, v, derr[1]);
+				g.vsel(derr[0], odd, derr[0], v);
+			}
+			g.vop(op::SHR, s, s, opnd::imm(4));
+			g.cpack(t, s);
+			auto field = [&] (int shift, u32 mask) {
+				const regmark m3 = g.mark();
+				const int u = alloc_i();
+				g.alui(op::SHR, u, t, shift);
+				g.alui(op::AND, u, u, mask);
+				g.alu(op::OR, res, res, opnd::i(u));
+				g.release(m3);
+			};
+			switch (dtype)
+			{
+			case 3:
+				g.alui(op::SHR, a, a, 7);
+				g.alui(op::SHL, res, a, 15);
+				field(6, 0x7c00); field(3, 0x03e0); field(0, 0x001f);
+				break;
+			case 4: g.ldi(res, 0); field(5, 0xf800); field(3, 0x07e0); field(0, 0x001f); break;
+			default: g.ldi(res, 0); field(11, 0xe0); field(6, 0x1c); field(0, 0x03); break;
 			}
 			g.release(m2);
 		}
-
-		// pack_color: clamp8 the channels it needs, then pack
-		g.comment("pack");
-		const int dtype = rs.dst_type & 15;
-		const bool need_a = (dtype == 3) || (dtype == 6) || (dtype == 15) || ((dtype != 2) && (dtype != 9) && (dtype != 4) && (dtype != 5) && (dtype != 7));
-		int c8[4] = { -1, -1, -1, -1 };
+		else
 		{
-			for (int c = 0; c < 4; c++)
+			if (rs.round_color)
 			{
-				if ((c == 3) && !need_a)
-					continue;
-				if ((c > 0) && (c < 3) && ((dtype == 2) || (dtype == 9)))
-					continue;
-				c8[c] = alloc_i();
+				const regmark m2 = g.mark();
+				const int half = (dtype == 3) ? vconst(0, 4, 4, 4) : (dtype == 4) ? vconst(0, 4, 2, 4) : vconst(0, 16, 16, 32);
+				g.vop(op::ADD, col, col, opnd::v(half));
+				g.vop(op::MINU, col, col, opnd::imm(255));
+				g.release(m2);
 			}
 			const regmark m2 = g.mark();
-			const int zero = fconst(0.0f), k255 = fconst(255.0f), h = fconst(0.5f), t = alloc_f();
-			const int p = g.alloc_p();
-			for (int c = 0; c < 4; c++)
+			const int argb = alloc_i();
+			g.cpack(argb, col);
+			auto field = [&] (int shift, u32 mask) {
+				g.alui(op::SHR, t, argb, shift);
+				g.alui(op::AND, t, t, mask);
+				g.alu(op::OR, res, res, opnd::i(t));
+			};
+			g.ldi(res, 0);
+			switch (dtype)
 			{
-				if (c8[c] < 0)
-					continue;
-				// u8(std::clamp(v, 0.0f, 255.0f) + 0.5f)
-				g.fcmp(puml::C_GT, p, o[c], k255);
-				g.fsel(t, p, k255, o[c]);
-				g.fcmp(puml::C_LT, p, o[c], zero);
-				g.fsel(t, p, zero, t);
-				g.fop(op::FADD, t, t, h);
-				g.ftoi(c8[c], t, puml::CV_U32);
-				g.alui(op::AND, c8[c], c8[c], 0xff);
+			case 2: case 9: field(16, 0xff); break;
+			case 3: field(16, 0x8000); field(9, 0x7c00); field(6, 0x03e0); field(3, 0x001f); break;
+			case 4: field(8, 0xf800); field(5, 0x07e0); field(3, 0x001f); break;
+			case 5: g.alui(op::AND, res, argb, 0xff'ffff); break;
+			case 7: field(16, 0xe0); field(11, 0x1c); field(6, 0x03); break;
+			case 15: field(16, 0xf000); field(12, 0x0f00); field(8, 0x00f0); field(4, 0x000f); break;
+			default: g.mov(res, argb); break;
 			}
 			g.release(m2);
-		}
-		const int res = alloc_i(), t = alloc_i();
-		auto field = [&] (int c, int shr, int shl, u32 mask = ~0U) {
-			g.alui(op::SHR, t, c8[c], shr);
-			if (mask != ~0U)
-				g.alui(op::AND, t, t, mask);
-			g.alui(op::SHL, t, t, shl);
-			g.alu(op::OR, res, res, opnd::i(t));
-		};
-		g.ldi(res, 0);
-		switch (dtype)
-		{
-		case 2: case 9: g.mov(res, c8[0]); break;
-		case 3:
-		{
-			const int p = g.alloc_p();
-			g.cmp(puml::C_GEU, p, c8[3], opnd::imm(128));
-			g.sel(res, p, opnd::imm(0x8000), opnd::imm(0));
-			field(0, 3, 10); field(1, 3, 5); field(2, 3, 0);
-			break;
-		}
-		case 4: field(0, 3, 11); field(1, 2, 5); field(2, 3, 0); break;
-		case 5: field(0, 0, 16); field(1, 0, 8); field(2, 0, 0); break;
-		case 7:
-			g.alui(op::AND, res, c8[0], 0xe0);
-			field(1, 3, 0, 0x1c);
-			field(2, 6, 0);
-			break;
-		case 15: field(3, 4, 12); field(0, 4, 8); field(1, 4, 4); field(2, 4, 0); break;
-		default: field(3, 0, 24); field(0, 0, 16); field(1, 0, 8); field(2, 0, 0); break;
 		}
 
 		if (partial)
