@@ -166,20 +166,15 @@
 #include "emu.h"
 #include "rage128.h"
 
-#include "video/rgbutil.h"
+#include "rage128_regs.h"
+#include "rage128_render.h"
 
 #include "corefloat.h"
-#include "emuopts.h"
 #include "multibyte.h"
 
 #include <algorithm>
 #include <cstring>
 #include <cmath>
-#include <functional>
-#include <thread>
-#if !defined(_WIN32)
-#include <time.h>
-#endif
 #include <string>
 #include <vector>
 
@@ -192,15 +187,11 @@
 #define LOG_UNIMPL   (1U << 7)
 #define LOG_PACKET   (1U << 8)
 #define LOG_TILE     (1U << 9)
-#define LOG_PERF     (1U << 10)
-#define LOG_PROBE    (1U << 11)
 
-#define VERBOSE (LOG_PERF)
+#define VERBOSE (0)
 #include "logmacro.h"
 
-// The pixel pipeline is the reference PUML blocks are checked against byte for
-// byte, so the compiler mustn't fuse multiplies and adds here (GCC and clang
-// both do by default on arm64); PUML never does.
+// no fused multiplies and adds, as in rage128_render.cpp
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #elif defined(__GNUC__)
@@ -215,12 +206,9 @@
 #define LOG3D(...)      LOGMASKED(LOG_3D, __VA_ARGS__)
 #define LOGUNIMPL(...)  LOGMASKED(LOG_UNIMPL, __VA_ARGS__)
 #define LOGPACKET(...)  LOGMASKED(LOG_PACKET, __VA_ARGS__)
-#define LOGPERF(...)    LOGMASKED(LOG_PERF, __VA_ARGS__)
-#define LOGPROBE(...)   LOGMASKED(LOG_PROBE, __VA_ARGS__)
-
-// LOG_PROBE logs every 3D write or rejection at this pixel of the 3D destination
-constexpr int PROBE_X = 316, PROBE_Y = 190;
 #define LOGTILE(...)    LOGMASKED(LOG_TILE, __VA_ARGS__)
+
+using namespace rage128;
 
 
 DEFINE_DEVICE_TYPE(ATI_RAGE128_VGA,      ati_rage128_vga_device,      "rage128_vga",   "ATI Rage 128 VGA core")
@@ -234,380 +222,6 @@ DEFINE_DEVICE_TYPE(ATI_RAGE128PF,        ati_rage128pf_device,        "rage128pf
 
 namespace {
 
-// register byte offsets
-enum : u32
-{
-	MM_INDEX                = 0x0000,
-	MM_DATA                 = 0x0004,
-	CLOCK_CNTL_INDEX        = 0x0008,
-	CLOCK_CNTL_DATA         = 0x000c,
-	BIOS_0_SCRATCH          = 0x0010,
-	BIOS_7_SCRATCH          = 0x002c,
-	BUS_CNTL                = 0x0030,
-	BUS_CNTL1               = 0x0034,
-	MEM_VGA_WP_SEL          = 0x0038,
-	MEM_VGA_RP_SEL          = 0x003c,
-	GEN_INT_CNTL            = 0x0040,
-	GEN_INT_STATUS          = 0x0044,
-	CRTC_GEN_CNTL           = 0x0050,
-	CRTC_EXT_CNTL           = 0x0054,
-	DAC_CNTL                = 0x0058,
-	CRTC_STATUS             = 0x005c,
-	GPIO_MONID              = 0x0068,
-	GPIO_MONIDB             = 0x006c,
-	I2C_CNTL_0              = 0x0090,
-	I2C_CNTL_1              = 0x0094,
-	I2C_DATA                = 0x0098,
-	PALETTE_INDEX           = 0x00b0,
-	PALETTE_DATA            = 0x00b4,
-	CONFIG_CNTL             = 0x00e0,
-	CONFIG_XSTRAP           = 0x00e4,
-	CONFIG_BONDS            = 0x00e8,
-	GEN_RESET_CNTL          = 0x00f0,
-	CONFIG_MEMSIZE          = 0x00f8,
-	CONFIG_APER_0_BASE      = 0x0100,
-	CONFIG_APER_1_BASE      = 0x0104,
-	CONFIG_APER_SIZE        = 0x0108,
-	CONFIG_REG_1_BASE       = 0x010c,
-	CONFIG_REG_APER_SIZE    = 0x0110,
-	CONFIG_MEMSIZE_EMBEDDED = 0x0114,
-	MEM_CNTL                = 0x0140,
-	MEM_SDRAM_MODE_REG      = 0x0158,
-	AGP_BASE                = 0x0170,
-	AGP_CNTL                = 0x0174,
-	AGP_APER_OFFSET         = 0x0178,
-	PCI_GART_PAGE           = 0x017c,
-	PC_NGUI_CTLSTAT         = 0x0184,
-	CRTC_H_TOTAL_DISP       = 0x0200,
-	CRTC_H_SYNC_STRT_WID    = 0x0204,
-	CRTC_V_TOTAL_DISP       = 0x0208,
-	CRTC_V_SYNC_STRT_WID    = 0x020c,
-	CRTC_VLINE_CRNT_VLINE   = 0x0210,
-	CRTC_CRNT_FRAME         = 0x0214,
-	CRTC_GUI_TRIG_VLINE     = 0x0218,
-	CRTC_OFFSET             = 0x0224,
-	CRTC_OFFSET_CNTL        = 0x0228,
-	CRTC_PITCH              = 0x022c,
-	SNAPSHOT_VH_COUNTS      = 0x0240,
-	SNAPSHOT_F_COUNT        = 0x0244,
-	CUR_OFFSET              = 0x0260,
-	CUR_HORZ_VERT_POSN      = 0x0264,
-	CUR_HORZ_VERT_OFF       = 0x0268,
-	CUR_CLR0                = 0x026c,
-	CUR_CLR1                = 0x0270,
-	OV0_Y_X_START           = 0x0400,
-	OV0_Y_X_END             = 0x0404,
-	OV0_REG_LOAD_CNTL       = 0x0410,
-	OV0_SCALE_CNTL          = 0x0420,
-	OV0_V_INC               = 0x0424,
-	OV0_P1_V_ACCUM_INIT     = 0x0428,
-	OV0_VID_BUF0_BASE_ADRS  = 0x0440,
-	OV0_VID_BUF1_BASE_ADRS  = 0x0444,
-	OV0_VID_BUF2_BASE_ADRS  = 0x0448,
-	OV0_VID_BUF_PITCH0_VALUE = 0x0460,
-	OV0_VID_BUF_PITCH1_VALUE = 0x0464,
-	OV0_H_INC               = 0x0480,
-	OV0_STEP_BY             = 0x0484,
-	OV0_P1_H_ACCUM_INIT     = 0x0488,
-	OV0_P1_X_START_END      = 0x0494,
-	OV0_VIDEO_KEY_CLR       = 0x04e4,
-	OV0_VIDEO_KEY_MSK       = 0x04e8,
-	OV0_GRAPHICS_KEY_CLR    = 0x04ec,
-	OV0_GRAPHICS_KEY_MSK    = 0x04f0,
-	OV0_KEY_CNTL            = 0x04f4,
-
-	PM4_BUFFER_OFFSET       = 0x0700,
-	PM4_BUFFER_CNTL         = 0x0704,
-	PM4_BUFFER_WM_CNTL      = 0x0708,
-	PM4_BUFFER_DL_RPTR_ADDR = 0x070c,
-	PM4_BUFFER_DL_RPTR      = 0x0710,
-	PM4_BUFFER_DL_WPTR      = 0x0714,
-	PM4_IW_INDOFF           = 0x0738,
-	PM4_IW_INDSIZE          = 0x073c,
-	PM4_FIFO_FREE           = 0x0740,       // name unknown; see reg_r
-	PM4_STAT                = 0x07b8,
-	PM4_MICROCODE_ADDR      = 0x07d4,
-	PM4_MICROCODE_RADDR     = 0x07d8,
-	PM4_MICROCODE_DATAH     = 0x07dc,
-	PM4_MICROCODE_DATAL     = 0x07e0,
-	PM4_BUFFER_ADDR         = 0x07f0,
-	PM4_MICRO_CNTL          = 0x07fc,
-
-	// bus master unit; 0xa10 bit 27 is polled as "busy" and 0xa50 takes the
-	// GUI DMA descriptor table (names after r128_reg.h, 0xa50 unconfirmed)
-	BM_QUEUE_STATUS         = 0x0a10,
-	BM_CHUNK_0_VAL          = 0x0a18,
-	BM_GUI_TABLE            = 0x0a50,
-
-	// named in ATI's register table; Mac OS 9 programs them, nothing else does
-	SURFACE_DELAY           = 0x0b00,
-	SURFACE0_LOWER_BOUND    = 0x0b04,
-	SURFACE0_UPPER_BOUND    = 0x0b08,
-	SURFACE0_INFO           = 0x0b0c,
-
-	PCI_MIRROR              = 0x0f00,
-
-	PM4_FIFO_DATA_EVEN      = 0x1000,       // start of the PIO FIFO window, see reg_w
-	PM4_FIFO_DATA_ODD       = 0x1004,
-	PM4_FIFO_WINDOW_END     = 0x1200,
-
-	DST_OFFSET              = 0x1404,
-	DST_PITCH               = 0x1408,
-	DST_WIDTH               = 0x140c,
-	DST_HEIGHT              = 0x1410,
-	SRC_X                   = 0x1414,
-	SRC_Y                   = 0x1418,
-	DST_X                   = 0x141c,
-	DST_Y                   = 0x1420,
-	SRC_PITCH_OFFSET        = 0x1428,
-	DST_PITCH_OFFSET        = 0x142c,
-	SRC_Y_X                 = 0x1434,
-	DST_Y_X                 = 0x1438,
-	DST_HEIGHT_WIDTH        = 0x143c,
-	DP_GUI_MASTER_CNTL      = 0x146c,
-	BRUSH_SCALE             = 0x1470,
-	BRUSH_Y_X               = 0x1474,
-	DP_BRUSH_BKGD_CLR       = 0x1478,
-	DP_BRUSH_FRGD_CLR       = 0x147c,
-	BRUSH_DATA0             = 0x1480,
-	BRUSH_DATA63            = 0x157c,
-	DST_WIDTH_X             = 0x1588,
-	DST_HEIGHT_WIDTH_8      = 0x158c,
-	SRC_X_Y                 = 0x1590,
-	DST_X_Y                 = 0x1594,
-	DST_WIDTH_HEIGHT        = 0x1598,
-	DST_WIDTH_X_INCY        = 0x159c,
-	DST_HEIGHT_Y            = 0x15a0,
-	DST_X_SUB               = 0x15a4,
-	DST_Y_SUB               = 0x15a8,
-	SRC_OFFSET              = 0x15ac,
-	SRC_PITCH               = 0x15b0,
-	DST_HEIGHT_WIDTH_BW     = 0x15b4,
-	CLR_CMP_CNTL            = 0x15c0,
-	CLR_CMP_CLR_SRC         = 0x15c4,
-	CLR_CMP_CLR_DST         = 0x15c8,
-	CLR_CMP_MASK            = 0x15cc,
-	DP_SRC_FRGD_CLR         = 0x15d8,
-	DP_SRC_BKGD_CLR         = 0x15dc,
-	GUI_SCRATCH_REG0        = 0x15e0,       // Mac OS X writes a fence stamp here after each buffer
-	GUI_SCRATCH_REG5        = 0x15f4,
-	DST_BRES_ERR            = 0x1628,
-	DST_BRES_INC            = 0x162c,
-	DST_BRES_DEC            = 0x1630,
-	DST_BRES_LNTH           = 0x1634,
-	DST_BRES_LNTH_SUB       = 0x1638,
-	SC_LEFT                 = 0x1640,
-	SC_RIGHT                = 0x1644,
-	SC_TOP                  = 0x1648,
-	SC_BOTTOM               = 0x164c,
-	SRC_SC_RIGHT            = 0x1654,
-	SRC_SC_BOTTOM           = 0x165c,
-	AUX_SC_CNTL             = 0x1660,
-	AUX1_SC_LEFT            = 0x1664,
-	DP_CNTL                 = 0x16c0,
-	DP_DATATYPE             = 0x16c4,
-	DP_MIX                  = 0x16c8,
-	DP_WRITE_MASK           = 0x16cc,
-	DP_CNTL_XDIR_YDIR_YMAJOR = 0x16d0,
-	DEFAULT_OFFSET          = 0x16e0,
-	DEFAULT_PITCH           = 0x16e4,
-	DEFAULT_SC_BOTTOM_RIGHT = 0x16e8,
-	SC_TOP_LEFT             = 0x16ec,
-	SC_BOTTOM_RIGHT         = 0x16f0,
-	SRC_SC_BOTTOM_RIGHT     = 0x16f4,
-	// FLUSH_1-FLUSH_7: the drivers write them as pipeline delays (35 writes of
-	// FLUSH_1 before each primitive on the first Rage 128, FLUSH_7 = 0 after
-	// every PC_GUI_CTLSTAT flush); nothing visible is known to happen
-	FLUSH_1                 = 0x1704,
-	FLUSH_7                 = 0x171c,
-	WAIT_UNTIL              = 0x1720,
-	CACHE_CNTL              = 0x1724,
-	GUI_STAT                = 0x1740,
-	PC_GUI_MODE             = 0x1744,       // name unconfirmed; Mac OS X writes 0x122
-	PC_GUI_CTLSTAT          = 0x1748,
-	HOST_DATA0              = 0x17c0,
-	HOST_DATA7              = 0x17dc,
-	HOST_DATA_LAST          = 0x17e0,
-
-	TEX_CNTL                = 0x1800,
-	TRI_LIN_CNTL            = 0x1804,
-	TEX_PALETTE_WR_INDEX    = 0x1968,
-	TEX_PALETTE_WR          = 0x196c,
-	SCALE_SRC_HEIGHT_WIDTH  = 0x1994,
-	SCALE_OFFSET_0          = 0x1998,
-	SCALE_PITCH             = 0x199c,
-	SCALE_X_INC             = 0x19a0,
-	SCALE_Y_INC             = 0x19a4,
-	SCALE_HACC              = 0x19a8,
-	SCALE_VACC              = 0x19ac,
-	SCALE_DST_X_Y           = 0x19b0,
-	SCALE_DST_HEIGHT_WIDTH  = 0x19b4,
-	SCALE_3D_CNTL           = 0x1a00,
-	SCALE_3D_DATATYPE       = 0x1a20,       // name assumed; the Mac OS X cursor puts the source format here
-	CLR_CMP_CLR_3D          = 0x1a24,
-	CLR_CMP_MSK_3D          = 0x1a28,
-	SETUP_CNTL              = 0x1bc4,
-	SOLID_COLOR             = 0x1bc8,
-	WINDOW_XY_OFFSET        = 0x1bcc,
-	SETUP_CNTL_PM4          = 0x1bd4,
-	DST_PITCH_OFFSET_C      = 0x1c80,
-	DP_GUI_MASTER_CNTL_C    = 0x1c84,
-	SC_TOP_LEFT_C           = 0x1c88,
-	SC_BOTTOM_RIGHT_C       = 0x1c8c,
-	Z_OFFSET_C              = 0x1c90,
-	Z_PITCH_C               = 0x1c94,
-	Z_STEN_CNTL_C           = 0x1c98,
-	TEX_CNTL_C              = 0x1c9c,
-	MISC_3D_STATE_CNTL_REG  = 0x1ca0,
-	TEXTURE_CLR_CMP_CLR_C   = 0x1ca4,
-	TEXTURE_CLR_CMP_MSK_C   = 0x1ca8,
-	FOG_COLOR_C             = 0x1cac,
-	PRIM_TEX_CNTL_C         = 0x1cb0,
-	PRIM_TEXTURE_COMBINE_CNTL_C = 0x1cb4,
-	TEX_SIZE_PITCH_C        = 0x1cb8,
-	PRIM_TEX_0_OFFSET_C     = 0x1cbc,
-	SEC_TEX_CNTL_C          = 0x1d00,
-	SEC_TEX_COMBINE_CNTL_C  = 0x1d04,
-	SEC_TEX_0_OFFSET_C      = 0x1d08,
-	CONSTANT_COLOR_C        = 0x1d34,
-	PRIM_TEXTURE_BORDER_COLOR_C = 0x1d38,
-	SEC_TEXTURE_BORDER_COLOR_C = 0x1d3c,
-	STEN_REF_MASK_C         = 0x1d40,
-	PLANE_3D_MASK_C         = 0x1d44,
-	PM4_VC_FPU_SETUP        = 0x071c
-};
-
-// PLL register indices
-enum : int
-{
-	PLL_CLK_PIN_CNTL        = 0x01,
-	PLL_PPLL_CNTL           = 0x02,
-	PLL_PPLL_REF_DIV        = 0x03,
-	PLL_PPLL_DIV_0          = 0x04,
-	PLL_PPLL_DIV_3          = 0x07,
-	PLL_VCLK_ECP_CNTL       = 0x08,
-	PLL_HTOTAL_CNTL         = 0x09,
-	PLL_X_MPLL_REF_FB_DIV   = 0x0a,
-	PLL_XPLL_CNTL           = 0x0b,
-	PLL_XDLL_CNTL           = 0x0c,
-	PLL_XCLK_CNTL           = 0x0d,
-	PLL_MPLL_CNTL           = 0x0e,
-	PLL_MCLK_CNTL           = 0x0f,
-	PLL_P2PLL_CNTL          = 0x2a,
-	PLL_P2PLL_REF_DIV       = 0x2b,
-	PLL_P2PLL_DIV_0         = 0x2c,
-	PLL_AGP_PLL_CNTL        = 0x10
-};
-
-// GEN_INT_CNTL / GEN_INT_STATUS
-constexpr u32 INT_CRTC_VBLANK = 1U << 0;
-constexpr u32 INT_CRTC_VLINE  = 1U << 1;
-constexpr u32 INT_CRTC_VSYNC  = 1U << 2;
-
-// DP_GUI_MASTER_CNTL
-constexpr u32 GMC_SRC_PITCH_OFFSET_CNTL = 1U << 0;
-constexpr u32 GMC_DST_PITCH_OFFSET_CNTL = 1U << 1;
-constexpr u32 GMC_SRC_CLIPPING          = 1U << 2;
-constexpr u32 GMC_DST_CLIPPING          = 1U << 3;
-constexpr u32 GMC_3D_FCN_EN             = 1U << 27;
-constexpr u32 GMC_CLR_CMP_CNTL_DIS      = 1U << 28;
-constexpr u32 GMC_AUX_CLIP_DIS          = 1U << 29;
-constexpr u32 GMC_WR_MSK_DIS            = 1U << 30;
-constexpr u32 GMC_LD_BRUSH_Y_X          = 1U << 31;
-
-// DP_DATATYPE
-constexpr u32 DP_HOST_BIG_ENDIAN_EN = 1U << 29;
-
-// DP_CNTL
-constexpr u32 DP_DST_LAST_PEL = 1U << 5;
-constexpr u32 DP_BRES_SIGN    = 1U << 8;
-constexpr u32 DP_POLY_LINE    = 1U << 15;
-
-// DP_SRC_SOURCE
-enum : u32
-{
-	SRC_SOURCE_MEMORY       = 2,
-	SRC_SOURCE_HOST_DATA    = 3,
-	SRC_SOURCE_HOST_DATA_BYTE_ALIGNED = 4
-};
-
-// brush types; WxH is width x height: 1X8 is a column, one pixel per row, and
-// 8X1 a row (a real card, pcipoke rage128_2d_brush.py; the manual lists neither
-// 2, 3 nor 11)
-enum : u32
-{
-	BRUSH_8X8_MONO_FG_BG    = 0,
-	BRUSH_8X8_MONO_FG_LA    = 1,
-	BRUSH_8X1_MONO_FG_BG    = 2,
-	BRUSH_8X1_MONO_FG_LA    = 3,
-	BRUSH_1X8_MONO_FG_BG    = 4,
-	BRUSH_1X8_MONO_FG_LA    = 5,
-	BRUSH_32X1_MONO_FG_BG   = 6,
-	BRUSH_32X1_MONO_FG_LA   = 7,
-	BRUSH_32X32_MONO_FG_BG  = 8,
-	BRUSH_32X32_MONO_FG_LA  = 9,
-	BRUSH_8X8_COLOR         = 10,
-	BRUSH_8X1_COLOR         = 11,
-	BRUSH_1X8_COLOR         = 12,
-	BRUSH_SOLID_COLOR       = 13,
-	BRUSH_NONE              = 15
-};
-
-// PM4_BUFFER_CNTL modes
-constexpr u32 PM4_BUFFER_CNTL_NOUPDATE = 1U << 27;
-constexpr u32 PM4_MICRO_FREERUN = 1U << 30;
-
-constexpr u32 PCI_GART_PAGE_SIZE = 0x1000;
-
-// BM_CHUNK_0_VAL: route bus master traffic through the PCI GART rather than AGP.
-// Mac OS X sets PM4_RD for PCI cards; GUI DMA sets PM4_RD and GLOBAL.
-constexpr u32 BM_PTR_FORCE_TO_PCI    = 1U << 21;
-constexpr u32 BM_PM4_RD_FORCE_TO_PCI = 1U << 22;
-constexpr u32 BM_GLOBAL_FORCE_TO_PCI = 1U << 23;
-
-// GUI DMA descriptor command word
-constexpr u32 BM_CMD_EOL = 1U << 31;
-
-// PLL reference crystal: 29.498 MHz on the Apple OEM Rage 128 GL (FEI CXO-52B oscillator).
-// Drivers round it to the 29.50 MHz they assume when no BIOS PLL block is found;
-// ATI's NT miniport falls back to reference divider 64 and a 118-236 MHz VCO for it.
-constexpr u32 REF_CLOCK = 29'498'000;
-constexpr u32 REF_DIV_DEFAULT = 0x40;
-constexpr double VCO_MIN = 118'000'000.0, VCO_MAX = 236'000'000.0;
-
-// Card address of the AGP/GART window.  Linux (R128_AGP_OFFSET) and Mac OS X both
-// put GART memory at 32 MiB in the card's address space.
-constexpr u32 AGP_WINDOW_BASE = 0x0200'0000;
-
-// PPLL_CNTL, XPLL_CNTL and MPLL_CNTL low byte: reset and sleep are set at power-on.
-// Bits 5:3 read back as zero on a real card whatever is written.
-constexpr u32 PLL_CNTL_RESET = 1U << 0;
-constexpr u32 PLL_CNTL_SLEEP = 1U << 1;
-constexpr u32 PLL_CNTL_NOREAD = 0x38;
-
-// PPLL post divider encoding; value 5 is reserved (assumed /16 as on later ATI parts)
-constexpr int PLL_POST_DIV[8] = { 1, 2, 4, 8, 3, 16, 6, 12 };
-
-// bytes per pixel for each engine datatype (0 means unsupported)
-constexpr int DTYPE_BYTES[16] = { 0, 0, 1, 2, 2, 3, 4, 1, 1, 1, 0, 2, 2, 0, 4, 2 };
-
-// bits per texel for each texture datatype; 13 is the undocumented 8:8 alpha/intensity
-// format (86Box found it in Serious Sam), 0 is VQ/S3TC and isn't supported
-constexpr int TEXEL_BITS[16] = { 0, 4, 8, 16, 16, 24, 32, 8, 8, 8, 16, 16, 16, 16, 32, 16 };
-
-// texture offsets: bits 25:0 address the card (bit 25 selects the AGP/GART half),
-// bits 31:30 select a tiled layout
-constexpr u32 TEX_OFFSET_MASK = 0x03ff'ffff;
-
-// render batches queued or rendering before the emulation thread waits for the oldest
-constexpr size_t MAX_OUTSTANDING_BATCHES = 16;
-
-// Debugging switches for the render pipeline: wait for every batch as soon as
-// it is submitted, and do fills, host data and the scaler on the emulation
-// thread instead of queuing them.  Neither should change what is drawn.
-constexpr bool DEBUG_SYNC_RENDER = false;
-constexpr bool DEBUG_NO_QUEUED_2D = false;
-
 // A hack in place of 3D engine timing, which isn't emulated: the engine finishes
 // everything at once, so games that present as fast as the card allows (Unreal
 // blits each frame to the screen without waiting for vblank) draw far more frames
@@ -618,71 +232,6 @@ constexpr bool DEBUG_NO_QUEUED_2D = false;
 #define RAGE128_PRESENT_CAP 1
 #endif
 constexpr bool PRESENT_CAP = RAGE128_PRESENT_CAP;
-
-// A present goes to the render threads behind the 3D frame instead of waiting
-// for it, so the CPU runs on into the next frame while this one renders, as it
-// would on the real card.  The next present, or anything else that touches the
-// screen or the frame, waits for it as usual.  The screen shows the previous
-// frame until the copy has been done: whether a refresh shows the new frame
-// depends on host speed, but nothing the guest can see does.  Set
-// RAGE128_PRESENT_QUEUE=0 to wait for the frame at the present instead.
-#ifndef RAGE128_PRESENT_QUEUE
-#define RAGE128_PRESENT_QUEUE 1
-#endif
-constexpr bool PRESENT_QUEUE = RAGE128_PRESENT_QUEUE;
-
-// signed fields packed as 16:16 in coordinate registers
-inline s32 lo16s(u32 v) { return s16(v & 0xffff); }
-inline s32 hi16s(u32 v) { return s16(v >> 16); }
-
-// Scissor edges (main, source, default and aux) are 14-bit signed on a real
-// card: 0x3fff is -1, so a scissor right edge of 0x3fff clips everything
-// (pcipoke, rage128_2d_line.py and rage128_2d_gmc.py).
-inline s32 sc14(u32 v) { return util::sext(v, 14); }
-
-// byte swap for the big-endian apertures
-inline u32 aperture_swap(u32 data, int mode)
-{
-	switch (mode)
-	{
-	case 1: return ((data & 0x00ff'00ff) << 8) | ((data >> 8) & 0x00ff'00ff);
-	case 2: return swapendian_int32(data);
-	// both swappers at once, outputs ORed: lane n gets bytes n ^ 1 and 3 - n
-	case 3: return ((data & 0x00ff'00ff) << 8) | ((data >> 8) & 0x00ff'00ff) | swapendian_int32(data);
-	default: return data;
-	}
-}
-
-// Tiled surfaces: 64-byte x 16-line tiles of 1 KiB, stored row by row, so byte xb of
-// line y lands at 16 * pitch * (y / 16) + 1024 * (xb / 64) + 64 * (y % 16) + xb % 64
-// from the surface base.  Only defined for a pitch that is a nonzero multiple of 64
-// bytes; anything else is linear.  After 86Box, which notes that the programming
-// guide misprints the third term.
-inline u32 tile_offset(u32 xb, u32 y, u32 pitch)
-{
-	return 16 * pitch * (y / 16) + 1024 * (xb / 64) + 64 * (y % 16) + (xb % 64);
-}
-
-inline bool tile_pitch_ok(u32 pitch)
-{
-	return pitch && !(pitch & 63);
-}
-
-// byte offset of byte xb of line y in a surface, tiled or linear
-inline u32 surface_offset(u32 xb, u32 y, u32 pitch, bool tiled)
-{
-	return (tiled && tile_pitch_ok(pitch)) ? tile_offset(xb, y, pitch) : (y * pitch + xb);
-}
-
-// SURFACEn_INFO PITCHSEL (bits 4:0): bytes per line; 0 turns the window off
-constexpr u32 SURFACE_PITCH[32] = {
-	0, 64, 128, 256, 512, 1024, 2048, 4096, 640, 1280, 2560, 5120, 1600, 3200, 6400, 832,
-	1664, 3328, 1920, 3840, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-
-inline u8 clamp8(float v)
-{
-	return u8(std::clamp(v, 0.0f, 255.0f) + 0.5f);
-}
 
 // whether a ROP3 depends on the source: bit (P<<2 | S<<1 | D) gives the result,
 // so compare the S=1 bits with the S=0 bits
@@ -955,6 +504,10 @@ ati_rage128pf_device::ati_rage128pf_device(const machine_config &mconfig, const 
 {
 }
 
+ati_rage128_device::~ati_rage128_device()
+{
+}
+
 void ati_rage128_device::device_add_mconfig(machine_config &config)
 {
 	SCREEN(config, m_screen);
@@ -1006,51 +559,15 @@ void ati_rage128_device::device_start()
 	m_irq_state = false;
 	m_cce_depth = 0;
 	gart_flush();
-	m_tile_warned = false;
 	m_surf_on = false;
-	m_dst3d_tile_logged = false;
-	m_zpitch_logged = ~0U;
 	m_verts.reserve(256);
 
-	// one band per render thread; with no threads the queue runs the items itself
-	m_render_queue = osd_work_queue_alloc(WORK_QUEUE_FLAG_MULTI | WORK_QUEUE_FLAG_HIGH_FREQ | WORK_QUEUE_FLAG_COARSE);
-	const int bands = std::clamp(osd_work_queue_thread_count(m_render_queue), 1, 16);
-	m_band_count = bands;
-	logerror("3D: %d render threads (work queue reports %d; host reports %u hardware threads)\n",
-			bands, osd_work_queue_thread_count(m_render_queue), std::thread::hardware_concurrency());
-	m_pending = spare_batch();
-	m_chain_busy = false;
-	m_probe_frame = 0;
 	m_host.span_lo = m_host.span_hi = 0;
 	std::fill(std::begin(m_host_ring), std::end(m_host_ring), 0);
-	m_perf_prims = m_perf_batches = m_perf_waits = m_perf_sync = 0;
-	m_perf_wait_ticks = 0;
-	m_perf_second = 0;
-	m_perf_sites.clear();
-	m_perf_state_ids.clear();
-	m_perf_state_desc.clear();
-	for (u32 i = 0; i < PERF_STATES; i++)
-		m_perf_state_ticks[i] = m_perf_state_pixels[i] = m_perf_state_prims[i] = 0;
-	m_perf_fill_ticks = m_perf_band_busy = m_perf_band_slots = m_perf_batch_wall = 0;
-	m_perf_flips = m_perf_present_blits = 0;
-	m_perf_presents = m_perf_throttled = m_perf_queued = 0;
-	m_perf_last_vblank = 0;
-
 	m_vline_timer = timer_alloc(FUNC(ati_rage128_device::vline_tick), this);
 
-	// pixel pipeline code generation; the -drc_* options choose and log the backend
-	{
-		puml::config cfg;
-		cfg.force_c = machine().options().drc_use_c();
-		cfg.log_ir = machine().options().drc_log_uml();
-		cfg.log_native = machine().options().drc_log_native();
-		cfg.tag = std::string(shortname()) + tag();
-		std::replace(cfg.tag.begin(), cfg.tag.end(), ':', '_');
-		cfg.log = [this] (const std::string &text) { logerror("%s", text); };
-		m_puml = std::make_unique<puml::jit>(cfg);
-		m_puml_refused.clear();
-		m_puml_mismatches = 0;
-	}
+	m_renderer = std::make_unique<renderer>(*this, static_cast<render_client &>(*this), m_vram, m_vram_size, m_regs, m_tex_palette);
+	m_renderer->register_save();
 
 	save_item(NAME(m_regs));
 	save_item(NAME(m_pll));
@@ -1058,8 +575,6 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_pmcsr));
 	save_item(NAME(m_crtc_offset_latched));
 	save_item(NAME(m_frame_count));
-	save_item(NAME(m_3d_dst_lo));
-	save_item(NAME(m_3d_dst_hi));
 	save_item(NAME(m_present_frame));
 	save_item(NAME(m_int_status));
 	save_item(NAME(m_crtc_vblank_save));
@@ -1136,21 +651,12 @@ void ati_rage128_device::device_pre_save()
 	pci_device::device_pre_save();
 
 	// get everything rendered into the saved VRAM
-	wait_for_render();
+	m_renderer->wait_for_render();
 }
 
 void ati_rage128_device::device_stop()
 {
-	wait_for_render();
-	if (m_puml)
-	{
-		puml_flush_log();
-		if (m_puml_mismatches)
-			logerror("PUML verify: %u mismatching pixels\n", m_puml_mismatches.load());
-		m_puml->log_statistics();
-	}
-	osd_work_queue_free(m_render_queue);
-	m_render_queue = nullptr;
+	m_renderer.reset();
 	pci_device::device_stop();
 }
 
@@ -1161,8 +667,7 @@ void ati_rage128_device::device_stop()
 void ati_rage128_device::device_post_load()
 {
 	pci_device::device_post_load();
-	m_pending->clear();
-	wait_for_render();
+	m_renderer->discard();
 	m_host.span_lo = 0;
 	m_host.span_hi = ~0U;
 
@@ -1175,8 +680,7 @@ void ati_rage128_device::device_post_load()
 
 void ati_rage128_device::device_reset()
 {
-	m_pending->clear();
-	wait_for_render();
+	m_renderer->reset();
 	pci_device::device_reset();
 	if (m_irq_state)
 		write_irq(CLEAR_LINE);
@@ -1234,7 +738,6 @@ void ati_rage128_device::device_reset()
 
 	m_crtc_offset_latched = 0;
 	m_frame_count = 0;
-	m_3d_dst_lo = m_3d_dst_hi = 0;
 	m_present_frame = ~0U;
 	m_int_status = 0;
 	m_crtc_vblank_save = false;
@@ -1375,13 +878,13 @@ void ati_rage128_device::fb_w(offs_t offset, u32 data, u32 mem_mask)
 // the VGA window sees VRAM too, so it waits for 3D rendering like the apertures
 u8 ati_rage128_device::vga_mem_r(offs_t offset)
 {
-	wait_for_render();
+	m_renderer->wait_for_render();
 	return m_vga->mem_r(offset);
 }
 
 void ati_rage128_device::vga_mem_w(offs_t offset, u8 data)
 {
-	wait_for_render();
+	m_renderer->wait_for_render();
 	m_vga->mem_w(offset, data);
 }
 
@@ -1392,7 +895,7 @@ u32 ati_rage128_device::aperture_r(u32 byte_addr, bool surfaces)
 	u32 addr = byte_addr & m_vram_mask & ~3U;
 	if (surfaces && m_surf_on)
 		addr = surface_xlate(addr);
-	wait_for_vram_read(addr);
+	m_renderer->wait_for_vram_read(addr);
 	return aperture_swap(get_u32le(&m_vram[addr]), swap);
 }
 
@@ -1402,7 +905,7 @@ void ati_rage128_device::aperture_w(u32 byte_addr, u32 data, u32 mem_mask, bool 
 	u32 addr = byte_addr & m_vram_mask & ~3U;
 	if (surfaces && m_surf_on)
 		addr = surface_xlate(addr);
-	wait_for_vram_write(addr);
+	m_renderer->wait_for_vram_write(addr);
 	// Mode 3 ORs lanes together.  A real card ORs in whatever is on the byte
 	// lanes outside the access too (usually zero, not always); take it as zero.
 	data = aperture_swap(data & mem_mask, swap);
@@ -1814,8 +1317,8 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		return;
 
 	case CRTC_OFFSET:
-		if ((VERBOSE & LOG_PERF) && ((val ^ m_regs[reg / 4]) & 0x07ff'ffff))
-			m_perf_flips++;
+		if ((val ^ m_regs[reg / 4]) & 0x07ff'ffff)
+			m_renderer->frames().flips++;
 		m_regs[reg / 4] = val;
 		// with CRTC_OFFSET_FLIP_CNTL set the new start address waits for vertical blank
 		if (!BIT(m_regs[CRTC_OFFSET_CNTL / 4], 16))
@@ -2389,26 +1892,11 @@ bool ati_rage128_device::display_enabled() const
 
 u32 ati_rage128_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	perf_tick();
-	if (VERBOSE & LOG_PROBE)
-	{
-		std::vector<probe_event> events;
-		{
-			std::lock_guard<std::mutex> lock(m_probe_lock);
-			events.swap(m_probe);
-		}
-		if (!events.empty())
-			LOGPROBE("probe %d,%d, screen update %u:\n", PROBE_X, PROBE_Y, m_probe_frame++);
-		for (const probe_event &e : events)
-		{
-			LOGPROBE("  %c MISC %08x TEX_CNTL_C %08x tex %08x st %f,%f texel %08x z %04x/%04x dst %08x -> %08x\n",
-					e.why, e.misc, e.tex_cntl, e.tex_base, e.s, e.t, e.texel, e.z, e.zstored, e.old, e.res);
-		}
-	}
+	m_renderer->log_progress(m_frame_count);
 
 	if (!m_native_mode)
 	{
-		wait_for_render();
+		m_renderer->wait_for_render();
 		return m_vga->screen_update(screen, bitmap, cliprect);
 	}
 
@@ -2417,24 +1905,11 @@ u32 ati_rage128_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 		const u32 pitch = BIT(m_regs[CRTC_PITCH / 4], 0, 10) * 8 * 4;     // at up to 32 bpp
 		const s32 last = BIT(m_regs[CRTC_GEN_CNTL / 4], 0) ? (cliprect.bottom() >> 1) : cliprect.bottom();
 		u32 lo, hi;
-		rows_span(m_crtc_offset_latched, pitch, 1, 0, last, 0, lo, hi);
-		if (m_pending->writes.overlaps(lo, hi))
-		{
-			wait_for_render();
-		}
-		else
-		{
-			// a present that hasn't been copied yet leaves the previous frame showing
-			retire_batches();
-			render_batch *const batch = last_batch_touching(lo, hi, false, PRESENT_QUEUE);
-			if (batch)
-				wait_for_batch(batch);
-		}
-		wait_for_vram_span(m_cursor_offset & m_vram_mask, (m_cursor_offset & m_vram_mask) + 64 * 16, false);
+		m_renderer->rows_span(m_crtc_offset_latched, pitch, 1, 0, last, 0, lo, hi);
+		m_renderer->wait_for_scanout(lo, hi);
+		m_renderer->wait_for_vram_span(m_cursor_offset & m_vram_mask, (m_cursor_offset & m_vram_mask) + 64 * 16, false);
 	}
-	std::unique_lock<std::shared_mutex> scanout(m_scanout_lock, std::defer_lock);
-	if (PRESENT_QUEUE)
-		scanout.lock();
+	const auto scanout = m_renderer->lock_scanout();
 
 	// TODO: blank when !display_enabled().  Not done for now: the Mac OS 9 ROM ndrv
 	// saves and restores CRTC_GEN_CNTL byte 3 with an unaligned 32-bit read around
@@ -2854,7 +2329,7 @@ void ati_rage128_device::gui_reset()
 	// written back (pcipoke, rage128_2d_host.py; stopped at a row's end, nothing).
 	if (m_host.active && m_host.col && m_host.blk_valid)
 	{
-		wait_for_vram_span(m_host.blk, m_host.blk + 16, true);
+		m_renderer->wait_for_vram_span(m_host.blk, m_host.blk + 16, true);
 		std::copy_n(m_host.blk_data, 16, &m_vram[m_host.blk]);
 	}
 	m_host = host_xfer();
@@ -2974,41 +2449,6 @@ u32 ati_rage128_device::src_pitch_bytes() const
 {
 	const int bpp = dst_bpp();
 	return ((bpp == 3) ? m_src_pitch * 8 : m_src_pitch * 8 * bpp) & ~15U;
-}
-
-// 24-bit pixels can straddle a tile column, so they're addressed a byte at a time
-u32 ati_rage128_device::read_pixel(u32 base, u32 pitch, int bpp, int x, int y, bool tiled) const
-{
-	const u32 xb = u32(x) * bpp;
-	const u32 addr = base + surface_offset(xb, u32(y), pitch, tiled);
-	switch (bpp)
-	{
-	case 1: return m_vram[addr & m_vram_mask];
-	case 2: return get_u16le(&m_vram[addr & m_vram_mask & ~1]);
-	case 3:
-		return m_vram[addr & m_vram_mask]
-				| (m_vram[(base + surface_offset(xb + 1, u32(y), pitch, tiled)) & m_vram_mask] << 8)
-				| (m_vram[(base + surface_offset(xb + 2, u32(y), pitch, tiled)) & m_vram_mask] << 16);
-	case 4: return get_u32le(&m_vram[addr & m_vram_mask & ~3]);
-	default: return 0;
-	}
-}
-
-void ati_rage128_device::write_pixel(u32 base, u32 pitch, int bpp, int x, int y, u32 data, bool tiled)
-{
-	const u32 xb = u32(x) * bpp;
-	const u32 addr = base + surface_offset(xb, u32(y), pitch, tiled);
-	switch (bpp)
-	{
-	case 1: m_vram[addr & m_vram_mask] = u8(data); break;
-	case 2: put_u16le(&m_vram[addr & m_vram_mask & ~1], data); break;
-	case 3:
-		m_vram[addr & m_vram_mask] = u8(data);
-		m_vram[(base + surface_offset(xb + 1, u32(y), pitch, tiled)) & m_vram_mask] = u8(data >> 8);
-		m_vram[(base + surface_offset(xb + 2, u32(y), pitch, tiled)) & m_vram_mask] = u8(data >> 16);
-		break;
-	case 4: put_u32le(&m_vram[addr & m_vram_mask & ~3], data); break;
-	}
 }
 
 bool ati_rage128_device::clip_test(int x, int y) const
@@ -3245,39 +2685,6 @@ bool ati_rage128_device::color_compare_reads_source() const
 	return ((src_fn == 1) || (src_fn == 4) || (src_fn == 5)) && ((BIT(cntl, 24, 2) == 1) || (BIT(cntl, 24, 2) == 2));
 }
 
-// ROP3: bit (P<<2 | S<<1 | D) of the code gives the result
-u32 ati_rage128_device::rop3(u8 rop, u32 p, u32 s, u32 d)
-{
-	switch (rop)
-	{
-	case 0x00: return 0;
-	case 0xff: return ~0U;
-	case 0xcc: return s;
-	case 0xf0: return p;
-	case 0xaa: return d;
-	case 0x33: return ~s;
-	case 0x0f: return ~p;
-	case 0x55: return ~d;
-	case 0x66: return s ^ d;
-	case 0x5a: return p ^ d;
-	case 0x88: return s & d;
-	case 0xee: return s | d;
-	case 0xa0: return p & d;
-	case 0xfa: return p | d;
-	default:
-	{
-		u32 r = 0;
-		for (int i = 0; i < 8; i++)
-		{
-			if (!BIT(rop, i))
-				continue;
-			r |= (BIT(i, 2) ? p : ~p) & (BIT(i, 1) ? s : ~s) & (BIT(i, 0) ? d : ~d);
-		}
-		return r;
-	}
-	}
-}
-
 // keep: the bits of the pixel that may change (24 bpp mono sources leave single bytes)
 void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_ptr, u32 keep)
 {
@@ -3292,16 +2699,16 @@ void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_pt
 	if (!bpp)
 		return;
 	const u32 pitch = dst_pitch_bytes();
-	const u32 dst = read_pixel(m_dst_offset, pitch, bpp, x, y, m_dst_tile);
+	const u32 dst = m_renderer->read_pixel(m_dst_offset, pitch, bpp, x, y, m_dst_tile);
 
 	keep &= color_compare_keep(src, dst);
 	if (!keep)
 		return;
 
-	u32 res = rop3(BIT(m_dp_mix, 16, 8), pat, src_valid ? src : m_regs[DP_SRC_FRGD_CLR / 4], dst);
+	u32 res = renderer::rop3(BIT(m_dp_mix, 16, 8), pat, src_valid ? src : m_regs[DP_SRC_FRGD_CLR / 4], dst);
 	const u32 wmask = m_regs[DP_WRITE_MASK / 4] & keep;
 	res = (res & wmask) | (dst & ~wmask);
-	write_pixel(m_dst_offset, pitch, bpp, x, y, res, m_dst_tile);
+	m_renderer->write_pixel(m_dst_offset, pitch, bpp, x, y, res, m_dst_tile);
 }
 
 // A rectangle leaves DST_X and DST_Y where they were: a real card doesn't move
@@ -3352,14 +2759,14 @@ void ati_rage128_device::gui_trigger_rect()
 			{
 				if (u64(f.right + 1) * f.bpp <= f.pitch)
 				{
-					queue_fill(f);
+					m_renderer->queue_fill(f);
 				}
 				else
 				{
 					u32 lo, hi;
-					rows_span(f.base, f.pitch, f.bpp, f.top, f.bottom, f.right, lo, hi);
-					wait_for_vram_span(lo, hi, true);
-					do_fill(f, 0, 1);
+					m_renderer->rows_span(f.base, f.pitch, f.bpp, f.top, f.bottom, f.right, lo, hi);
+					m_renderer->wait_for_vram_span(lo, hi, true);
+					m_renderer->do_fill(f, 0, 1);
 				}
 			}
 			return;
@@ -3370,8 +2777,8 @@ void ati_rage128_device::gui_trigger_rect()
 	// the destination, and for a blit the rows it can read from the source.
 	const s32 dst_y0 = (y_step > 0) ? m_dst_y : (m_dst_y - h + 1);
 	u32 dst_lo, dst_hi;
-	rows_span(m_dst_offset, dst_pitch_bytes(), bpp, std::max<s32>(dst_y0, m_sc_top), std::min<s32>(dst_y0 + h - 1, m_sc_bottom), m_sc_right, dst_lo, dst_hi);
-	wait_for_vram_span(dst_lo, dst_hi, true);
+	m_renderer->rows_span(m_dst_offset, dst_pitch_bytes(), bpp, std::max<s32>(dst_y0, m_sc_top), std::min<s32>(dst_y0 + h - 1, m_sc_bottom), m_sc_right, dst_lo, dst_hi);
+	m_renderer->wait_for_vram_span(dst_lo, dst_hi, true);
 
 	// Host data on a real card (pcipoke, rage128_2d_host.py): bottom to top works as
 	// modelled here, but right to left comes out scrambled (the engine writes
@@ -3417,7 +2824,7 @@ void ati_rage128_device::gui_trigger_rect()
 	// hasn't been checked.
 	const bool compare_source = (source == SRC_SOURCE_MEMORY) && !from_memory && color_compare_reads_source();
 	if (compare_source)
-		wait_for_render();
+		m_renderer->wait_for_render();
 
 	// A copy of at least a quarter of the screen into the lines shown is a copy
 	// to the screen; one whose source the last 3D state drew into presents a frame.
@@ -3429,39 +2836,38 @@ void ati_rage128_device::gui_trigger_rect()
 		{
 			const u32 pitch = BIT(m_regs[CRTC_PITCH / 4], 0, 10) * 8 * 4;
 			u32 lo, hi;
-			rows_span(m_crtc_offset_latched, pitch, 1, 0, vis.height() - 1, 0, lo, hi);
+			m_renderer->rows_span(m_crtc_offset_latched, pitch, 1, 0, vis.height() - 1, 0, lo, hi);
 			to_screen = (dst_lo < hi) && (lo < dst_hi);
 		}
 	}
-	if ((VERBOSE & LOG_PERF) && to_screen)
-		m_perf_present_blits++;
+	if (to_screen)
+		m_renderer->frames().screen_blits++;
 	if (from_memory)
 	{
 		const s32 src_y0 = (y_step > 0) ? m_src_y : (m_src_y - h + 1);
 		u32 src_lo, src_hi;
 		if (src_dtype == 3)
-			rows_span(m_src_offset, src_pitch_bytes(), bpp, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom), m_src_sc_right, src_lo, src_hi);
+			m_renderer->rows_span(m_src_offset, src_pitch_bytes(), bpp, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom), m_src_sc_right, src_lo, src_hi);
 		else
-			rows_span(m_src_offset, m_src_pitch & ~15U, 1, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom),
+			m_renderer->rows_span(m_src_offset, m_src_pitch & ~15U, 1, src_y0, std::min<s32>(src_y0 + h - 1, m_src_sc_bottom),
 					((m_src_sc_right + 1) * ((bpp == 3) ? 3 : 1) + 7) / 8, src_lo, src_hi);
 
 		// A present whose source and destination don't overlap, and whose rows stay
 		// inside the pitch, goes to the render threads behind the frame (see
 		// PRESENT_QUEUE) with each band copying the rows of its own stripes.  The
 		// colour compare reads registers, so a copy using it isn't queued.
-		const bool present = to_screen && (src_lo < m_3d_dst_hi) && (m_3d_dst_lo < src_hi);
+		const bool present = to_screen && m_renderer->drew_into(src_lo, src_hi);
 		copy_job job;
 		const bool queue = PRESENT_QUEUE && !DEBUG_NO_QUEUED_2D && present && (src_dtype == 3) &&
 				((src_hi <= dst_lo) || (dst_hi <= src_lo)) && (u64(m_sc_right + 1) * u64(bpp) <= dst_pitch_bytes()) &&
 				make_copy(w, h, x_step, y_step, job) && !job.compare;
 		if (!queue)
-			wait_for_vram_span(src_lo, src_hi, false);
+			m_renderer->wait_for_vram_span(src_lo, src_hi, false);
 
 		// at most one present per refresh: a second one holds the CPU until vblank
 		if (present)
 		{
-			if (VERBOSE & LOG_PERF)
-				m_perf_presents++;
+			m_renderer->frames().presents++;
 			// A held present lands in the next refresh, so it counts against that one:
 			// a further present before the following vblank is held too.
 			bool held = false;
@@ -3472,17 +2878,15 @@ void ati_rage128_device::gui_trigger_rect()
 				{
 					cpu->spin_until_time(m_screen->time_until_vblank_start());
 					held = true;
-					if (VERBOSE & LOG_PERF)
-						m_perf_throttled++;
+					m_renderer->frames().throttled++;
 				}
 			}
 			m_present_frame = m_frame_count + (held ? 1 : 0);
 		}
 		if (queue)
 		{
-			if (VERBOSE & LOG_PERF)
-				m_perf_queued++;
-			queue_copy(job, src_lo, src_hi, dst_lo, dst_hi);
+			m_renderer->frames().queued++;
+			m_renderer->queue_copy(job, src_lo, src_hi, dst_lo, dst_hi);
 			return;
 		}
 	}
@@ -3521,7 +2925,7 @@ void ati_rage128_device::gui_trigger_rect()
 				if (from_memory && (sx < 0 || sy < 0 || sx > m_src_sc_right || sy > m_src_sc_bottom))
 					continue;
 				if (src_dtype == 3)
-					src = read_pixel(m_src_offset, spitch, bpp, sx, sy, m_src_tile);
+					src = m_renderer->read_pixel(m_src_offset, spitch, bpp, sx, sy, m_src_tile);
 				else if (bpp == 3)
 				{
 					// monochrome source at 24 bpp: a bit per byte
@@ -3583,7 +2987,7 @@ bool ati_rage128_device::make_fill(int w, int h, int x_step, int y_step, u32 src
 	f.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
 	f.uses_dst = ((f.rop >> 1) ^ f.rop) & 0x55;
 	f.read_dst = f.uses_dst || (f.wmask != ~0U);
-	f.value = rop3(f.rop, f.pat, src, 0);
+	f.value = renderer::rop3(f.rop, f.pat, src, 0);
 	f.x_step = x_step;
 	f.y_step = y_step;
 
@@ -3595,53 +2999,6 @@ bool ati_rage128_device::make_fill(int w, int h, int x_step, int y_step, u32 src
 	f.bottom = std::min<s32>(y0 + h - 1, m_sc_bottom);
 	draws = (f.left <= f.right) && (f.top <= f.bottom);
 	return true;
-}
-
-// The rows of a fill in this band's 16-line stripes (all of them for one band).
-void ati_rage128_device::do_fill(const fill_job &f, int band, int bands)
-{
-	auto mine = [band, bands] (s32 y) { return (bands == 1) || (((y >> 4) % bands) == band); };
-
-	// plain writes to a linear surface wholly in VRAM go a row at a time
-	const u64 last = u64(f.base) + u64(f.bottom) * f.pitch + u64(f.right + 1) * f.bpp;
-	if (!f.read_dst && (!f.tiled || !tile_pitch_ok(f.pitch)) && (f.bpp != 3) && !((f.base | f.pitch) & (f.bpp - 1)) && (last <= u64(m_vram_mask) + 1))
-	{
-		for (s32 y = f.top; y <= f.bottom; y++)
-		{
-			if (!mine(y))
-				continue;
-			u8 *p = &m_vram[f.base + u32(y) * f.pitch + u32(f.left) * f.bpp];
-			const s32 n = f.right - f.left + 1;
-			switch (f.bpp)
-			{
-			case 1: std::fill_n(p, n, u8(f.value)); break;
-			case 2: for (s32 i = 0; i < n; i++) put_u16le(p + i * 2, u16(f.value)); break;
-			default: for (s32 i = 0; i < n; i++) put_u32le(p + i * 4, f.value); break;
-			}
-		}
-		return;
-	}
-
-	// in the rectangle's own direction, in case a narrow pitch makes rows overlap
-	for (s32 yi = f.top; yi <= f.bottom; yi++)
-	{
-		const s32 y = (f.y_step > 0) ? yi : (f.top + f.bottom - yi);
-		if (!mine(y))
-			continue;
-		for (s32 xi = f.left; xi <= f.right; xi++)
-		{
-			const s32 x = (f.x_step > 0) ? xi : (f.left + f.right - xi);
-			u32 res = f.value;
-			if (f.read_dst)
-			{
-				const u32 dst = read_pixel(f.base, f.pitch, f.bpp, x, y, f.tiled);
-				if (f.uses_dst)
-					res = rop3(f.rop, f.pat, f.src, dst);
-				res = (res & f.wmask) | (dst & ~f.wmask);
-			}
-			write_pixel(f.base, f.pitch, f.bpp, x, y, res, f.tiled);
-		}
-	}
 }
 
 // A colour HOSTDATA_BLT with all of its data in the packet goes to the render
@@ -3676,9 +3033,7 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 	m_host.npend = 0;
 	LOGENGINE("host blit %dx%d at %d,%d queued, dtype %d rop %02x\n", w, h, m_dst_x, m_dst_y, m_dp_datatype & 0xf, rop);
 
-	kick_render();
-	render_batch &batch = *m_pending;
-	host_job &j = batch.host;
+	host_job &j = m_renderer->new_host_job();
 	j.base = m_dst_offset;
 	j.pitch = dst_pitch_bytes();
 	j.bpp = bpp;
@@ -3700,55 +3055,13 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 	j.data.assign(data, data + dwords);
 
 	u32 lo, hi;
-	rows_span(j.base, j.pitch, bpp, std::max<s32>(j.y0, j.top), std::min<s32>(j.y0 + h - 1, j.bottom), j.right, lo, hi);
-	batch.writes.add(lo, hi);
-	batch.is_host = true;
-	kick_render();
+	m_renderer->rows_span(j.base, j.pitch, bpp, std::max<s32>(j.y0, j.top), std::min<s32>(j.y0 + h - 1, j.bottom), j.right, lo, hi);
+	m_renderer->queue_host_job(lo, hi);
 
 	// the last dwords stay in the engine's host data buffer (see host_data_w())
 	for (u32 i = (dwords > 8) ? (dwords - 8) : 0; i < dwords; i++)
 		m_host_ring[i & 7] = data[i];
 	return true;
-}
-
-void ati_rage128_device::host_rows(const host_job &j, int first, int last)
-{
-	const int swap = (j.bpp == 2) ? 1 : 2;
-	for (int row = first; row < last; row++)
-	{
-		const s32 y = j.y0 + row;
-		if ((y < j.top) || (y > j.bottom))
-			continue;
-		for (int col = 0; col < j.w; col++)
-		{
-			const s32 x = j.x0 + col;
-			if ((x < j.left) || (x > j.right))
-				continue;
-			const u32 i = u32(row) * u32(j.w) + u32(col);
-			u32 src;
-			if (j.bpp == 2)
-			{
-				const u32 d = j.swap ? aperture_swap(j.data[i >> 1], swap) : j.data[i >> 1];
-				src = (i & 1) ? (d >> 16) : (d & 0xffff);
-			}
-			else
-			{
-				src = j.swap ? aperture_swap(j.data[i], swap) : j.data[i];
-			}
-
-			u32 res = src;
-			if (j.read_dst)
-			{
-				const u32 dst = read_pixel(j.base, j.pitch, j.bpp, x, y, j.tiled);
-				res = (rop3(j.rop, j.pat, src, dst) & j.wmask) | (dst & ~j.wmask);
-			}
-			else if (j.rop != 0xcc)
-			{
-				res = rop3(j.rop, j.pat, src, 0);
-			}
-			write_pixel(j.base, j.pitch, j.bpp, x, y, res, j.tiled);
-		}
-	}
 }
 
 // A blit from a colour source in memory: what plot() does, with the scissor
@@ -3760,7 +3073,7 @@ bool ati_rage128_device::copy_rect(int w, int h, int x_step, int y_step)
 	copy_job j;
 	if (!make_copy(w, h, x_step, y_step, j))
 		return false;
-	copy_rows(j, 0, 1);
+	m_renderer->copy_rows(j, 0, 1);
 	return true;
 }
 
@@ -3818,53 +3131,6 @@ bool ati_rage128_device::make_copy(int w, int h, int x_step, int y_step, copy_jo
 	return true;
 }
 
-// The rows of a copy in this band's 16-line stripes (all of them for one band).
-// Only a copy whose source and destination don't overlap is split into bands.
-void ati_rage128_device::copy_rows(const copy_job &j, int band, int bands)
-{
-	for (int row = j.row0; row < j.row1; row++)
-	{
-		const int dy = j.dst_y + row * j.y_step;
-		if ((bands > 1) && (((dy >> 4) % bands) != band))
-			continue;
-		const int sy = j.src_y + row * j.y_step;
-		if ((sy < 0) || (sy > j.src_bottom))
-			continue;
-		for (int col = j.col0; col < j.col1; col++)
-		{
-			const int dx = j.dst_x + col * j.x_step;
-			const int sx = j.src_x + col * j.x_step;
-			if ((sx < 0) || (sx > j.src_right))
-				continue;
-			const u32 src = read_pixel(j.src_base, j.spitch, j.bpp, sx, sy, j.src_tiled);
-			u32 res = src;
-			if (j.read_dst)
-			{
-				const u32 dst = read_pixel(j.dst_base, j.pitch, j.bpp, dx, dy, j.dst_tiled);
-				const u32 keep = j.compare ? color_compare_keep(src, dst) : ~0U;
-				if (!keep)
-					continue;
-				res = (rop3(j.rop, j.pat, src, dst) & j.wmask & keep) | (dst & ~(j.wmask & keep));
-			}
-			else if (j.rop != 0xcc)
-				res = rop3(j.rop, j.pat, src, 0);
-			write_pixel(j.dst_base, j.pitch, j.bpp, dx, dy, res, j.dst_tiled);
-		}
-	}
-}
-
-// A present goes to the render threads as a batch of its own, after the frame.
-void ati_rage128_device::queue_copy(const copy_job &j, u32 src_lo, u32 src_hi, u32 dst_lo, u32 dst_hi)
-{
-	kick_render();
-	render_batch &batch = *m_pending;
-	batch.copy = j;
-	batch.is_copy = true;
-	batch.reads.add(src_lo, src_hi);
-	batch.writes.add(dst_lo, dst_hi);
-	kick_render();
-}
-
 // A Bresenham line started by a DST_BRES_LNTH or DST_BRES_LNTH_SUB write, as a
 // real card draws it (pcipoke, rage128_2d_line.py, run 20261214-075137):
 //  - DST_BRES_ERR, DST_BRES_INC and DST_BRES_DEC are 20-bit signed.  For each
@@ -3893,7 +3159,7 @@ void ati_rage128_device::queue_copy(const copy_job &j, u32 src_lo, u32 src_hi, u
 // nothing.
 void ati_rage128_device::gui_trigger_line()
 {
-	wait_for_render();
+	m_renderer->wait_for_render();
 
 	const int len = m_regs[DST_BRES_LNTH / 4] & 0x3fff;
 	s32 err = util::sext(m_regs[DST_BRES_ERR / 4], 20);
@@ -3920,7 +3186,7 @@ void ati_rage128_device::gui_trigger_line()
 		const int bpp = dst_bpp();
 		const u32 src_dtype = BIT(m_dp_datatype, 16, 2);
 		if (src_dtype == 3)
-			src = read_pixel(m_src_offset, src_pitch_bytes(), bpp, m_src_x, m_src_y, m_src_tile);
+			src = m_renderer->read_pixel(m_src_offset, src_pitch_bytes(), bpp, m_src_x, m_src_y, m_src_tile);
 		else
 		{
 			// monochrome source expanded through the source colours, as for
@@ -4051,7 +3317,7 @@ u32 ati_rage128_device::host_stored(u32 data) const
 
 void ati_rage128_device::host_data_w(u32 data, bool last)
 {
-	wait_for_vram_span(m_host.span_lo, m_host.span_hi, true);
+	m_renderer->wait_for_vram_span(m_host.span_lo, m_host.span_hi, true);
 
 	if (!m_host.active)
 	{
@@ -4166,7 +3432,7 @@ void ati_rage128_device::host_data_decode(u32 data)
 
 void ati_rage128_device::scaler_blit()
 {
-	wait_for_render();
+	m_renderer->wait_for_render();
 
 	const u32 src_hw = m_regs[SCALE_SRC_HEIGHT_WIDTH / 4];
 	const u32 dst_xy = m_regs[SCALE_DST_X_Y / 4];
@@ -4215,28 +3481,28 @@ void ati_rage128_device::scaler_blit()
 				continue;
 			const int sx = std::min<int>(src_w - 1, int((u64(hacc) + u64(col) * x_inc) >> 16));
 
-			const u32 texel = read_texel(src_base, src_pitch, sx, sy, src_fmt, 0);
+			const u32 texel = m_renderer->read_texel(src_base, src_pitch, sx, sy, src_fmt, 0);
 			const float sa = float(texel >> 24) / 255.0f, sr = float((texel >> 16) & 0xff) / 255.0f;
 			const float sg = float((texel >> 8) & 0xff) / 255.0f, sb = float(texel & 0xff) / 255.0f;
-			const u32 old = read_pixel(m_dst_offset, dpitch, bpp, x, y, m_dst_tile);
+			const u32 old = m_renderer->read_pixel(m_dst_offset, dpitch, bpp, x, y, m_dst_tile);
 
 			float out[4] = { sr, sg, sb, sa };
 			if (blend)
 			{
 				float dr, dg, db, da;
-				unpack_color(dtype, old, dr, dg, db, da);
+				renderer::unpack_color(dtype, old, dr, dg, db, da);
 				const float dv[4] = { dr / 255.0f, dg / 255.0f, db / 255.0f, da / 255.0f };
 				const float sv[4] = { sr, sg, sb, sa };
 				for (int ch = 0; ch < 4; ch++)
 				{
-					const float s = sv[ch] * blend_factor(sf, ch == 3, sr, sg, sb, sa, dv[0], dv[1], dv[2], dv[3], ch);
-					const float d = dv[ch] * blend_factor(df, ch == 3, sr, sg, sb, sa, dv[0], dv[1], dv[2], dv[3], ch);
+					const float s = sv[ch] * renderer::blend_factor(sf, ch == 3, sr, sg, sb, sa, dv[0], dv[1], dv[2], dv[3], ch);
+					const float d = dv[ch] * renderer::blend_factor(df, ch == 3, sr, sg, sb, sa, dv[0], dv[1], dv[2], dv[3], ch);
 					out[ch] = std::clamp(s + d, 0.0f, 1.0f);
 				}
 			}
 
-			const u32 res = pack_color(dtype, out[0] * 255.0f, out[1] * 255.0f, out[2] * 255.0f, out[3] * 255.0f);
-			write_pixel(m_dst_offset, dpitch, bpp, x, y, (res & wmask) | (old & ~wmask), m_dst_tile);
+			const u32 res = renderer::pack_color(dtype, out[0] * 255.0f, out[1] * 255.0f, out[2] * 255.0f, out[3] * 255.0f);
+			m_renderer->write_pixel(m_dst_offset, dpitch, bpp, x, y, (res & wmask) | (old & ~wmask), m_dst_tile);
 		}
 	}
 }
@@ -4320,7 +3586,7 @@ void ati_rage128_device::scale_block(const u32 *b)
 	const u64 src_end = u64(j.src_base) + (src_last_row + 2) * src_pitch_bytes;
 	j.direct16 = (TEXEL_BITS[j.src_fmt] == 16) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
 
-	bool parallel = (m_band_count > 1) && ((u64(j.w) * u64(j.h)) >= 4096) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
+	bool parallel = m_renderer->threaded() && ((u64(j.w) * u64(j.h)) >= 4096) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
 	const s32 dy0 = std::max<s32>(j.dst_y, 0), dy1 = j.dst_y + j.h - 1;
 	u64 dst_start = 0, dst_end = 0;
 	if (parallel && (dy1 >= 0))
@@ -4337,117 +3603,11 @@ void ati_rage128_device::scale_block(const u32 *b)
 	const bool palettised = (j.src_fmt == 1) || (j.src_fmt == 2) || (j.src_fmt == 10);
 	if (!DEBUG_NO_QUEUED_2D && parallel && (dy1 >= 0) && j.fast && !j.compare && !palettised)
 	{
-		kick_render();
-		render_batch &batch = *m_pending;
-		batch.is_scale = true;
-		batch.scale = j;
-		batch.reads.add(u32(src_start), u32(src_end));
-		batch.writes.add(u32(dst_start), u32(dst_end));
-		kick_render();
+		m_renderer->queue_scale(j, u32(src_start), u32(src_end), u32(dst_start), u32(dst_end));
 		return;
 	}
 
-	wait_for_render();
-	if (!parallel)
-	{
-		scale_rows(j, 0, j.h);
-		return;
-	}
-
-	// the render threads are idle after wait_for_render()
-	const int bands = m_band_count;
-	scale_band items[16];
-	for (int i = 0; i < bands; i++)
-		items[i] = scale_band{ this, &j, j.h * i / bands, j.h * (i + 1) / bands };
-	osd_work_item_queue_multiple(m_render_queue, scale_band_callback, bands, &items[0], sizeof(scale_band), WORK_ITEM_FLAG_AUTO_RELEASE);
-	while (!osd_work_queue_wait(m_render_queue, osd_ticks_per_second() * 10)) { }
-}
-
-void *ati_rage128_device::scale_band_callback(void *param, int threadid)
-{
-	const scale_band &band = *reinterpret_cast<const scale_band *>(param);
-	band.device->scale_rows(*band.job, band.first, band.last);
-	return nullptr;
-}
-
-void ati_rage128_device::scale_rows(const scale_job &j, int first, int last)
-{
-	auto fetch = [this, &j] (int x, int y) -> u32 {
-		if (j.direct16)
-		{
-			const u32 addr = j.src_base + u32(y) * j.src_pitch * 2 + u32(x) * 2;
-			return decode_texel(j.src_fmt, 0, get_u16le(&m_vram[addr & m_vram_mask & ~1U]), m_tex_palette);
-		}
-		return read_texel(j.src_base, j.src_pitch, x, y, j.src_fmt, 0);
-	};
-	auto put = [this, &j] (int x, int y, u32 color) {
-		if (!j.fast)
-		{
-			plot(x, y, color, true, -1);
-			return;
-		}
-		if (j.compare || (j.wmask != ~0U))
-		{
-			const u32 dst = read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile);
-			const u32 keep = j.compare ? color_compare_keep(color, dst) : ~0U;
-			if (!keep)
-				return;
-			color = (color & j.wmask & keep) | (dst & ~(j.wmask & keep));
-		}
-		write_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, color, j.dst_tile);
-	};
-
-	// with the fast path only the columns inside the scissor are computed
-	int col0 = 0, col1 = j.w - 1;
-	if (j.fast)
-	{
-		col0 = std::max<s32>(col0, j.clip_l - j.dst_x);
-		col1 = std::min<s32>(col1, j.clip_r - j.dst_x);
-	}
-
-	for (int row = first; row < last; row++)
-	{
-		const int y = j.dst_y + row;
-		if (j.fast && ((y < j.clip_t) || (y > j.clip_b)))
-			continue;
-		const u32 v_acc = j.y_phase + u32(row) * j.y_inc;
-		const int sy = j.sy0 + int(v_acc >> 16);
-		u32 h_acc = j.x_phase + u32(col0) * j.x_inc;
-		for (int col = col0; col <= col1; col++, h_acc += j.x_inc)
-		{
-			const int x = j.dst_x + col;
-			const int sx = j.sx0 + int(h_acc >> 16);
-			if (j.raw)
-			{
-				put(x, y, read_pixel(j.src_base, j.src_pitch * j.bpp, j.bpp, sx, sy));
-				continue;
-			}
-
-			u32 texel;
-			if (j.replicate)
-				texel = fetch(sx, sy);
-			else
-				texel = rgbaint_t::bilinear_filter(fetch(sx, sy), fetch(sx + 1, sy), fetch(sx, sy + 1), fetch(sx + 1, sy + 1), u8(h_acc >> 8), u8(v_acc >> 8));
-
-			float r = float((texel >> 16) & 0xff), g = float((texel >> 8) & 0xff), bl = float(texel & 0xff), a = float(texel >> 24);
-			if (j.blend && (j.fast || clip_test(x, y)))
-			{
-				float dr, dg, db, da;
-				unpack_color(j.dtype, read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile), dr, dg, db, da);
-				const float sv[4] = { r / 255.0f, g / 255.0f, bl / 255.0f, a / 255.0f };
-				const float dv[4] = { dr / 255.0f, dg / 255.0f, db / 255.0f, da / 255.0f };
-				float out[4];
-				for (int ch = 0; ch < 4; ch++)
-				{
-					const float s = sv[ch] * blend_factor(j.sf, ch == 3, sv[0], sv[1], sv[2], sv[3], dv[0], dv[1], dv[2], dv[3], ch);
-					const float d = dv[ch] * blend_factor(j.df, ch == 3, sv[0], sv[1], sv[2], sv[3], dv[0], dv[1], dv[2], dv[3], ch);
-					out[ch] = std::clamp(s + d, 0.0f, 1.0f) * 255.0f;
-				}
-				r = out[0]; g = out[1]; bl = out[2]; a = out[3];
-			}
-			put(x, y, pack_color(j.dtype, r, g, bl, a));
-		}
-	}
+	m_renderer->run_scale(j, parallel);
 }
 
 
@@ -4464,7 +3624,7 @@ void ati_rage128_device::scale_rows(const scale_job &j, int first, int last)
 
 void ati_rage128_device::gui_dma_run(u32 table)
 {
-	wait_for_render();
+	m_renderer->wait_for_render();
 
 	address_space *const space = get_pci_busmaster_space();
 	if (!space)
@@ -4605,7 +3765,7 @@ u32 ati_rage128_device::card_read32(u32 addr, bm_client client)
 	{
 		// command and vertex buffers in VRAM are fetched while rendering goes on
 		const u32 vaddr = addr & m_vram_mask & ~3;
-		wait_for_vram_read(vaddr);
+		m_renderer->wait_for_vram_read(vaddr);
 		return get_u32le(&m_vram[vaddr]);
 	}
 
@@ -4624,7 +3784,7 @@ void ati_rage128_device::card_write32(u32 addr, u32 data, bm_client client)
 	if (!card_to_bus(addr, bus, client))
 	{
 		const u32 vaddr = addr & m_vram_mask & ~3;
-		wait_for_vram_write(vaddr);
+		m_renderer->wait_for_vram_write(vaddr);
 		put_u32le(&m_vram[vaddr], data);
 		return;
 	}
@@ -4633,6 +3793,12 @@ void ati_rage128_device::card_write32(u32 addr, u32 data, bm_client client)
 	if (space)
 		space->write_dword(bus & ~3, data);
 }
+
+// the renderer's textures in system memory, and the 2D state its slower paths need
+u32 ati_rage128_device::render_read32(u32 addr) { return card_read32(addr); }
+void ati_rage128_device::render_plot(int x, int y, u32 color) { plot(x, y, color, true, -1); }
+bool ati_rage128_device::render_clip_test(int x, int y) const { return clip_test(x, y); }
+u32 ati_rage128_device::render_compare(u32 src, u32 dst) const { return color_compare_keep(src, dst); }
 
 void ati_rage128_device::cce_write(u32 data)
 {
@@ -4711,7 +3877,7 @@ void ati_rage128_device::cce_run_ring()
 	}
 	m_cce_depth--;
 	if (!m_cce_depth)
-		kick_render();
+		m_renderer->kick_render();
 
 	if (!(cntl & PM4_BUFFER_CNTL_NOUPDATE) && m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4])
 		card_write32(m_regs[PM4_BUFFER_DL_RPTR_ADDR / 4], rptr, BM_PTR);
@@ -4739,7 +3905,7 @@ void ati_rage128_device::cce_run_indirect(u32 addr, u32 dwords)
 		cce_write(card_read32(addr + i * 4, BM_PM4));
 	m_cce_depth--;
 	if (!m_cce_depth)
-		kick_render();
+		m_renderer->kick_render();
 
 	if (m_packet_remaining)
 		LOGCCE("indirect buffer ended inside a packet\n");
@@ -4759,7 +3925,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 	case 0x11: case 0x12: case 0x14: case 0x16: case 0x17: case 0x1a: case 0x1b: case 0x1c:
 		break;
 	default:
-		wait_for_render();
+		m_renderer->wait_for_render();
 		break;
 	}
 
@@ -5124,7 +4290,8 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 
     Vertices arrive through 3D_RNDR_GEN_PRIM (inline) or
     3D_RNDR_GEN_INDX_PRIM (from a vertex buffer, listed or indexed).
-    The setup engine and pixel pipeline are modelled in software.  The
+    The setup engine and pixel pipeline are modelled in software, in
+    rage128_render.cpp.  The
     register state is captured once per primitive packet (setup_raster_state)
     and triangles are walked one span per row with plane equations.
 
@@ -5153,100 +4320,6 @@ constexpr u32 VC_FRMT_SPEC_FRGB     = 1U << 6;
 constexpr u32 VC_FRMT_S_T           = 1U << 7;
 constexpr u32 VC_FRMT_S2_T2         = 1U << 8;
 constexpr u32 VC_FRMT_RHW2          = 1U << 9;
-
-// TEX_CNTL_C bits
-constexpr u32 TEX_Z_ENABLE          = 1U << 0;
-constexpr u32 TEX_Z_WRITE_ENABLE    = 1U << 1;
-constexpr u32 TEX_STENCIL_ENABLE    = 1U << 3;
-constexpr u32 TEX_TEXMAP_ENABLE     = 1U << 4;
-constexpr u32 TEX_SEC_TEXMAP_ENABLE = 1U << 5;
-constexpr u32 TEX_FOG_ENABLE        = 1U << 7;
-constexpr u32 TEX_ALPHA_ENABLE      = 1U << 9;
-constexpr u32 TEX_ALPHA_TEST_ENABLE = 1U << 10;
-constexpr u32 TEX_SPEC_LIGHT_ENABLE = 1U << 11;
-constexpr u32 TEX_CHROMA_KEY_ENABLE = 1U << 12;
-constexpr u32 TEX_AMASK_ENABLE      = 1U << 13;     // name assumed, after the Rage Pro's TEX_AMASK_AEN; effect checked on hardware
-
-// SCALE_3D_CNTL
-constexpr u32 SCALE_TEX_MAP_ALPHA_IN_TEXTURE = 1U << 30;
-
-// texture wrap modes (PRIM_TEX_CNTL_C bits 9:8 and 12:11)
-enum : int
-{
-	TEX_WRAP = 0,
-	TEX_MIRROR,
-	TEX_CLAMP,
-	TEX_BORDER
-};
-
-inline bool depth_test(int fn, u32 incoming, u32 stored)
-{
-	switch (fn & 7)
-	{
-	case 0: return false;
-	case 1: return incoming < stored;
-	case 2: return incoming <= stored;
-	case 3: return incoming == stored;
-	case 4: return incoming >= stored;
-	case 5: return incoming > stored;
-	case 6: return incoming != stored;
-	default: return true;
-	}
-}
-
-inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
-
-// Z_STEN_CNTL_C stencil operations: keep, zero, replace, increment, decrement, invert
-inline u8 stencil_op(int op, u8 value, u8 ref)
-{
-	switch (op & 7)
-	{
-	case 1: return 0;
-	case 2: return ref;
-	case 3: return (value == 0xff) ? value : (value + 1);
-	case 4: return value ? (value - 1) : 0;
-	case 5: return ~value;
-	default: return value;
-	}
-}
-
-// a texel coordinate wrapped into a level n texels across, or -1 for the border colour
-inline int tex_wrap(int c, int n, int mode)
-{
-	switch (mode)
-	{
-	case TEX_WRAP:
-		return c & (n - 1);
-	case TEX_MIRROR:
-	{
-		const int m = c & (2 * n - 1);
-		return (m < n) ? m : (2 * n - 1 - m);
-	}
-	case TEX_CLAMP:
-		return std::clamp(c, 0, n - 1);
-	default:
-		return ((c < 0) || (c >= n)) ? -1 : c;
-	}
-}
-
-// keep wild texture coordinates in a range that converts to int safely
-inline float tex_coord(float v)
-{
-	return (v > -16'777'216.0f) ? std::min(v, 16'777'216.0f) : -16'777'216.0f;    // also catches NaN
-}
-
-inline u8 frac8(float f)
-{
-	return u8(std::clamp(int(f * 256.0f), 0, 255));
-}
-
-inline void unpack_argb(u32 c, float &r, float &g, float &b, float &a)
-{
-	a = float(c >> 24) * (1.0f / 255.0f);
-	r = float((c >> 16) & 0xff) * (1.0f / 255.0f);
-	g = float((c >> 8) & 0xff) * (1.0f / 255.0f);
-	b = float(c & 0xff) * (1.0f / 255.0f);
-}
 
 } // anonymous namespace
 
@@ -5352,7 +4425,8 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	const u32 stride = vertex_dwords(vc_format) * 4;
 
 	gart_flush();
-	setup_raster_state();
+	m_renderer->setup_raster_state();
+	const raster_state &rs = m_renderer->state();
 
 	m_verts.clear();
 	for (u32 i = 0; i < num; i++)
@@ -5384,7 +4458,7 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	}
 
 	LOG3D("prim %d walk %d: %u vertices, format %03x, FPU_SETUP %08x SETUP_CNTL %08x (shade %d) TEX_CNTL_C %08x MISC %08x SCALE_3D_CNTL %08x Z_STEN %08x FOG_COLOR %08x DST %08x Z %08x/%08x\n",
-			prim, walk, u32(m_verts.size()), vc_format, m_rs.fpu_setup, m_regs[SETUP_CNTL / 4], m_rs.shade, m_rs.tex_cntl, m_rs.misc,
+			prim, walk, u32(m_verts.size()), vc_format, rs.fpu_setup, m_regs[SETUP_CNTL / 4], rs.shade, rs.tex_cntl, rs.misc,
 			m_regs[SCALE_3D_CNTL / 4], m_regs[Z_STEN_CNTL_C / 4], m_regs[FOG_COLOR_C / 4],
 			m_regs[DST_PITCH_OFFSET_C / 4], m_regs[Z_OFFSET_C / 4], m_regs[Z_PITCH_C / 4]);
 	if (m_verts.size() != num)
@@ -5403,11 +4477,11 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 		LOG3D("  v%u: %.2f,%.2f z %f rhw %f argb %.0f,%.0f,%.0f,%.0f spec %.0f,%.0f,%.0f fog %.0f st %f,%f st2 %f,%f\n",
 				u32(i), v.x, v.y, v.z, v.w, v.a, v.r, v.g, v.b, v.sr, v.sg, v.sb, v.sf, v.s0, v.t0, v.s1, v.t1);
 	}
-	if (m_rs.textured)
+	if (rs.textured)
 	{
 		for (int unit = 0; unit < 2; unit++)
 		{
-			const texunit &tu = m_rs.tex[unit];
+			const texunit &tu = rs.tex[unit];
 			if (tu.enabled)
 			{
 				LOG3D("  tex%d: %dx%d format %d, base slot %d at %08x, PRIM/SEC_TEX_CNTL %08x (min %d, mag %s%s), wrap %d/%d, combine %08x\n",
@@ -5423,32 +4497,32 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	{
 	case 1:     // points
 		for (size_t i = 0; i < n; i++)
-			queue_prim(PRIM_POINT, verts[i], verts[i], verts[i]);
+			m_renderer->queue_prim(PRIM_POINT, verts[i], verts[i], verts[i]);
 		break;
 	case 2:     // lines
 		for (size_t i = 0; i + 1 < n; i += 2)
-			queue_prim(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
+			m_renderer->queue_prim(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
 		break;
 	case 3:     // line strip
 		for (size_t i = 0; i + 1 < n; i++)
-			queue_prim(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
+			m_renderer->queue_prim(PRIM_LINE, verts[i], verts[i + 1], verts[i + 1]);
 		break;
 	case 4:     // triangle list
 	case 7:     // "type 2" triangles behave like a list here
 		for (size_t i = 0; i + 2 < n; i += 3)
-			queue_prim(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
+			m_renderer->queue_prim(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
 		break;
 	case 5:     // fan
 		for (size_t i = 1; i + 1 < n; i++)
-			queue_prim(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1]);
+			m_renderer->queue_prim(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1]);
 		break;
 	case 6:     // strip
 		for (size_t i = 0; i + 2 < n; i++)
 		{
 			if (i & 1)
-				queue_prim(PRIM_TRIANGLE, verts[i + 1], verts[i], verts[i + 2]);
+				m_renderer->queue_prim(PRIM_TRIANGLE, verts[i + 1], verts[i], verts[i + 2]);
 			else
-				queue_prim(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
+				m_renderer->queue_prim(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
 		}
 		break;
 	default:
@@ -5456,3142 +4530,5 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	}
 
 	// keep the render threads busy while the CPU builds the next batch
-	if (m_pending->prims.size() >= RENDER_BATCH_PRIMS)
-		kick_render();
-}
-
-
-/***************************************************************************
-    3D rendering threads
-
-    After powervr2.cpp: primitives are queued with a copy of the state they
-    were issued with, and rendered on the OSD work queue while emulation
-    carries on.  Each work item draws every primitive of a batch, but only
-    the rows of its own 16-line stripes.  Up to MAX_OUTSTANDING_BATCHES
-    batches are in flight; each starts when the one before it is done.  2D
-    fills ride along with the primitives (each band fills its own rows), and
-    a scaler job or a colour host data blit is a batch of its own, so the
-    CPU doesn't wait for them either.  Each batch records the VRAM it
-    may read and write, and anything else that touches VRAM (the apertures,
-    CCE fetches from local memory, the 2D rectangles, host data, the screen
-    update) waits only when it overlaps, so the result doesn't depend on
-    host timing.  The VGA window, lines, the register-driven scaler, GUI DMA
-    and save states wait for everything.  Primitives that sample system
-    memory are drawn on the emulation thread, since only it may touch the bus.
-***************************************************************************/
-
-void ati_rage128_device::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2)
-{
-	if (m_rs.sync)
-	{
-		m_perf_sync++;
-		note_3d_destination(m_rs);
-		wait_for_render();
-		switch (kind)
-		{
-		case PRIM_TRIANGLE:
-		{
-			const puml::compiled *const block = puml_block(m_rs);
-			const osd_ticks_t start = (VERBOSE & LOG_PERF) ? osd_ticks() : 0;
-			const u32 pixels = draw_triangle(m_rs, v0, v1, v2, 0, 1, block);
-			if (VERBOSE & LOG_PERF)
-			{
-				const u32 id = perf_state_id(m_rs, block);
-				m_perf_state_ticks[id] += osd_ticks() - start;
-				m_perf_state_pixels[id] += pixels;
-				m_perf_state_prims[id]++;
-			}
-			break;
-		}
-		case PRIM_LINE: draw_line3d(m_rs, v0, v1, 0, 1); break;
-		default: draw_point(m_rs, v0, 0, 1); break;
-		}
-		return;
-	}
-
-	if (m_pending->states.empty() || std::memcmp(&m_pending->states.back(), &m_rs, sizeof(raster_state)))
-	{
-		// a texture a fill in this batch writes may be in another band's rows
-		if (m_pending->fill_writes.count)
-		{
-			vram_ranges textures;
-			texture_spans(m_rs, textures);
-			if (m_pending->fill_writes.overlaps(textures))
-				kick_render();
-		}
-		note_3d_destination(m_rs);
-		// (compiling may flush the cache, which first waits for everything queued)
-		const puml::compiled *const block = puml_block(m_rs);
-		m_pending->states.push_back(m_rs);
-		m_pending->blocks.push_back(block);
-		if (VERBOSE & LOG_PERF)
-			m_pending->perf_ids.push_back(perf_state_id(m_rs, block));
-		note_vram_use(*m_pending, m_rs);
-	}
-	render_batch &batch = *m_pending;
-
-	queued_prim &p = batch.prims.emplace_back();
-	p.kind = kind;
-	p.state = u32(batch.states.size() - 1);
-	p.v[0] = v0;
-	p.v[1] = v1;
-	p.v[2] = v2;
-}
-
-// Submit the queued primitives.  They start at once if nothing else is
-// rendering, otherwise when the batches before them are done.
-void ati_rage128_device::kick_render(const std::source_location &where)
-{
-	if (m_pending->empty())
-		return;
-
-	// keep the number of batches in flight bounded (shows up as kick_render's own site)
-	retire_batches();
-	if (m_outstanding.size() >= MAX_OUTSTANDING_BATCHES)
-		wait_for_batch(m_outstanding.front().get(), where);
-
-	render_batch *const batch = m_pending.get();
-	if (VERBOSE & LOG_PERF)
-	{
-		perf_site &site = perf_site_for(where);
-		site.kicks++;
-		site.kick_prims += batch->prims.size();
-	}
-	m_perf_prims += batch->prims.size();
-	m_perf_batches++;
-	for (int i = 0; i < m_band_count; i++)
-		batch->bands[i] = render_band{ this, batch, i, m_band_count };
-	m_outstanding.push_back(std::move(m_pending));
-	m_pending = spare_batch();
-
-	bool start;
-	{
-		std::lock_guard<std::mutex> lock(m_chain_lock);
-		start = !m_chain_busy;
-		if (start)
-			m_chain_busy = true;
-		else
-			m_chain.push_back(batch);
-	}
-	if (start)
-		launch_batch(batch);
-	if (DEBUG_SYNC_RENDER)
-		wait_for_outstanding();
-}
-
-// Called without m_chain_lock held: with no render threads the work queue
-// runs the items, and so the next batch, on the calling thread.
-void ati_rage128_device::launch_batch(render_batch *batch)
-{
-	if (VERBOSE & LOG_PERF)
-		batch->launched = osd_ticks();
-	batch->bands_left.store(m_band_count, std::memory_order_relaxed);
-	osd_work_item_queue_multiple(m_render_queue, render_band_callback, m_band_count, &batch->bands[0], sizeof(render_band), WORK_ITEM_FLAG_AUTO_RELEASE);
-}
-
-// finished batches go back to the spare list, oldest first
-void ati_rage128_device::retire_batches()
-{
-	while (!m_outstanding.empty() && m_outstanding.front()->done.load(std::memory_order_acquire))
-	{
-		m_outstanding.front()->clear();
-		m_spare.push_back(std::move(m_outstanding.front()));
-		m_outstanding.pop_front();
-	}
-}
-
-std::unique_ptr<ati_rage128_device::render_batch> ati_rage128_device::spare_batch()
-{
-	if (m_spare.empty())
-	{
-		auto batch = std::make_unique<render_batch>();
-		batch->prims.reserve(RENDER_BATCH_PRIMS + 1024);
-		return batch;
-	}
-	std::unique_ptr<render_batch> batch = std::move(m_spare.back());
-	m_spare.pop_back();
-	return batch;
-}
-
-// Every submitted batch is in VRAM when this returns.
-void ati_rage128_device::wait_for_outstanding(const std::source_location &where)
-{
-	retire_batches();
-	if (m_outstanding.empty())
-		return;
-
-	const osd_ticks_t start = osd_ticks();
-	while (!osd_work_queue_wait(m_render_queue, osd_ticks_per_second() * 10)) { }
-	retire_batches();
-	m_perf_waits++;
-	const osd_ticks_t waited = osd_ticks() - start;
-	m_perf_wait_ticks += waited;
-	if (VERBOSE & LOG_PERF)
-	{
-		perf_site &site = perf_site_for(where);
-		site.waits++;
-		site.wait_ticks += waited;
-	}
-}
-
-// Everything queued so far is in VRAM when this returns.
-void ati_rage128_device::wait_for_render(const std::source_location &where)
-{
-	kick_render(where);
-	wait_for_outstanding(where);
-}
-
-// An access by anything but the render threads to a span of VRAM waits only
-// for batches that may write it (a read) or touch it at all (a write).  The
-// ranges are conservative, so the result doesn't depend on host timing.
-void ati_rage128_device::wait_for_vram_span(u32 start, u32 end, bool write, const std::source_location &where)
-{
-	if (m_pending->writes.overlaps(start, end) || (write && m_pending->reads.overlaps(start, end)))
-	{
-		wait_for_render(where);
-		return;
-	}
-
-	retire_batches();
-	render_batch *const batch = last_batch_touching(start, end, write, false);
-	if (batch)
-		wait_for_batch(batch, where);
-}
-
-// The newest submitted batch not yet done that may write a span (a read) or
-// touch it at all (a write), optionally passing over queued presents.  Batches
-// finish in order, so once it is done so is everything before it.
-ati_rage128_device::render_batch *ati_rage128_device::last_batch_touching(u32 start, u32 end, bool write, bool skip_presents)
-{
-	render_batch *last = nullptr;
-	for (const auto &batch : m_outstanding)
-	{
-		if (batch->done.load(std::memory_order_acquire) || (skip_presents && batch->is_copy))
-			continue;
-		if (batch->writes.overlaps(start, end) || (write && batch->reads.overlaps(start, end)))
-			last = batch.get();
-	}
-	return last;
-}
-
-// Wait until a submitted batch, and so every one before it, is in VRAM.  The
-// newest one is waited for through the work queue, which has this thread
-// render as well; for an older one this thread only waits, so that the
-// batches after it carry on rendering behind it.
-void ati_rage128_device::wait_for_batch(render_batch *batch, const std::source_location &where)
-{
-	if (batch->done.load(std::memory_order_acquire))
-	{
-		retire_batches();
-		return;
-	}
-	if (batch == m_outstanding.back().get())
-	{
-		wait_for_outstanding(where);
-		return;
-	}
-
-	const osd_ticks_t start = osd_ticks();
-	while (!batch->done.load(std::memory_order_acquire))
-		std::this_thread::yield();
-	retire_batches();
-	m_perf_waits++;
-	const osd_ticks_t waited = osd_ticks() - start;
-	m_perf_wait_ticks += waited;
-	if (VERBOSE & LOG_PERF)
-	{
-		perf_site &site = perf_site_for(where);
-		site.waits++;
-		site.wait_ticks += waited;
-	}
-}
-
-// The VRAM a 2D operation can reach on a surface: rows top to bottom, in whole
-// 16-line tiles, out to column right.  A span past the end of VRAM is all of it.
-void ati_rage128_device::rows_span(u32 base, u32 pitch, int bpp, s32 top, s32 bottom, s32 right, u32 &lo, u32 &hi) const
-{
-	top = std::max<s32>(top, 0);
-	if ((bottom < top) || (right < 0))
-	{
-		lo = hi = 0;
-		return;
-	}
-	const u64 vram_size = u64(m_vram_mask) + 1;
-	const u64 start = u64(base & m_vram_mask) + u64(pitch) * u64(top & ~15);
-	const u64 end = u64(base & m_vram_mask) + u64(pitch) * u64((bottom + 16) & ~15) + u64(right + 1) * u64(std::max(bpp, 1));
-	if (end > vram_size)
-	{
-		lo = 0;
-		hi = u32(vram_size);
-	}
-	else
-	{
-		lo = u32(start);
-		hi = u32(end);
-	}
-}
-
-// Widen a batch's VRAM ranges to cover what a state can reach: the colour and
-// Z buffers down to the scissor's bottom (rounded up to whole 16-line tiles)
-// and every texture level the filters can select.  A range that wraps around
-// the end of VRAM covers all of it.
-void ati_rage128_device::note_vram_use(render_batch &batch, const raster_state &rs)
-{
-	const u64 vram_size = u64(m_vram_mask) + 1;
-	auto add = [vram_size] (vram_ranges &ranges, u32 base, u64 bytes) {
-		const u64 end = u64(base) + bytes;
-		if (end > vram_size)
-			ranges.add(0, u32(vram_size));
-		else
-			ranges.add(base, u32(end));
-	};
-
-	if ((rs.sc_bottom >= 0) && (rs.sc_right >= 0))
-	{
-		const u64 rows = (u64(rs.sc_bottom) + 16) & ~u64(15);
-		if (rs.dst_bpp)
-			add(batch.writes, rs.dst_base & m_vram_mask, u64(rs.dst_pitch) * rows + u64(rs.sc_right + 1) * rs.dst_bpp);
-		if (rs.z_test || rs.stencil)
-			add(batch.writes, rs.z_base & m_vram_mask, u64(rs.z_pitch) * rows + u64(rs.sc_right + 1) * rs.z_bytes);
-	}
-
-	texture_spans(rs, batch.reads);
-}
-
-// every texture level a state's filters can select, in whole 16-line tiles
-void ati_rage128_device::texture_spans(const raster_state &rs, vram_ranges &ranges) const
-{
-	const u64 vram_size = u64(m_vram_mask) + 1;
-	for (const texunit &unit : rs.tex)
-	{
-		if (!unit.enabled || !TEXEL_BITS[unit.fmt])
-			continue;
-		const bool mipmapped = !unit.mip_disable && (unit.min_filter >= 2);
-		for (int slot = mipmapped ? 0 : unit.top; slot <= unit.top; slot++)
-		{
-			const u32 base = unit.offset[slot] & TEX_OFFSET_MASK;
-			if (base >= AGP_WINDOW_BASE)
-				continue;
-			const int shift = unit.top - slot;
-			const u64 w = u64(1) << std::max(unit.width_l2 - shift, 0);
-			const u64 h = u64(1) << std::max(unit.height_l2 - shift, 0);
-			const u64 pitch = std::max<u64>((w * TEXEL_BITS[unit.fmt]) >> 3, 1);
-			const u64 start = base & m_vram_mask, end = start + pitch * ((h + 15) & ~u64(15));
-			if (end > vram_size)
-				ranges.add(0, u32(vram_size));
-			else
-				ranges.add(u32(start), u32(end));
-		}
-	}
-}
-
-// A fill goes in with the primitives, each band filling the rows of its own
-// stripes, which is only safe while no other band reads what it writes: not
-// as a texture, and not as part of a surface laid out differently from the
-// 3D colour or Z buffer.  Otherwise it starts a new batch, after everything
-// before it; primitives that later sample it start another (see queue_prim).
-void ati_rage128_device::queue_fill(const fill_job &f)
-{
-	u32 lo, hi;
-	rows_span(f.base, f.pitch, f.bpp, f.top, f.bottom, f.right, lo, hi);
-
-	const raster_state &rs = m_rs;
-	const u32 base = f.base & m_vram_mask;
-	const bool colour = (base == (rs.dst_base & m_vram_mask)) && (f.pitch == rs.dst_pitch) && (f.bpp == rs.dst_bpp) && (f.tiled == rs.dst_tiled);
-	const bool depth = (base == (rs.z_base & m_vram_mask)) && (f.pitch == rs.z_pitch) && (f.bpp == rs.z_bytes) && (f.tiled == rs.z_tiled);
-	if (m_pending->reads.overlaps(lo, hi) || (m_pending->writes.overlaps(lo, hi) && !colour && !depth))
-		kick_render();
-
-	render_batch &batch = *m_pending;
-	batch.fills.push_back(f);
-	queued_prim &p = batch.prims.emplace_back();
-	p.kind = PRIM_FILL;
-	p.state = u32(batch.fills.size() - 1);
-	batch.writes.add(lo, hi);
-	batch.fill_writes.add(lo, hi);
-	if (batch.prims.size() >= RENDER_BATCH_PRIMS)
-		kick_render();
-}
-
-// LOG_PERF: once per emulated second, how much 3D went to the render threads
-// and how long emulation was held up waiting for it
-void ati_rage128_device::perf_tick()
-{
-	puml_flush_log();
-	const u32 second = machine().time().seconds();
-	if (second == m_perf_second)
-		return;
-	m_perf_second = second;
-	if (m_perf_prims || m_perf_waits || m_perf_sync)
-	{
-		LOGPERF("3D: %u primitives in %u batches, %u drawn on the emulation thread (system memory textures), %u waits for the render threads totalling %.1f ms\n",
-				u32(m_perf_prims), u32(m_perf_batches), u32(m_perf_sync), u32(m_perf_waits),
-				double(m_perf_wait_ticks) * 1000.0 / double(osd_ticks_per_second()));
-		perf_log_detail();
-	}
-	m_perf_prims = m_perf_batches = m_perf_waits = m_perf_sync = 0;
-	m_perf_wait_ticks = 0;
-}
-
-// the bytes a 3D state can draw into, for spotting the present of a 3D frame
-void ati_rage128_device::note_3d_destination(const raster_state &rs)
-{
-	if (rs.dst_bpp)
-		rows_span(rs.dst_base, rs.dst_pitch, rs.dst_bpp, rs.sc_top, rs.sc_bottom, rs.sc_right, m_3d_dst_lo, m_3d_dst_hi);
-}
-
-// LOG_PERF: CPU time the calling thread has used, where the host can say
-u64 ati_rage128_device::thread_cpu_ns()
-{
-#if defined(CLOCK_THREAD_CPUTIME_ID)
-	struct timespec ts;
-	if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
-		return u64(ts.tv_sec) * 1'000'000'000U + u64(ts.tv_nsec);
-#endif
-	return 0;
-}
-
-// LOG_PERF: the statistics for a call site of kick_render() and the waits
-ati_rage128_device::perf_site &ati_rage128_device::perf_site_for(const std::source_location &where)
-{
-	for (perf_site &s : m_perf_sites)
-		if ((s.line == where.line()) && !std::strcmp(s.file, where.file_name()))
-			return s;
-
-	// "void ati_rage128_device::queue_prim(u8, ...)" -> "queue_prim"
-	std::string func = where.function_name();
-	const size_t paren = func.find('(');
-	if (paren != std::string::npos)
-		func.resize(paren);
-	const size_t colons = func.rfind("::");
-	if (colons != std::string::npos)
-		func.erase(0, colons + 2);
-	const size_t space = func.rfind(' ');
-	if (space != std::string::npos)
-		func.erase(0, space + 1);
-	m_perf_sites.push_back(perf_site{ where.file_name(), u32(where.line()), func, 0, 0, 0, 0 });
-	return m_perf_sites.back();
-}
-
-// LOG_PERF: a statistics slot per distinct pipeline configuration, named by
-// what drives its cost: texture units and their filters, blending, depth,
-// stencil, fog, the destination format and whether a PUML block shades it
-u32 ati_rage128_device::perf_state_id(const raster_state &rs, const puml::compiled *block)
-{
-	std::string desc;
-	if (rs.textured)
-	{
-		for (int u = 0; u < 2; u++)
-		{
-			const texunit &tu = rs.tex[u];
-			if (!tu.enabled)
-				continue;
-			desc += util::string_format("tex%d fmt %d %dx%d min %d mag %s%s%s%s comb %08x; ", u, tu.fmt, 1 << tu.width_l2, 1 << tu.height_l2,
-					tu.min_filter, tu.linear_mag ? "linear" : "nearest", tu.mip_disable ? " nomip" : "", tu.need_lod ? " lod" : "",
-					(tu.offset[tu.top] >> 30) ? " tiled" : "", tu.combine);
-		}
-		desc += rs.perspective ? "persp; " : "";
-	}
-	else
-		desc += "untextured; ";
-	if (rs.blend)
-		desc += util::string_format("blend %d/%d%s; ", rs.blend_src, rs.blend_dst, rs.blend_subtract ? " sub" : "");
-	if (rs.z_test)
-		desc += util::string_format("z fn %d%s %d-bit; ", rs.z_func, rs.z_write ? " write" : "", rs.z_bytes * 8);
-	if (rs.stencil)
-		desc += "stencil; ";
-	if (rs.alpha_test)
-		desc += util::string_format("atest %d; ", rs.alpha_func);
-	if (rs.fog)
-		desc += "fog; ";
-	if (rs.specular)
-		desc += "spec; ";
-	if (rs.chroma_key || rs.alpha_mask || rs.clr_cmp_fn)
-		desc += "keys; ";
-	desc += util::string_format("dst %d%s; %s", rs.dst_type, rs.dst_tiled ? " tiled" : "", block ? block->backend_name : "C++ path");
-
-	const auto it = m_perf_state_ids.find(desc);
-	if (it != m_perf_state_ids.end())
-		return it->second;
-	const u32 id = std::min<u32>(u32(m_perf_state_desc.size()), PERF_STATES - 1);
-	if (id < PERF_STATES - 1)
-	{
-		m_perf_state_desc.push_back(desc);
-		m_perf_state_ids.emplace(std::move(desc), id);
-	}
-	return id;
-}
-
-// LOG_PERF: the second's waits and submits by call site, the render threads'
-// use of their time, and the configurations that took it
-void ati_rage128_device::perf_log_detail()
-{
-	const double ms = 1000.0 / double(osd_ticks_per_second());
-
-	std::vector<perf_site *> sites;
-	for (perf_site &s : m_perf_sites)
-		if (s.kicks || s.waits)
-			sites.push_back(&s);
-	std::sort(sites.begin(), sites.end(), [] (const perf_site *a, const perf_site *b) { return a->wait_ticks > b->wait_ticks; });
-	std::string waits, kicks;
-	for (const perf_site *s : sites)
-		if (s->waits && (waits.size() < 400))
-			waits += util::string_format(" %s:%u %ux %.1f ms;", s->func, s->line, s->waits, double(s->wait_ticks) * ms);
-	std::sort(sites.begin(), sites.end(), [] (const perf_site *a, const perf_site *b) { return a->kicks > b->kicks; });
-	for (const perf_site *s : sites)
-		if (s->kicks && (kicks.size() < 400))
-			kicks += util::string_format(" %s:%u %ux (%u prims each);", s->func, s->line, s->kicks, u32(s->kick_prims / s->kicks));
-	LOGPERF("3D frames: %u flips, %u copies to the screen (%u presenting 3D, %u held until vblank, %u queued behind the frame), %u vblanks this emulated second\n",
-			m_perf_flips, m_perf_present_blits, m_perf_presents, m_perf_throttled, m_perf_queued, m_frame_count - m_perf_last_vblank);
-	m_perf_flips = m_perf_present_blits = m_perf_presents = m_perf_throttled = m_perf_queued = 0;
-	m_perf_last_vblank = m_frame_count;
-	LOGPERF("3D waits by site:%s\n", waits.empty() ? " none" : waits);
-	LOGPERF("3D submits by site:%s\n", kicks.empty() ? " none" : kicks);
-	for (perf_site &s : m_perf_sites)
-		s.kicks = s.waits = 0, s.kick_prims = 0, s.wait_ticks = 0;
-
-	const u64 busy = m_perf_band_busy.exchange(0), slots = m_perf_band_slots.exchange(0), wall = m_perf_batch_wall.exchange(0);
-	const u64 fill = m_perf_fill_ticks.exchange(0), cpu_ns = m_perf_band_cpu_ns.exchange(0);
-	LOGPERF("3D render threads: %d bands busy %.1f ms of %.1f ms in batches (%.0f%%; the rest idle at batch ends), batches in flight %.1f ms, fills %.1f ms\n",
-			m_band_count, double(busy) * ms, double(slots) * ms, slots ? (100.0 * double(busy) / double(slots)) : 0.0, double(wall) * ms, double(fill) * ms);
-	// wall time a band is busy but not on a CPU is time it was descheduled or blocked
-	if (cpu_ns)
-		LOGPERF("3D render threads: %.1f ms of thread CPU time in those %.1f ms busy (%.0f%%)\n",
-				double(cpu_ns) / 1e6, double(busy) * ms, busy ? (100.0 * double(cpu_ns) / 1e6 / (double(busy) * ms)) : 0.0);
-
-	struct entry { u32 id; u64 ticks, pixels, prims; };
-	std::vector<entry> states;
-	for (u32 i = 0; i < PERF_STATES; i++)
-	{
-		const u64 t = m_perf_state_ticks[i].exchange(0), px = m_perf_state_pixels[i].exchange(0), pr = m_perf_state_prims[i].exchange(0);
-		if (t || pr)
-			states.push_back(entry{ i, t, px, pr });
-	}
-	std::sort(states.begin(), states.end(), [] (const entry &a, const entry &b) { return a.ticks > b.ticks; });
-	for (size_t n = 0; (n < states.size()) && (n < 6); n++)
-	{
-		const entry &e = states[n];
-		LOGPERF("3D state %u: %.1f ms, %u prims, %u pixels (%.1f ns each): %s\n", e.id, double(e.ticks) * ms, u32(e.prims), u32(e.pixels),
-				e.pixels ? (double(e.ticks) * 1e9 / double(osd_ticks_per_second()) / double(e.pixels)) : 0.0,
-				(e.id < m_perf_state_desc.size()) ? m_perf_state_desc[e.id] : std::string("(other states)"));
-	}
-}
-
-// PUML_VERIFY findings from the render threads, logged on the emulation thread
-void ati_rage128_device::puml_flush_log()
-{
-	std::vector<std::string> lines;
-	{
-		std::lock_guard<std::mutex> lock(m_probe_lock);
-		lines.swap(m_puml_verify_log);
-	}
-	for (const std::string &l : lines)
-		logerror("%s\n", l);
-}
-
-void *ati_rage128_device::render_band_callback(void *param, int threadid)
-{
-	const render_band &band = *reinterpret_cast<const render_band *>(param);
-	ati_rage128_device *const device = band.device;
-	render_batch *const batch = band.batch;
-	const osd_ticks_t band_start = (VERBOSE & LOG_PERF) ? osd_ticks() : 0;
-	const u64 cpu_start = (VERBOSE & LOG_PERF) ? thread_cpu_ns() : 0;
-	if (batch->is_scale)
-	{
-		const scale_job &j = batch->scale;
-		device->scale_rows(j, j.h * band.index / band.count, j.h * (band.index + 1) / band.count);
-	}
-	else if (batch->is_host)
-	{
-		const host_job &j = batch->host;
-		device->host_rows(j, j.h * band.index / band.count, j.h * (band.index + 1) / band.count);
-	}
-	else if (batch->is_copy)
-	{
-		std::shared_lock<std::shared_mutex> scanout(device->m_scanout_lock);
-		device->copy_rows(batch->copy, band.index, band.count);
-	}
-	else
-	{
-		device->render_batch_band(*batch, band.index, band.count);
-	}
-
-	if (VERBOSE & LOG_PERF)
-	{
-		batch->band_ticks.fetch_add(osd_ticks() - band_start, std::memory_order_relaxed);
-		batch->band_cpu_ns.fetch_add(thread_cpu_ns() - cpu_start, std::memory_order_relaxed);
-	}
-
-	// The last band to finish starts the next batch.  Once done is set the
-	// emulation thread may reuse the batch, so nothing here touches it after.
-	if (batch->bands_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
-	{
-		if (VERBOSE & LOG_PERF)
-		{
-			// bands idle before the last one finishes are time lost to the batch barrier
-			const u64 wall = osd_ticks() - batch->launched;
-			device->m_perf_batch_wall.fetch_add(wall, std::memory_order_relaxed);
-			device->m_perf_band_slots.fetch_add(wall * u64(band.count), std::memory_order_relaxed);
-			device->m_perf_band_busy.fetch_add(batch->band_ticks.load(std::memory_order_relaxed), std::memory_order_relaxed);
-			device->m_perf_band_cpu_ns.fetch_add(batch->band_cpu_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
-		}
-		render_batch *next = nullptr;
-		{
-			std::lock_guard<std::mutex> lock(device->m_chain_lock);
-			batch->done.store(true, std::memory_order_release);
-			if (device->m_chain.empty())
-			{
-				device->m_chain_busy = false;
-			}
-			else
-			{
-				next = device->m_chain.front();
-				device->m_chain.pop_front();
-			}
-		}
-		if (next)
-			device->launch_batch(next);
-	}
-	return nullptr;
-}
-
-void ati_rage128_device::render_batch_band(const render_batch &batch, int band, int bands)
-{
-	for (const queued_prim &p : batch.prims)
-	{
-		const osd_ticks_t start = (VERBOSE & LOG_PERF) ? osd_ticks() : 0;
-		u32 pixels = 0;
-		switch (p.kind)
-		{
-		case PRIM_TRIANGLE: pixels = draw_triangle(batch.states[p.state], p.v[0], p.v[1], p.v[2], band, bands, batch.blocks[p.state]); break;
-		case PRIM_LINE: draw_line3d(batch.states[p.state], p.v[0], p.v[1], band, bands); break;
-		case PRIM_FILL: do_fill(batch.fills[p.state], band, bands); break;
-		default: draw_point(batch.states[p.state], p.v[0], band, bands); break;
-		}
-		if (VERBOSE & LOG_PERF)
-		{
-			const osd_ticks_t spent = osd_ticks() - start;
-			if (p.kind == PRIM_FILL)
-				m_perf_fill_ticks.fetch_add(spent, std::memory_order_relaxed);
-			else
-			{
-				const u32 id = batch.perf_ids[p.state];
-				m_perf_state_ticks[id].fetch_add(spent, std::memory_order_relaxed);
-				m_perf_state_pixels[id].fetch_add(pixels, std::memory_order_relaxed);
-				m_perf_state_prims[id].fetch_add(1, std::memory_order_relaxed);
-			}
-		}
-	}
-}
-
-void ati_rage128_device::setup_texunit(texunit &unit, int which)
-{
-	const u32 size = m_regs[TEX_SIZE_PITCH_C / 4] >> (which ? 16 : 0);
-	const u32 cntl = m_regs[(which ? SEC_TEX_CNTL_C : PRIM_TEX_CNTL_C) / 4];
-	const u32 first = (which ? SEC_TEX_0_OFFSET_C : PRIM_TEX_0_OFFSET_C) / 4;
-
-	unit.enabled = m_regs[TEX_CNTL_C / 4] & (which ? TEX_SEC_TEXMAP_ENABLE : TEX_TEXMAP_ENABLE);
-	unit.cntl = cntl;
-	unit.combine = m_regs[(which ? SEC_TEX_COMBINE_CNTL_C : PRIM_TEXTURE_COMBINE_CNTL_C) / 4];
-	unit.sec_st = which && BIT(cntl, 0);
-	unit.min_filter = BIT(cntl, 1, 3);
-	// MAG_BLEND (bits 6:4): odd values are linear; the secondary unit also takes 2.
-	// Unreal under Mac OS 9 writes 5.  After 86Box.
-	unit.linear_mag = BIT(cntl, 4) || (which && (BIT(cntl, 4, 3) == 2));
-	unit.mip_disable = BIT(cntl, 7);
-	unit.s_mode = BIT(cntl, 8, 2);
-	unit.t_mode = BIT(cntl, 11, 2);
-	unit.fmt = BIT(cntl, 16, 4);
-	unit.pal_fmt = BIT(cntl, 24, 2);
-	unit.width_l2 = BIT(size, 0, 4);
-	unit.height_l2 = BIT(size, 8, 4);
-	unit.top = std::clamp<int>(int(BIT(size, 4, 4)) - int(BIT(size, 12, 4)), 0, texunit::LEVELS - 1);
-	for (int i = 0; i < texunit::LEVELS; i++)
-		unit.offset[i] = m_regs[first + i];
-	unit.border = m_regs[(which ? SEC_TEXTURE_BORDER_COLOR_C : PRIM_TEXTURE_BORDER_COLOR_C) / 4];
-
-	// LOD is only worth computing when it changes the result
-	const bool mipmapped = !unit.mip_disable && (unit.min_filter >= 2);
-	unit.need_lod = mipmapped || (BIT(unit.min_filter, 0) != unit.linear_mag);
-
-	if (unit.enabled && !TEXEL_BITS[unit.fmt])
-		LOGUNIMPL("texture unit %d: datatype %d not supported\n", which, unit.fmt);
-	if (unit.enabled && (unit.offset[unit.top] >> 30) && !m_tile_warned)
-	{
-		m_tile_warned = true;
-		LOGTILE("tiled texture: unit %d offset %08x\n", which, unit.offset[unit.top]);
-	}
-}
-
-void ati_rage128_device::setup_raster_state()
-{
-	// cleared first so that queued states can be compared byte for byte
-	raster_state &rs = m_rs;
-	std::memset(&rs, 0, sizeof(rs));
-	const u32 texcntl = m_regs[TEX_CNTL_C / 4];
-	const u32 misc = m_regs[MISC_3D_STATE_CNTL_REG / 4];
-	const u32 gmc = m_regs[DP_GUI_MASTER_CNTL_C / 4];
-
-	rs.tex_cntl = texcntl;
-	rs.misc = misc;
-
-	setup_texunit(rs.tex[0], 0);
-	setup_texunit(rs.tex[1], 1);
-	rs.textured = rs.tex[0].enabled || rs.tex[1].enabled;
-	rs.tex_amask = (m_regs[SCALE_3D_CNTL / 4] & SCALE_TEX_MAP_ALPHA_IN_TEXTURE) ? 0 : 0xff00'0000;
-
-	// Shading for CCE primitives comes from PM4_VC_FPU_SETUP COLOR_FCN (bits 6:5:
-	// solid, flat, Gouraud, Gouraud), with SETUP_CNTL COLOR_FCN (bits 5:3) able to
-	// pick a flat vertex; solid shading uses CONSTANT_COLOR_C, and flat shading
-	// the first vertex, or the third with FLAT_SHADE_VERTEX (bit 14) set.  Mac OS 9
-	// writes SETUP_CNTL = 0, which taken alone would mean solid SOLID_COLOR.
-	// After 86Box.
-	const u32 setup = m_regs[SETUP_CNTL / 4];
-	const u32 fpu = m_regs[PM4_VC_FPU_SETUP / 4];
-	const int setup_color = BIT(setup, 3, 3);
-	const int fpu_color = BIT(fpu, 5, 2);
-	if (fpu_color == 0)
-		rs.shade = SHADE_SOLID;
-	else if ((fpu_color == 1) || ((setup_color >= 1) && (setup_color <= 3)))
-		rs.shade = SHADE_FLAT;
-	else
-		rs.shade = SHADE_GOURAUD;
-	if (fpu_color == 1)
-		rs.flat_vertex = BIT(fpu, 14) ? 2 : 0;
-	else
-		rs.flat_vertex = (setup_color == 2) ? 1 : (setup_color == 3) ? 2 : 0;
-	rs.solid_color = m_regs[CONSTANT_COLOR_C / 4];
-	rs.fpu_setup = fpu;
-
-	// Perspective correction divides the interpolated S and T by the interpolated
-	// RHW unless PRIM_TEX_CNTL_C PERSPECTIVE_DIS (bit 14) is set.  The setup engine
-	// first multiplies the vertex S and T by RHW, unless SETUP_CNTL TEXTURE_ST_DIRECT
-	// (bit 9) says the driver already has; Mac OS 9 sets it.  After 86Box.
-	rs.perspective = !BIT(rs.tex[0].cntl, 14);
-	rs.premultiply = !BIT(setup, 9);
-
-	// destination
-	const u32 dpo = m_regs[DST_PITCH_OFFSET_C / 4];
-	rs.dst_type = BIT(gmc, 8, 4);
-	rs.dst_bpp = DTYPE_BYTES[rs.dst_type];
-	rs.dst_base = (dpo & 0x1f'ffff) << 5;
-	rs.dst_pitch = ((dpo >> 21) & 0x3ff) * 8 * ((rs.dst_bpp == 3) ? 1 : rs.dst_bpp);
-	rs.dst_tiled = BIT(dpo, 31);
-	if ((rs.dst_tiled != m_dst3d_tile_logged) || (m_regs[Z_PITCH_C / 4] != m_zpitch_logged))
-	{
-		m_dst3d_tile_logged = rs.dst_tiled;
-		m_zpitch_logged = m_regs[Z_PITCH_C / 4];
-		LOGTILE("3D destination %s: DST_PITCH_OFFSET_C %08x, Z_OFFSET_C %08x, Z_PITCH_C %08x (%u pixels%s)\n",
-				rs.dst_tiled ? "tiled" : "linear", dpo, m_regs[Z_OFFSET_C / 4], m_regs[Z_PITCH_C / 4],
-				(m_regs[Z_PITCH_C / 4] & 0x3ff) * 8, BIT(m_regs[Z_PITCH_C / 4], 16) ? ", tiled" : "");
-	}
-	rs.write_mask = m_regs[PLANE_3D_MASK_C / 4] & m_regs[DP_WRITE_MASK / 4];
-
-	const u32 tl = m_regs[SC_TOP_LEFT_C / 4], br = m_regs[SC_BOTTOM_RIGHT_C / 4];
-	rs.sc_left = std::max<s32>(lo16s(tl), 0);
-	rs.sc_top = std::max<s32>(hi16s(tl), 0);
-	rs.sc_right = std::min<s32>(lo16s(br), 4095);
-	rs.sc_bottom = std::min<s32>(hi16s(br), 4095);
-
-	// auxiliary scissors (used by the DRM for cliprects)
-	rs.aux_cntl = m_regs[AUX_SC_CNTL / 4] & 0x3f;
-	for (int i = 0; i < 3; i++)
-		for (int j = 0; j < 4; j++)
-			rs.aux[i][j] = sc14(m_regs[(AUX1_SC_LEFT + i * 0x10) / 4 + j]);
-
-	// Polygon stipple: a 32x32 "leave alone" mono brush in the 3D context's GUI
-	// master control, as Mesa's r128 driver selects it.  Mac OS 9 rewrites the
-	// BRUSH_Y_X origin (X in bits 4:0, Y in bits 20:16) for every primitive and
-	// loads the rows bottom first, as Mesa does.
-	rs.stipple = BIT(gmc, 4, 4) == BRUSH_32X32_MONO_FG_LA;
-	rs.stipple_x = m_regs[BRUSH_Y_X / 4] & 0x1f;
-	rs.stipple_y = (m_regs[BRUSH_Y_X / 4] >> 16) & 0x1f;
-	std::copy_n(&m_regs[BRUSH_DATA0 / 4], 32, rs.stipple_rows);
-
-	// depth and stencil; stencil is the top byte of 24-bit Z
-	const u32 zcntl = m_regs[Z_STEN_CNTL_C / 4];
-	rs.z_test = texcntl & TEX_Z_ENABLE;
-	rs.z_write = rs.z_test && (texcntl & TEX_Z_WRITE_ENABLE);
-	rs.z_func = BIT(zcntl, 4, 3);
-	// Z_STEN_CNTL_C Z_PIX_WIDTH (bits 2:1): 16-bit Z, 24-bit Z with 8-bit stencil
-	// above it, or 32 bits holding 24-bit Z in the upper three bytes.  Z_PITCH_C
-	// is in units of 8 pixels, and bit 16 tiles the Z buffer.  86Box ignores
-	// bit 0 of the pitch, but Mac OS X sets odd pitches (47 for a Chess window
-	// 374 pixels wide) and clears its Z buffer at that pitch.  Read at one unit
-	// less, the two pixels past the end of every cleared row land inside the
-	// window, 8 pixels further along on each row, keep a Z of 0 and reject
-	// everything drawn there; the real card shows no such holes.
-	const u32 zpitch = m_regs[Z_PITCH_C / 4];
-	rs.z_width = BIT(zcntl, 1, 2);
-	rs.z_bytes = (rs.z_width == 0) ? 2 : 4;
-	rs.z_max = (rs.z_width == 0) ? 0xffff : 0xff'ffff;
-	rs.z_shift = (rs.z_width == 2) ? 8 : 0;
-	rs.z_base = m_regs[Z_OFFSET_C / 4] & TEX_OFFSET_MASK;
-	rs.z_pitch = (zpitch & 0x3ff) * 8 * rs.z_bytes;
-	rs.z_tiled = BIT(zpitch, 16);
-	rs.stencil = (texcntl & TEX_STENCIL_ENABLE) && (rs.z_width == 1);
-
-	// STEN_REF_MASK_C: reference, compare mask in bits 23:16, write mask in bits
-	// 31:24; operations for stencil fail, Z pass and Z fail at bits 16, 20 and 24
-	// of Z_STEN_CNTL_C, as on Radeon
-	const u32 srm = m_regs[STEN_REF_MASK_C / 4];
-	rs.sten_ref = srm & 0xff;
-	rs.sten_mask = (srm >> 16) & 0xff;
-	rs.sten_wmask = srm >> 24;
-	rs.sten_func = BIT(zcntl, 12, 3);
-	rs.sten_fail_op = BIT(zcntl, 16, 3);
-	rs.sten_zpass_op = BIT(zcntl, 20, 3);
-	rs.sten_zfail_op = BIT(zcntl, 24, 3);
-
-	unpack_argb(m_regs[CONSTANT_COLOR_C / 4], rs.const_r, rs.const_g, rs.const_b, rs.const_a);
-	rs.specular = texcntl & TEX_SPEC_LIGHT_ENABLE;
-	rs.fog = texcntl & TEX_FOG_ENABLE;
-	float fog_a;
-	unpack_argb(m_regs[FOG_COLOR_C / 4], rs.fog_r, rs.fog_g, rs.fog_b, fog_a);
-
-	rs.alpha_test = texcntl & TEX_ALPHA_TEST_ENABLE;
-	rs.alpha_func = BIT(misc, 24, 3);
-	rs.alpha_ref = misc & 0xff;
-
-	// blending ONE/ZERO is a plain write (Unreal draws most of its world that way);
-	// the destination's INVSRCALPHA-style 11 is taken as 12
-	rs.blend_src = BIT(misc, 16, 4);
-	rs.blend_dst = BIT(misc, 20, 4);
-	if (rs.blend_dst == 11)
-		rs.blend_dst = 12;
-	// BOTHSRCALPHA and BOTHINVSRCALPHA set the destination factor as well
-	if (rs.blend_src == 11)
-		rs.blend_dst = 5;
-	else if (rs.blend_src == 12)
-		rs.blend_dst = 4;
-	rs.blend_subtract = BIT(misc, 13);
-	rs.blend = (texcntl & TEX_ALPHA_ENABLE) && !((rs.blend_src == 1) && (rs.blend_dst == 0) && !rs.blend_subtract);
-
-	// Palettised textures take a copy of the palette.  Levels in system memory can
-	// only be read from the emulation thread.
-	rs.sync = false;
-	for (const texunit &tu : rs.tex)
-	{
-		if (!tu.enabled)
-			continue;
-		if ((tu.fmt == 1) || (tu.fmt == 2) || (tu.fmt == 10))
-			std::copy(std::begin(m_tex_palette), std::end(m_tex_palette), std::begin(rs.palette));
-		// Only the levels the filters can select are read.  The others hold
-		// whatever the driver left there: Unreal under Mac OS 9 leaves garbage
-		// such as 4eba0098 in PRIM_TEX_0_OFFSET_C, which looks like system memory.
-		const bool mipmapped = !tu.mip_disable && (tu.min_filter >= 2);
-		for (int slot = mipmapped ? 0 : tu.top; slot <= tu.top; slot++)
-		{
-			const int shift = tu.top - slot;
-			const u32 texels = u32(1) << (std::max(tu.width_l2 - shift, 0) + std::max(tu.height_l2 - shift, 0));
-			if (((tu.offset[slot] & TEX_OFFSET_MASK) + ((texels * TEXEL_BITS[tu.fmt]) >> 3)) > AGP_WINDOW_BASE)
-				rs.sync = true;
-		}
-	}
-
-	rs.chroma_key = (texcntl & TEX_CHROMA_KEY_ENABLE) && rs.tex[0].enabled;
-
-	// Alpha masking: Mac OS 9 cuts out Nanosaur's leaves and Unreal's masked
-	// textures (1555, with blending and the alpha test off for Nanosaur) by
-	// setting TEX_CNTL_C bit 13.  Like the chroma key it tests the nearest
-	// texel of the first unit.
-	rs.alpha_mask = (texcntl & TEX_AMASK_ENABLE) && rs.tex[0].enabled;
-	rs.chroma_msk = m_regs[TEXTURE_CLR_CMP_MSK_C / 4];
-	rs.chroma_clr = m_regs[TEXTURE_CLR_CMP_CLR_C / 4] & rs.chroma_msk;
-
-	// The 3D colour key, MISC_3D_STATE_CNTL_REG bits 31:30: 0 keys nothing, 1
-	// everything, 2 texels that differ from CLR_CMP_CLR_3D under CLR_CMP_MSK_3D,
-	// 3 texels that match it.  Like the chroma key, it looks at the nearest
-	// texel of the first unit, as ARGB8888.
-	rs.clr_cmp_fn = rs.tex[0].enabled ? BIT(misc, 30, 2) : 0;
-	rs.clr_cmp_msk = m_regs[CLR_CMP_MSK_3D / 4];
-	rs.clr_cmp_clr = m_regs[CLR_CMP_CLR_3D / 4] & rs.clr_cmp_msk;
-}
-
-u8 ati_rage128_device::card_read8(u32 addr)
-{
-	return u8(card_read32(addr & ~3U) >> ((addr & 3) * 8));
-}
-
-// One texel of a surface in VRAM or GART memory, converted to ARGB8888.
-// pal_fmt selects the 16-bit palette entry format for the indexed formats.
-u32 ati_rage128_device::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt, bool tiled, const u32 *palette)
-{
-	const int bits = TEXEL_BITS[fmt & 0xf];
-	if (!bits)
-		return 0xffff'ffff;
-
-	// bitofs only selects the nibble for 4-bit texels
-	const u32 bitofs = u32(x) * bits;
-	const u32 addr = (base & TEX_OFFSET_MASK) + surface_offset(bitofs >> 3, u32(y), (pitch * bits) >> 3, tiled);
-	u32 raw;
-	if (addr < AGP_WINDOW_BASE)
-	{
-		switch (bits)
-		{
-		case 4: raw = (m_vram[addr & m_vram_mask] >> (BIT(bitofs, 2) ? 4 : 0)) & 0xf; break;
-		case 8: raw = m_vram[addr & m_vram_mask]; break;
-		case 16: raw = get_u16le(&m_vram[addr & m_vram_mask & ~1]); break;
-		case 24:
-			raw = m_vram[addr & m_vram_mask] | (u32(m_vram[(addr + 1) & m_vram_mask]) << 8) | (u32(m_vram[(addr + 2) & m_vram_mask]) << 16);
-			break;
-		default: raw = get_u32le(&m_vram[addr & m_vram_mask & ~3]); break;
-		}
-	}
-	else
-	{
-		// texture in AGP / PCI GART memory
-		switch (bits)
-		{
-		case 4: raw = (card_read8(addr) >> (BIT(bitofs, 2) ? 4 : 0)) & 0xf; break;
-		case 8: raw = card_read8(addr); break;
-		case 16: raw = (card_read32(addr & ~3U) >> ((addr & 2) * 8)) & 0xffff; break;
-		case 24: raw = card_read8(addr) | (u32(card_read8(addr + 1)) << 8) | (u32(card_read8(addr + 2)) << 16); break;
-		default: raw = card_read32(addr & ~3U); break;
-		}
-	}
-
-	return decode_texel(fmt, pal_fmt, raw, palette ? palette : m_tex_palette);
-}
-
-// a texel's raw bits converted to ARGB8888
-u32 ati_rage128_device::decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) const
-{
-	auto from_palette = [palette, pal_fmt] (u32 index) -> u32 {
-		const u32 e = palette[index & 0xff] & 0xffff;
-		switch (pal_fmt)
-		{
-		case 1: return (BIT(e, 15) ? 0xff00'0000 : 0) | (u32(pal5bit(e >> 10)) << 16) | (u32(pal5bit(e >> 5)) << 8) | pal5bit(e);
-		case 2: return (u32(pal4bit(e >> 12)) << 24) | (u32(pal4bit(e >> 8)) << 16) | (u32(pal4bit(e >> 4)) << 8) | pal4bit(e);
-		default: return 0xff00'0000 | (u32(pal5bit(e >> 11)) << 16) | (u32(pal6bit(e >> 5)) << 8) | pal5bit(e);
-		}
-	};
-
-	switch (fmt & 0xf)
-	{
-	case 1: case 2: case 10:
-		return from_palette(raw);
-	case 3:
-		return (BIT(raw, 15) ? 0xff00'0000 : 0) | (u32(pal5bit(raw >> 10)) << 16) | (u32(pal5bit(raw >> 5)) << 8) | pal5bit(raw);
-	case 4:
-		return 0xff00'0000 | (u32(pal5bit(raw >> 11)) << 16) | (u32(pal6bit(raw >> 5)) << 8) | pal5bit(raw);
-	case 5:
-		return 0xff00'0000 | raw;
-	case 6:
-		return raw;
-	case 7:
-		return 0xff00'0000 | (u32(pal3bit(raw >> 5)) << 16) | (u32(pal3bit(raw >> 2)) << 8) | pal2bit(raw);
-	case 8: case 9:
-		return 0xff00'0000 | (raw << 16) | (raw << 8) | raw;
-	case 11: case 12:
-	{
-		// 4:2:2, use luma of this texel and nominal chroma
-		const u32 yv = (fmt == 11) ? (raw & 0xff) : (raw >> 8);
-		return 0xff00'0000 | (yv << 16) | (yv << 8) | yv;
-	}
-	case 13:
-		// alpha in the high byte, intensity in the low byte
-		return ((raw & 0xff00) << 16) | ((raw & 0xff) * 0x01'0101);
-	case 14:
-		return raw;
-	case 15:
-		return (u32(pal4bit(raw >> 12)) << 24) | (u32(pal4bit(raw >> 8)) << 16) | (u32(pal4bit(raw >> 4)) << 8) | pal4bit(raw);
-	default:
-		return 0xffff'ffff;
-	}
-}
-
-// Sample one level with normalised coordinates.  When nearest is given it also
-// gets the texel under the sample point, for the chroma key.
-u32 ati_rage128_device::sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, u32 *nearest)
-{
-	const int shift = unit.top - slot;
-	const int w_l2 = std::max(unit.width_l2 - shift, 0);
-	const int h_l2 = std::max(unit.height_l2 - shift, 0);
-	const int w = 1 << w_l2, h = 1 << h_l2;
-	const float u = tex_coord(s * float(w));
-	const float v = tex_coord(t * float(h));
-
-	// Each level's pitch is its width; a coordinate wrapped to -1 is the border
-	// colour.  16-bit levels wholly in VRAM, the usual case, are read directly.
-	const u32 base = unit.offset[slot];
-	const bool tiled = base >> 30;
-	const u32 vbase = base & TEX_OFFSET_MASK;
-	const u32 pitch16 = u32(w) * 2;
-	const bool direct = (TEXEL_BITS[unit.fmt] == 16) && ((vbase + pitch16 * u32(h)) <= AGP_WINDOW_BASE);
-	const bool direct_tiled = tiled && tile_pitch_ok(pitch16);
-	auto texel = [this, &unit, palette, base, vbase, w, pitch16, tiled, direct, direct_tiled] (int x, int y) -> u32 {
-		if ((x | y) < 0)
-			return unit.border;
-		if (direct)
-		{
-			const u32 off = direct_tiled ? tile_offset(u32(x) * 2, u32(y), pitch16) : (u32(y) * pitch16 + u32(x) * 2);
-			const u32 raw = get_u16le(&m_vram[(vbase + off) & m_vram_mask & ~1U]);
-			// the common 16-bit formats inline, the rest through decode_texel()
-			switch (unit.fmt)
-			{
-			case 3:
-				return (BIT(raw, 15) ? 0xff00'0000 : 0) | (u32(pal5bit(raw >> 10)) << 16) | (u32(pal5bit(raw >> 5)) << 8) | pal5bit(raw);
-			case 4:
-				return 0xff00'0000 | (u32(pal5bit(raw >> 11)) << 16) | (u32(pal6bit(raw >> 5)) << 8) | pal5bit(raw);
-			case 15:
-				return (u32(pal4bit(raw >> 12)) << 24) | (u32(pal4bit(raw >> 8)) << 16) | (u32(pal4bit(raw >> 4)) << 8) | pal4bit(raw);
-			default:
-				return decode_texel(unit.fmt, unit.pal_fmt, raw, palette);
-			}
-		}
-		return read_texel(base, w, x, y, unit.fmt, unit.pal_fmt, tiled, palette);
-	};
-
-	if (!linear || nearest)
-	{
-		const u32 c = texel(tex_wrap(int(std::floor(u)), w, unit.s_mode), tex_wrap(int(std::floor(v)), h, unit.t_mode));
-		if (nearest)
-			*nearest = c;
-		if (!linear)
-			return c;
-	}
-
-	const float fu = u - 0.5f, fv = v - 0.5f;
-	const float x0f = std::floor(fu), y0f = std::floor(fv);
-	const int x0 = int(x0f), y0 = int(y0f);
-	const int xa = tex_wrap(x0, w, unit.s_mode), xb = tex_wrap(x0 + 1, w, unit.s_mode);
-	const int ya = tex_wrap(y0, h, unit.t_mode), yb = tex_wrap(y0 + 1, h, unit.t_mode);
-	return rgbaint_t::bilinear_filter(texel(xa, ya), texel(xb, ya), texel(xa, yb), texel(xb, yb), frac8(fu - x0f), frac8(fv - y0f));
-}
-
-// MIN_BLEND: 0 nearest, 1 linear, 2 nearest on the nearest level, 3 linear on the
-// nearest level, 4 nearest blended between levels, 5 trilinear.  lod is log2 of the
-// texel footprint on the largest level.
-u32 ati_rage128_device::sample_texture(const texunit &unit, const u32 *palette, float s, float t, float lod, u32 *nearest)
-{
-	const int minf = unit.min_filter;
-	if (unit.mip_disable || (minf < 2) || !(lod > 0.0f))
-	{
-		const bool linear = (lod > 0.0f) ? BIT(minf, 0) : unit.linear_mag;
-		return sample_level(unit, palette, unit.top, s, t, linear, nearest);
-	}
-
-	const float level = std::min(lod, float(unit.top));
-	const bool linear = BIT(minf, 0);
-	if (minf >= 4)
-	{
-		const int l0 = int(level);
-		const float f = level - float(l0);
-		const u32 c0 = sample_level(unit, palette, unit.top - l0, s, t, linear, nearest);
-		if ((l0 >= unit.top) || (f <= 0.0f))
-			return c0;
-		const u32 c1 = sample_level(unit, palette, unit.top - l0 - 1, s, t, linear, nullptr);
-		return rgbaint_t::bilinear_filter(c0, c1, c0, c1, frac8(f), 0);
-	}
-	return sample_level(unit, palette, unit.top - int(level + 0.5f), s, t, linear, nearest);
-}
-
-// texture combiner; all values 0..1.  i* is the interpolated (diffuse) colour
-// for the primary stage and the previous stage's output for the secondary one.
-// Function 0 ("disable") outputs the texture colour, or with COMB_FCN_MSB (bit 8)
-// the colour factor minus the input clamped at 0; its alpha is the texture alpha
-// in the first stage and the incoming alpha in the second.  After 86Box.
-void ati_rage128_device::combine(u32 cntl, bool first, float tr, float tg, float tb, float ta, float ir, float ig, float ib, float ia,
-		float cr, float cg, float cb, float ca, float &or_, float &og, float &ob, float &oa)
-{
-	const int comb = cntl & 0xf;
-	const int cfac = BIT(cntl, 4, 4);
-	const int ifac = BIT(cntl, 10, 4);
-	const int acomb = BIT(cntl, 14, 4);
-	const int afac = BIT(cntl, 18, 4);
-	const int iafac = BIT(cntl, 25, 3);
-
-	float fr, fg, fb;
-	switch (cfac)
-	{
-	case 0: fr = cr; fg = cg; fb = cb; break;
-	case 1: fr = 1 - cr; fg = 1 - cg; fb = 1 - cb; break;
-	case 5: fr = 1 - tr; fg = 1 - tg; fb = 1 - tb; break;
-	case 6: fr = fg = fb = ta; break;
-	case 7: fr = fg = fb = 1 - ta; break;
-	case 8: fr = ir; fg = ig; fb = ib; break;
-	default: fr = tr; fg = tg; fb = tb; break;     // 4: texture
-	}
-
-	float xr, xg, xb;
-	switch (ifac)
-	{
-	case 2: xr = cr; xg = cg; xb = cb; break;
-	case 3: xr = xg = xb = ca; break;
-	case 5: case 9: xr = xg = xb = ia; break;
-	default: xr = ir; xg = ig; xb = ib; break;    // 4: interpolated, 8: previous
-	}
-
-	auto op = [] (int mode, float f, float x, float blend_a, float tex_a, float c) -> float {
-		switch (mode)
-		{
-		case 0: return x;
-		case 1: return f;
-		case 2: return x;
-		case 3: return f * x;
-		case 4: return clamp01(2 * f * x);
-		case 5: return clamp01(4 * f * x);
-		case 6: return clamp01(f + x);
-		case 7: return clamp01(f + x - 0.5f);
-		case 8: case 9: case 10: case 12: return f * blend_a + x * (1 - blend_a);
-		case 11: return clamp01(f + x * (1 - tex_a));
-		case 13: return clamp01(f * (1 - tex_a) + x);
-		case 14: return clamp01(2 * (f + x - 0.5f));
-		case 15: return f * c + x * (1 - c);
-		default: return x;
-		}
-	};
-
-	float blend_a;
-	switch (comb)
-	{
-	case 8: blend_a = ia; break;
-	case 9: blend_a = ta; break;
-	case 10: blend_a = ca; break;
-	default: blend_a = ia; break;
-	}
-
-	if (comb == 0)
-	{
-		if (BIT(cntl, 8))
-		{
-			or_ = std::max(fr - xr, 0.0f);
-			og = std::max(fg - xg, 0.0f);
-			ob = std::max(fb - xb, 0.0f);
-		}
-		else
-		{
-			or_ = tr;
-			og = tg;
-			ob = tb;
-		}
-	}
-	else
-	{
-		or_ = op(comb, fr, xr, blend_a, ta, cr);
-		og = op(comb, fg, xg, blend_a, ta, cg);
-		ob = op(comb, fb, xb, blend_a, ta, cb);
-	}
-
-	const float fa = (afac == 7) ? (1 - ta) : ta;
-	float xa;
-	switch (iafac)
-	{
-	case 1: xa = ca; break;
-	default: xa = ia; break;      // 2: interpolated, 4: previous
-	}
-	oa = (acomb == 0) ? (first ? ta : ia) : op(acomb, fa, xa, blend_a, ta, ca);
-}
-
-float ati_rage128_device::blend_factor(int mode, bool alpha, float sr, float sg, float sb, float sa, float dr, float dg, float db, float da, int chan)
-{
-	const float s[4] = { sr, sg, sb, sa };
-	const float d[4] = { dr, dg, db, da };
-	switch (mode)
-	{
-	case 0: return 0.0f;
-	case 1: return 1.0f;
-	case 2: return s[chan];
-	case 3: return 1.0f - s[chan];
-	case 4: return sa;
-	case 5: return 1.0f - sa;
-	case 6: return da;
-	case 7: return 1.0f - da;
-	case 8: return d[chan];
-	case 9: return 1.0f - d[chan];
-	case 10: return alpha ? 1.0f : std::min(sa, 1.0f - da);
-	case 11: return sa;
-	case 12: return 1.0f - sa;
-	default: return 1.0f;
-	}
-}
-
-// All four channels of a 3D blend function at once (s and d are RGBA, 0..1).  The
-// destination's 11 behaves as 12, as in the per-channel version's callers.
-void ati_rage128_device::blend_factors(int mode, const float *s, const float *d, float *f)
-{
-	switch (mode)
-	{
-	case 0: f[0] = f[1] = f[2] = f[3] = 0.0f; break;
-	case 2: for (int i = 0; i < 4; i++) f[i] = s[i]; break;
-	case 3: for (int i = 0; i < 4; i++) f[i] = 1.0f - s[i]; break;
-	case 4: case 11: f[0] = f[1] = f[2] = f[3] = s[3]; break;
-	case 5: case 12: f[0] = f[1] = f[2] = f[3] = 1.0f - s[3]; break;
-	case 6: f[0] = f[1] = f[2] = f[3] = d[3]; break;
-	case 7: f[0] = f[1] = f[2] = f[3] = 1.0f - d[3]; break;
-	case 8: for (int i = 0; i < 4; i++) f[i] = d[i]; break;
-	case 9: for (int i = 0; i < 4; i++) f[i] = 1.0f - d[i]; break;
-	case 10: f[0] = f[1] = f[2] = std::min(s[3], 1.0f - d[3]); f[3] = 1.0f; break;
-	default: f[0] = f[1] = f[2] = f[3] = 1.0f; break;
-	}
-}
-
-u32 ati_rage128_device::pack_color(int dtype, float r, float g, float b, float a)
-{
-	const u8 r8 = clamp8(r), g8 = clamp8(g), b8 = clamp8(b), a8 = clamp8(a);
-	switch (dtype)
-	{
-	case 2: case 9: return r8;
-	case 3: return (a8 >= 128 ? 0x8000 : 0) | ((r8 >> 3) << 10) | ((g8 >> 3) << 5) | (b8 >> 3);
-	case 4: return ((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3);
-	case 5: return (u32(r8) << 16) | (u32(g8) << 8) | b8;
-	case 6: return (u32(a8) << 24) | (u32(r8) << 16) | (u32(g8) << 8) | b8;
-	case 7: return (r8 & 0xe0) | ((g8 >> 3) & 0x1c) | (b8 >> 6);
-	case 15: return ((a8 >> 4) << 12) | ((r8 >> 4) << 8) | ((g8 >> 4) << 4) | (b8 >> 4);
-	default: return (u32(a8) << 24) | (u32(r8) << 16) | (u32(g8) << 8) | b8;
-	}
-}
-
-void ati_rage128_device::unpack_color(int dtype, u32 p, float &r, float &g, float &b, float &a)
-{
-	switch (dtype)
-	{
-	case 2: case 9: r = g = b = float(p & 0xff); a = 255; break;
-	case 3: a = BIT(p, 15) ? 255.0f : 0.0f; r = pal5bit(p >> 10); g = pal5bit(p >> 5); b = pal5bit(p); break;
-	case 4: a = 255; r = pal5bit(p >> 11); g = pal6bit(p >> 5); b = pal5bit(p); break;
-	case 5: a = 255; r = (p >> 16) & 0xff; g = (p >> 8) & 0xff; b = p & 0xff; break;
-	case 7: a = 255; r = pal3bit(p >> 5); g = pal3bit(p >> 2); b = pal2bit(p); break;
-	case 15: a = pal4bit(p >> 12); r = pal4bit(p >> 8); g = pal4bit(p >> 4); b = pal4bit(p); break;
-	default: a = (p >> 24) & 0xff; r = (p >> 16) & 0xff; g = (p >> 8) & 0xff; b = p & 0xff; break;
-	}
-}
-
-// One pixel through the 3D pipeline.  lod[n] is texture unit n's level of detail.
-void ati_rage128_device::shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const float *lod, bool polygon)
-{
-	// 3D scissor (also clamped to the 0-4095 coordinate range)
-	if ((x < rs.sc_left) || (y < rs.sc_top) || (x > rs.sc_right) || (y > rs.sc_bottom))
-		return;
-
-	const bool probe = (VERBOSE & LOG_PROBE) && (x == PROBE_X) && (y == PROBE_Y);
-	u32 probe_texel = 0;
-	auto record = [&] (char why, u32 z, u32 zstored, u32 old, u32 res) {
-		if (!probe)
-			return;
-		std::lock_guard<std::mutex> lock(m_probe_lock);
-		m_probe.push_back(probe_event{ why, rs.misc, rs.tex_cntl, rs.tex[0].offset[rs.tex[0].top], p.s0, p.t0, probe_texel, old, res, z, zstored });
-	};
-
-	if (polygon && rs.stipple)
-	{
-		const int sx = (x + rs.stipple_x) & 31, sy = (y + rs.stipple_y) & 31;
-		if (!BIT(rs.stipple_rows[sy], (sx & ~7) | (~sx & 7)))
-			return;
-	}
-
-	if (rs.aux_cntl)
-	{
-		bool any_or = false, or_hit = false;
-		for (int i = 0; i < 3; i++)
-		{
-			if (!BIT(rs.aux_cntl, i * 2))
-				continue;
-			const bool inside = (x >= rs.aux[i][0]) && (x <= rs.aux[i][1]) && (y >= rs.aux[i][2]) && (y <= rs.aux[i][3]);
-			if (BIT(rs.aux_cntl, i * 2 + 1))
-			{
-				if (inside)
-					return;
-			}
-			else
-			{
-				any_or = true;
-				or_hit |= inside;
-			}
-		}
-		if (any_or && !or_hit)
-			return;
-	}
-
-	// depth and stencil buffer
-	u32 zaddr = 0, zval = 0, zword = 0, zstored = 0;
-	bool zpass = true;
-	if (rs.z_test || rs.stencil)
-	{
-		zaddr = (rs.z_base + surface_offset(u32(x) * rs.z_bytes, u32(y), rs.z_pitch, rs.z_tiled)) & m_vram_mask;
-		zval = u32(double(clamp01(p.z)) * double(rs.z_max));
-		zword = (rs.z_bytes == 2) ? get_u16le(&m_vram[zaddr & ~1]) : get_u32le(&m_vram[zaddr & ~3]);
-		zstored = (zword >> rs.z_shift) & rs.z_max;
-		zpass = !rs.z_test || depth_test(rs.z_func, zval, zstored);
-
-		// Without stencil a failed depth test changes nothing, so reject early.  With
-		// stencil the fail operations apply only to pixels that survive alpha test.
-		if (!rs.stencil && !zpass)
-		{
-			record('z', zval, zstored, 0, 0);
-			return;
-		}
-	}
-
-	// colour
-	float r = p.r * (1.0f / 255.0f), g = p.g * (1.0f / 255.0f), b = p.b * (1.0f / 255.0f), a = p.a * (1.0f / 255.0f);
-
-	if (rs.textured)
-	{
-		const float dr = r, dg = g, db = b, da = a;
-		for (int unit = 0; unit < 2; unit++)
-		{
-			const texunit &tu = rs.tex[unit];
-			if (!tu.enabled)
-				continue;
-
-			// the chroma key compares the nearest texel before the alpha override
-			u32 nearest = 0;
-			const bool key = (rs.chroma_key || rs.clr_cmp_fn || rs.alpha_mask) && !unit;
-			u32 texel = sample_texture(tu, rs.palette, tu.sec_st ? p.s1 : p.s0, tu.sec_st ? p.t1 : p.t0, lod[unit], key ? &nearest : nullptr);
-			if (key)
-			{
-				if (rs.alpha_mask && !(nearest >> 24))
-				{
-					record('k', zval, zstored, nearest, 0);
-					return;
-				}
-				if (rs.chroma_key && ((nearest & rs.chroma_msk) == rs.chroma_clr))
-				{
-					record('k', zval, zstored, nearest, 1);
-					return;
-				}
-				if (rs.clr_cmp_fn)
-				{
-					const bool match = (nearest & rs.clr_cmp_msk) == rs.clr_cmp_clr;
-					if ((rs.clr_cmp_fn == 1) || (match == (rs.clr_cmp_fn == 3)))
-						return;
-				}
-			}
-			texel |= rs.tex_amask;
-			if (!unit)
-				probe_texel = texel;
-
-			float tr, tg, tb, ta;
-			unpack_argb(texel, tr, tg, tb, ta);
-			const float ir = unit ? r : dr, ig = unit ? g : dg, ib = unit ? b : db, ia = unit ? a : da;
-			combine(tu.combine, !unit, tr, tg, tb, ta, ir, ig, ib, ia, rs.const_r, rs.const_g, rs.const_b, rs.const_a, r, g, b, a);
-		}
-	}
-
-	if (rs.specular)
-	{
-		r = clamp01(r + p.sr * (1.0f / 255.0f));
-		g = clamp01(g + p.sg * (1.0f / 255.0f));
-		b = clamp01(b + p.sb * (1.0f / 255.0f));
-	}
-
-	// Vertex fog: the factor arrives in the specular alpha (SPEC_F), 1.0 meaning
-	// no fog.  Mac OS 9 computes it on the CPU for every fog mode.
-	// TODO: table fog (MISC_3D_STATE_CNTL_REG bit 14)
-	if (rs.fog)
-	{
-		const float f = clamp01(p.sf * (1.0f / 255.0f));
-		r = r * f + rs.fog_r * (1.0f - f);
-		g = g * f + rs.fog_g * (1.0f - f);
-		b = b * f + rs.fog_b * (1.0f - f);
-	}
-
-	if (rs.alpha_test && !depth_test(rs.alpha_func, u32(a * 255.0f + 0.5f), rs.alpha_ref))
-	{
-		record('a', zval, zstored, 0, u32(a * 255.0f + 0.5f));
-		return;
-	}
-
-	if (rs.stencil)
-	{
-		const u8 value = zword >> 24;
-		const bool spass = depth_test(rs.sten_func, rs.sten_ref & rs.sten_mask, value & rs.sten_mask);
-		const int op = !spass ? rs.sten_fail_op : (zpass ? rs.sten_zpass_op : rs.sten_zfail_op);
-		const u8 result = (stencil_op(op, value, rs.sten_ref) & rs.sten_wmask) | (value & ~rs.sten_wmask);
-		const bool zwrite = spass && zpass && rs.z_write;
-		put_u32le(&m_vram[zaddr & ~3], (u32(result) << 24) | (zwrite ? (zval & 0xff'ffff) : zstored));
-		if (!spass || !zpass)
-			return;
-	}
-
-	if (!rs.dst_bpp)
-		return;
-	const u32 old = (rs.blend || (rs.write_mask != ~0U)) ? read_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, rs.dst_tiled) : 0;
-
-	float or_ = r * 255.0f, og = g * 255.0f, ob = b * 255.0f, oa = a * 255.0f;
-	if (rs.blend)
-	{
-		float dr, dg, db, da;
-		unpack_color(rs.dst_type, old, dr, dg, db, da);
-		const float sv[4] = { r, g, b, a };
-		const float dv[4] = { dr * (1.0f / 255.0f), dg * (1.0f / 255.0f), db * (1.0f / 255.0f), da * (1.0f / 255.0f) };
-		float sf[4], df[4];
-		blend_factors(rs.blend_src, sv, dv, sf);
-		blend_factors(rs.blend_dst, sv, dv, df);
-		float out[4];
-		for (int ch = 0; ch < 4; ch++)
-		{
-			const float s = sv[ch] * sf[ch], d = dv[ch] * df[ch];
-			out[ch] = clamp01(rs.blend_subtract ? (s - d) : (s + d));
-		}
-		or_ = out[0] * 255.0f; og = out[1] * 255.0f; ob = out[2] * 255.0f; oa = out[3] * 255.0f;
-	}
-
-	const u32 res = pack_color(rs.dst_type, or_, og, ob, oa);
-	if (probe)
-		record('w', zval, zstored, read_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, rs.dst_tiled), res);
-	write_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, (res & rs.write_mask) | (old & ~rs.write_mask), rs.dst_tiled);
-
-	if (!rs.stencil && rs.z_write)
-	{
-		if (rs.z_bytes == 2)
-			put_u16le(&m_vram[zaddr & ~1], zval);
-		else if (rs.z_width == 1)
-			put_u32le(&m_vram[zaddr & ~3], (zword & 0xff00'0000) | (zval & 0xff'ffff));
-		else
-			put_u32le(&m_vram[zaddr & ~3], (zword & 0x0000'00ff) | (zval << 8));
-	}
-}
-
-/***************************************************************************
-    PUML PIXEL PIPELINE
-
-    Triangles are shaded by PUML blocks, one per combination of the draw
-    state's modes (see puml_key), compiled on the emulation thread when a
-    state is queued and run by the render threads over each covered run of
-    a row.  The block does what shade_pixel does, in the same order and
-    with the same arithmetic, so the result is identical byte for byte;
-    the texture sampler is called through a helper.  Lines, points, the
-    probe build and states the generator refuses stay on the C++ path.
-
-    Regions: VRAM (masked by m_vram_mask), STATE (the raster_state, constant
-    offsets only), TRI (the triangle's planes) and STIPPLE (the stipple rows).
-***************************************************************************/
-
-namespace {
-
-// Debugging switches, also settable from the build (-DRAGE128_PUML=0 and so on):
-// PUML_ENABLE off draws everything with the C++ path; PUML_VERIFY runs every
-// pixel through both, keeps the C++ result and logs the first mismatches.
-#ifndef RAGE128_PUML
-#define RAGE128_PUML 1
-#endif
-#ifndef RAGE128_PUML_VERIFY
-#define RAGE128_PUML_VERIFY 0
-#endif
-constexpr bool PUML_ENABLE = RAGE128_PUML;
-constexpr bool PUML_VERIFY = RAGE128_PUML_VERIFY;
-
-// With RAGE128_PUML_TEXTURE=1, blocks fetch and filter single-level 16-bit
-// textures in VRAM themselves; otherwise every sample calls sample_texture
-// through a helper.  Off by default: it is exact, but the generated code is
-// still slower than the compiled sampler (51 against 42 ns a pixel, measured
-// single-threaded on arm64 for Unreal-like sky states).
-#ifndef RAGE128_PUML_TEXTURE
-#define RAGE128_PUML_TEXTURE 0
-#endif
-constexpr bool PUML_TEXTURE = RAGE128_PUML_TEXTURE;
-constexpr u32 PUML_VERIFY_LOG_LIMIT = 32;
-
-enum : int { RGN_VRAM = 0, RGN_STATE, RGN_TRI, RGN_STIPPLE };
-
-// plane order, as in draw_triangle
-enum : int { PL_Z, PL_R, PL_G, PL_B, PL_A, PL_SR, PL_SG, PL_SB, PL_SF, PL_Q, PL_S0, PL_T0, PL_S1, PL_T1, PL_COUNT };
-
-// CALL parameter for the texture helper: register numbers ride along
-constexpr u64 tex_param(int unit, bool lod, bool key, int sreg, int treg, int rreg, int out, int nearest)
-{
-	return u64(unit) | (u64(lod) << 1) | (u64(key) << 2) | (u64(sreg) << 8) | (u64(treg) << 13) | (u64(rreg) << 18) | (u64(out) << 23) | (u64(nearest) << 28);
-}
-
-} // anonymous namespace
-
-
-// The modes the generated code depends on.  Everything else (bases, pitches,
-// colours, references, masks, the palette, texture addresses) is read from
-// the state at run time, so states that differ only in data share a block.
-std::string ati_rage128_device::puml_key(const raster_state &rs) const
-{
-	std::string key;
-	auto put = [&key] (u32 v) { key.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
-	put(u32(rs.textured) | (u32(rs.perspective) << 1) | (u32(rs.stipple) << 2) | (u32(rs.z_test) << 3) | (u32(rs.z_write) << 4)
-			| (u32(rs.stencil) << 5) | (u32(rs.z_tiled && tile_pitch_ok(rs.z_pitch)) << 6) | (u32(rs.specular) << 7) | (u32(rs.fog) << 8)
-			| (u32(rs.alpha_test) << 9) | (u32(rs.chroma_key) << 10) | (u32(rs.alpha_mask) << 11) | (u32(rs.blend) << 12)
-			| (u32(rs.blend_subtract) << 13) | (u32(rs.dst_tiled && tile_pitch_ok(rs.dst_pitch)) << 14) | (u32(rs.write_mask != ~0U) << 15));
-	put(u32(rs.aux_cntl & 0x3f) | (u32(rs.z_func & 7) << 8) | (u32(rs.z_width & 3) << 11) | (u32(rs.sten_func & 7) << 13)
-			| (u32(rs.sten_fail_op & 7) << 16) | (u32(rs.sten_zpass_op & 7) << 19) | (u32(rs.sten_zfail_op & 7) << 22) | (u32(rs.alpha_func & 7) << 25)
-			| (u32(rs.clr_cmp_fn & 3) << 28));
-	put(u32(rs.dst_type & 15) | (u32(rs.dst_bpp & 7) << 4) | (u32(rs.blend_src & 15) << 8) | (u32(rs.blend_dst & 15) << 12));
-	if (rs.textured)
-	{
-		for (const texunit &tu : rs.tex)
-		{
-			put(u32(tu.enabled) | (u32(tu.sec_st) << 1) | (u32(tu.need_lod) << 2) | (u32(tu.linear_mag) << 3)
-					| (u32(tu.fmt & 15) << 4) | (u32(tu.s_mode & 3) << 8) | (u32(tu.t_mode & 3) << 10)
-					| (u32((tu.offset[tu.top] >> 30) && tile_pitch_ok(u32(2) << tu.width_l2)) << 12));
-			put(tu.combine);
-		}
-	}
-	return key;
-}
-
-// texture helper: param from tex_param; reads s, t and rho^2, writes the texel and the nearest texel
-void ati_rage128_device::puml_texture(const puml::ctx &c, puml::frame &f, u64 param)
-{
-	ati_rage128_device &dev = *reinterpret_cast<ati_rage128_device *>(c.user);
-	const raster_state &rs = *reinterpret_cast<const raster_state *>(c.base[RGN_STATE]);
-	float lod = 0.0f;
-	if (BIT(param, 1))
-	{
-		const float rho2 = f.fs(BIT(param, 18, 5));
-		lod = ((rho2 > 0.0f) && std::isfinite(rho2)) ? (0.5f * std::log2(rho2)) : 0.0f;
-	}
-	u32 nearest = 0;
-	const u32 texel = dev.sample_texture(rs.tex[BIT(param, 0)], rs.palette, f.fs(BIT(param, 8, 5)), f.fs(BIT(param, 13, 5)), lod, BIT(param, 2) ? &nearest : nullptr);
-	f.i[BIT(param, 23, 5)] = texel;
-	f.i[BIT(param, 28, 5)] = nearest;
-}
-
-// sample_texture() for one 16-bit level read straight from VRAM, as
-// sample_level() does it: texel ends up with the filtered (or point) colour,
-// nearest (if not negative) with the point sample for the colour keys.  The
-// filter is CBILERP, which is rgbaint_t::bilinear_filter on every host.
-void ati_rage128_device::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu, int s, int t, int texel, int nearest, int fzero, int fone)
-{
-	using puml::opnd;
-	using puml::op;
-	using puml::type;
-	using regmark = puml::builder::regmark;
-	const regmark m = g.mark();
-	const int fmt = tu.fmt & 15;
-	const bool linear = tu.linear_mag;
-	const size_t unit_off = offsetof(raster_state, tex) + sizeof(texunit) * unit;
-
-	auto tri_u32 = [&g] (size_t off) { const int r = g.alloc_i(); g.ld(r, RGN_TRI, -1, u32(off), puml::SZ_U32); return r; };
-	const int vbase = tri_u32(offsetof(puml_tri, tex_vbase) + 4 * unit);
-	const int pitch = tri_u32(offsetof(puml_tri, tex_pitch) + 4 * unit);
-	const int wi = tri_u32(offsetof(puml_tri, tex_wi) + 4 * unit);
-	const int hi = tri_u32(offsetof(puml_tri, tex_hi) + 4 * unit);
-	// tiled or not is part of the key (it follows the texture's offset), so it's known here
-	const bool tiled = (tu.offset[tu.top] >> 30) && tile_pitch_ok(u32(2) << tu.width_l2);
-	const int border = g.alloc_i();
-	g.ld(border, RGN_STATE, -1, u32(unit_off + offsetof(texunit, border)), puml::SZ_U32);
-
-	// u = tex_coord(s * w), v = tex_coord(t * h)
-	const int u = g.alloc_f(), v = g.alloc_f();
-	{
-		const regmark m2 = g.mark();
-		const int k = g.alloc_f(), lo = g.alloc_f(), hi_ = g.alloc_f(), mn = g.alloc_f();
-		const int p = g.alloc_p();
-		g.fldi(lo, -16'777'216.0f);
-		g.fldi(hi_, 16'777'216.0f);
-		const size_t sizes[2] = { offsetof(puml_tri, tex_w) + 4 * unit, offsetof(puml_tri, tex_h) + 4 * unit };
-		const int coord[2] = { s, t }, out[2] = { u, v };
-		for (int c = 0; c < 2; c++)
-		{
-			g.fld(k, RGN_TRI, -1, u32(sizes[c]));
-			g.fop(op::FMUL, out[c], coord[c], k);
-			// (v > -2^24) ? std::min(v, 2^24) : -2^24, which also turns NaN into -2^24
-			g.fcmp(puml::C_GT, p, out[c], lo);
-			g.fop(op::FMIN, mn, out[c], hi_);
-			g.fsel(out[c], p, mn, lo);
-		}
-		g.release(m2);
-	}
-
-	// int(std::floor(x)) into i, and as a float into f, for |x| <= 2^24
-	auto floor_ = [&g, fone] (int fdst, int idst, int x) {
-		const regmark m2 = g.mark();
-		const int p = g.alloc_p(), t1 = g.alloc_i(), f1 = g.alloc_f();
-		g.ftoi(idst, x, puml::CV_S32);
-		g.itof(fdst, idst, puml::CV_S32);
-		g.fcmp(puml::C_GT, p, fdst, x);
-		g.alui(op::SUB, t1, idst, 1);
-		g.sel(idst, p, opnd::i(t1), opnd::i(idst));
-		g.fop(op::FSUB, f1, fdst, fone);
-		g.fsel(fdst, p, f1, fdst);
-		g.release(m2);
-	};
-	// tex_wrap(c, n, mode)
-	auto wrap = [&g] (int dst, int c, int n, int mode) {
-		const regmark m2 = g.mark();
-		const int a = g.alloc_i(), b = g.alloc_i();
-		const int p = g.alloc_p();
-		switch (mode & 3)
-		{
-		case 0:     // TEX_WRAP: c & (n - 1)
-			g.alui(op::SUB, a, n, 1);
-			g.alu(op::AND, dst, c, opnd::i(a));
-			break;
-		case 1:     // TEX_MIRROR
-			g.alui(op::SHL, a, n, 1);
-			g.alui(op::SUB, a, a, 1);
-			g.alu(op::AND, b, c, opnd::i(a));
-			g.cmp(puml::C_LT, p, b, opnd::i(n));
-			g.alu(op::SUB, a, a, opnd::i(b));
-			g.sel(dst, p, opnd::i(b), opnd::i(a));
-			break;
-		case 2:     // TEX_CLAMP: std::clamp(c, 0, n - 1)
-			g.alui(op::SUB, a, n, 1);
-			g.alui(op::MAXS, b, c, 0);
-			g.alu(op::MINS, dst, b, opnd::i(a));
-			break;
-		default:    // TEX_BORDER: -1 outside
-		{
-			const int q = g.alloc_p();
-			g.cmp(puml::C_LT, p, c, opnd::imm(0));
-			g.cmp(puml::C_GE, q, c, opnd::i(n));
-			g.pop(op::POR, p, p, q);
-			g.sel(dst, p, opnd::imm(0xffff'ffff), opnd::i(c));
-			break;
-		}
-		}
-		g.release(m2);
-	};
-	// A texel's byte offset splits into a part from its line and a part from its
-	// column, for tiled surfaces too: 16 pitch (y / 16) + 64 (y % 16) plus
-	// 1024 (xb / 64) + xb % 64.  The line part includes the texture's base.
-	auto row_part = [&g, tiled, pitch, vbase] (int dst, int y) {
-		const regmark m2 = g.mark();
-		const int a = g.alloc_i();
-		if (tiled)
-		{
-			g.alui(op::SHR, a, y, 4);
-			g.alu(op::MUL, a, a, opnd::i(pitch));
-			g.alui(op::SHL, a, a, 4);
-			g.alui(op::AND, dst, y, 15);
-			g.alui(op::SHL, dst, dst, 6);
-			g.alu(op::ADD, dst, dst, opnd::i(a));
-		}
-		else
-			g.alu(op::MUL, dst, y, opnd::i(pitch));
-		g.alu(op::ADD, dst, dst, opnd::i(vbase));
-		g.release(m2);
-	};
-	auto col_part = [&g, tiled] (int dst, int x) {
-		g.alui(op::SHL, dst, x, 1);
-		if (tiled)
-		{
-			const regmark m2 = g.mark();
-			const int a = g.alloc_i();
-			g.alui(op::SHR, a, dst, 6);
-			g.alui(op::SHL, a, a, 10);
-			g.alui(op::AND, dst, dst, 63);
-			g.alu(op::OR, dst, dst, opnd::i(a));
-			g.release(m2);
-		}
-	};
-	// one texel: the border colour for a negative coordinate, else read and expanded to ARGB8888
-	auto fetch = [&] (int dst, int x, int y, int row, int col) {
-		const regmark m2 = g.mark();
-		const int a = g.alloc_i(), b = g.alloc_i(), raw = g.alloc_i(), d = g.alloc_i();
-		const int pneg = g.alloc_p();
-		g.alu(op::OR, a, x, opnd::i(y));
-		g.cmp(puml::C_LT, pneg, a, opnd::imm(0));
-		g.alu(op::ADD, b, row, opnd::i(col));
-		g.alui(op::AND, b, b, ~1U);
-		g.ld(raw, RGN_VRAM, b, 0, puml::SZ_U16);
-		// palNbit(raw >> shift) << out, ORed into d
-		auto field = [&] (int shift, int bits, int out) {
-			g.alui(op::SHR, a, raw, shift);
-			g.alui(op::AND, a, a, (1U << bits) - 1);
-			switch (bits)
-			{
-			case 4: g.alui(op::MUL, a, a, 0x11); break;
-			case 5: g.alui(op::SHL, b, a, 3); g.alui(op::SHR, a, a, 2); g.alu(op::OR, a, a, opnd::i(b)); break;
-			case 6: g.alui(op::SHL, b, a, 2); g.alui(op::SHR, a, a, 4); g.alu(op::OR, a, a, opnd::i(b)); break;
-			default: break;
-			}
-			g.alui(op::SHL, a, a, out);
-			g.alu(op::OR, d, d, opnd::i(a));
-		};
-		switch (fmt)
-		{
-		case 3:
-		{
-			const int p = g.alloc_p();
-			g.tst(p, raw, opnd::imm(0x8000));
-			g.sel(d, p, opnd::imm(0xff00'0000), opnd::imm(0));
-			field(10, 5, 16); field(5, 5, 8); field(0, 5, 0);
-			break;
-		}
-		case 4:
-			g.ldi(d, 0xff00'0000);
-			field(11, 5, 16); field(5, 6, 8); field(0, 5, 0);
-			break;
-		default:    // 15
-			g.ldi(d, 0);
-			field(12, 4, 24); field(8, 4, 16); field(4, 4, 8); field(0, 4, 0);
-			break;
-		}
-		g.sel(dst, pneg, opnd::i(border), opnd::i(d));
-		g.release(m2);
-	};
-
-	if (!linear || (nearest >= 0))
-	{
-		const regmark m2 = g.mark();
-		const int fx = g.alloc_f(), fy = g.alloc_f(), ix = g.alloc_i(), iy = g.alloc_i(), c = g.alloc_i();
-		floor_(fx, ix, u);
-		floor_(fy, iy, v);
-		wrap(ix, ix, wi, tu.s_mode);
-		wrap(iy, iy, hi, tu.t_mode);
-		{
-			const regmark m3 = g.mark();
-			const int row = g.alloc_i(), col = g.alloc_i();
-			row_part(row, iy);
-			col_part(col, ix);
-			fetch(c, ix, iy, row, col);
-			g.release(m3);
-		}
-		if (nearest >= 0)
-			g.mov(nearest, c);
-		if (!linear)
-			g.mov(texel, c);
-		g.release(m2);
-	}
-
-	if (linear)
-	{
-		const regmark m2 = g.mark();
-		const int wu = g.alloc_i(), wv = g.alloc_i();
-		const int c00 = g.alloc_i(), c01 = g.alloc_i(), c10 = g.alloc_i(), c11 = g.alloc_i();
-		{
-			// the four texels around (u - 0.5, v - 0.5) and the weights frac8(f) = u8(std::clamp(int(f * 256), 0, 255))
-			const regmark m3 = g.mark();
-			const int xa = g.alloc_i(), xb = g.alloc_i(), ya = g.alloc_i(), yb = g.alloc_i();
-			{
-				const regmark m4 = g.mark();
-				const int fu = g.alloc_f(), fv = g.alloc_f(), x0f = g.alloc_f(), y0f = g.alloc_f(), k = g.alloc_f();
-				const int x0 = g.alloc_i(), y0 = g.alloc_i();
-				g.fldi(k, 0.5f);
-				g.fop(op::FSUB, fu, u, k);
-				g.fop(op::FSUB, fv, v, k);
-				floor_(x0f, x0, fu);
-				floor_(y0f, y0, fv);
-				wrap(xa, x0, wi, tu.s_mode);
-				g.alui(op::ADD, xb, x0, 1);
-				wrap(xb, xb, wi, tu.s_mode);
-				wrap(ya, y0, hi, tu.t_mode);
-				g.alui(op::ADD, yb, y0, 1);
-				wrap(yb, yb, hi, tu.t_mode);
-				g.fldi(k, 256.0f);
-				g.fop(op::FSUB, fu, fu, x0f);
-				g.fop(op::FMUL, fu, fu, k);
-				g.ftoi(wu, fu, puml::CV_S32);
-				g.alui(op::MAXS, wu, wu, 0);
-				g.alui(op::MINS, wu, wu, 255);
-				g.fop(op::FSUB, fv, fv, y0f);
-				g.fop(op::FMUL, fv, fv, k);
-				g.ftoi(wv, fv, puml::CV_S32);
-				g.alui(op::MAXS, wv, wv, 0);
-				g.alui(op::MINS, wv, wv, 255);
-				g.release(m4);
-			}
-			const int ra = g.alloc_i(), rb = g.alloc_i(), ca = g.alloc_i(), cb = g.alloc_i();
-			row_part(ra, ya);
-			row_part(rb, yb);
-			col_part(ca, xa);
-			col_part(cb, xb);
-			fetch(c00, xa, ya, ra, ca);
-			fetch(c01, xb, ya, ra, cb);
-			fetch(c10, xa, yb, rb, ca);
-			fetch(c11, xb, yb, rb, cb);
-			g.release(m3);
-		}
-
-		g.emit(op::CBILERP, type::I32, opnd::i(texel), opnd::i(c00), opnd::i(wu), opnd::i(wv));
-		g.release(m2);
-	}
-	g.release(m);
-}
-
-// Writes the block for a state.  Only fields that puml_key covers may steer
-// the generator; anything else must be loaded from the STATE region.
-bool ati_rage128_device::puml_generate(const raster_state &rs, puml::block &b) const
-{
-	using puml::opnd;
-	using puml::op;
-	puml::builder g(b);
-	using regmark = puml::builder::regmark;
-
-	g.region(RGN_VRAM, "VRAM", m_vram_mask + 1, true);
-	g.region(RGN_STATE, "STATE", sizeof(raster_state), false);
-	g.region(RGN_TRI, "TRI", sizeof(puml_tri), false);
-	g.region(RGN_STIPPLE, "STIPPLE", sizeof(rs.stipple_rows), true);
-#define PUML_SYM(f) g.symbol(RGN_STATE, offsetof(raster_state, f), sizeof(rs.f), #f)
-	PUML_SYM(tex_amask); PUML_SYM(dst_base); PUML_SYM(dst_pitch); PUML_SYM(write_mask); PUML_SYM(aux); PUML_SYM(stipple_x);
-	PUML_SYM(stipple_y); PUML_SYM(z_base); PUML_SYM(z_pitch); PUML_SYM(sten_ref); PUML_SYM(sten_mask); PUML_SYM(sten_wmask);
-	PUML_SYM(const_r); PUML_SYM(const_g); PUML_SYM(const_b); PUML_SYM(const_a); PUML_SYM(fog_r); PUML_SYM(fog_g); PUML_SYM(fog_b);
-	PUML_SYM(alpha_ref); PUML_SYM(clr_cmp_clr); PUML_SYM(clr_cmp_msk); PUML_SYM(chroma_clr); PUML_SYM(chroma_msk);
-#undef PUML_SYM
-	g.symbol(RGN_TRI, offsetof(puml_tri, row), sizeof(puml_tri::row), "row");
-	g.symbol(RGN_TRI, offsetof(puml_tri, dx), sizeof(puml_tri::dx), "dx");
-	g.symbol(RGN_TRI, offsetof(puml_tri, dy), sizeof(puml_tri::dy), "dy");
-	g.symbol(RGN_TRI, offsetof(puml_tri, tex_w), sizeof(puml_tri::tex_w), "tex_w");
-	g.symbol(RGN_TRI, offsetof(puml_tri, tex_h), sizeof(puml_tri::tex_h), "tex_h");
-	const int tex_helper = g.add_helper(&ati_rage128_device::puml_texture, "sample_texture");
-
-	// a predicate that may be known at generation time
-	struct pred { int reg; bool k; };
-	const pred always{ -1, true }, never{ -1, false };
-
-	auto alloc_f = [&g] { return g.alloc_f(); };
-	auto alloc_i = [&g] { return g.alloc_i(); };
-	auto fconst = [&g] (float v) { const int r = g.alloc_f(); g.fldi(r, v); return r; };
-	auto fstate = [&g] (size_t off) { const int r = g.alloc_f(); g.fld(r, RGN_STATE, -1, u32(off)); return r; };
-	auto istate = [&g] (size_t off, puml::msize sz) { const int r = g.alloc_i(); g.ld(r, RGN_STATE, -1, u32(off), sz); return r; };
-	auto ftri = [&g] (size_t off) { const int r = g.alloc_f(); g.fld(r, RGN_TRI, -1, u32(off)); return r; };
-	int fzero = -1, fone = -1;      // loaded in the span prologue
-	auto clamp01 = [&g, &fzero, &fone] (int dst, int src) { g.clamp01(dst, src, fzero, fone); };
-	auto one_minus = [&g, &fone] (int dst, int src) { g.fop(op::FSUB, dst, fone, src); };
-	auto kill_if = [&g] (pred p, int any_i) {
-		if (p.reg >= 0)
-			g.kill(p.reg);
-		else if (p.k)
-		{
-			const regmark m = g.mark();
-			const int t = g.alloc_p();
-			g.cmp(puml::C_EQ, t, any_i, opnd::i(any_i));
-			g.kill(t);
-			g.release(m);
-		}
-	};
-	auto kill_unless = [&g, &kill_if] (pred p, int any_i) {
-		if (p.reg < 0)
-			kill_if(pred{ -1, !p.k }, any_i);
-		else
-		{
-			const regmark m = g.mark();
-			const int t = g.alloc_p();
-			g.pnot(t, p.reg);
-			g.kill(t);
-			g.release(m);
-		}
-	};
-	// depth_test(fn, a, b) with unsigned compares
-	auto dtest = [&g] (int fn, int a, opnd bv) -> pred {
-		static const puml::cond conds[8] = { puml::C_EQ, puml::C_LTU, puml::C_LEU, puml::C_EQ, puml::C_GEU, puml::C_GTU, puml::C_NE, puml::C_EQ };
-		fn &= 7;
-		if (fn == 0)
-			return pred{ -1, false };
-		if (fn == 7)
-			return pred{ -1, true };
-		const int p = g.alloc_p();
-		g.cmp(conds[fn], p, a, bv);
-		return pred{ p, false };
-	};
-	// byte offset of byte xb of line y in a surface, as surface_offset
-	auto surface = [&g] (int dst, int xb, int y, int pitch, bool tiled) {
-		if (tiled)
-			g.tile_address(dst, xb, y, pitch, 6, 4);
-		else
-			g.linear_address(dst, xb, y, pitch);
-	};
-
-	g.comment(util::string_format("Rage 128: %s%s%s%s%s dst type %d", rs.textured ? "textured " : "", rs.z_test ? "Z " : "",
-			rs.stencil ? "stencil " : "", rs.blend ? "blend " : "", rs.fog ? "fog " : "", rs.dst_type));
-
-	// span prologue: the row and anything that depends only on it
-	const int iy = alloc_i();
-	g.input(iy, puml::IN_Y);
-	fzero = fconst(0.0f);
-	fone = fconst(1.0f);
-	int stip_row = -1;
-	if (rs.stipple)
-	{
-		stip_row = alloc_i();
-		const regmark m = g.mark();
-		const int t = istate(offsetof(raster_state, stipple_y), puml::SZ_U32);
-		g.alu(op::ADD, t, iy, opnd::i(t));
-		g.alui(op::AND, t, t, 31);
-		g.alui(op::SHL, t, t, 2);
-		g.ld(stip_row, RGN_STIPPLE, t, 0, puml::SZ_U32);
-		g.release(m);
-	}
-	g.pixel();
-
-	const int ix = alloc_i();
-	g.input(ix, puml::IN_X);
-	const int px = alloc_f();
-	{
-		const regmark m = g.mark();
-		g.itof(px, ix, puml::CV_S32);
-		const int h = fconst(0.5f);
-		g.fop(op::FADD, px, px, h);
-		g.release(m);
-	}
-	// a plane's value at this pixel: row + dx * px
-	auto plane = [&] (int dst, int i) {
-		const regmark m = g.mark();
-		g.fld(dst, RGN_TRI, -1, u32(offsetof(puml_tri, row) + 4 * i));
-		const int d = ftri(offsetof(puml_tri, dx) + 4 * i);
-		g.fop(op::FMUL, d, d, px);
-		g.fop(op::FADD, dst, dst, d);
-		g.release(m);
-	};
-
-	// stipple
-	if (rs.stipple)
-	{
-		g.comment("stipple");
-		const regmark m = g.mark();
-		const int t = istate(offsetof(raster_state, stipple_x), puml::SZ_U32);
-		g.alu(op::ADD, t, ix, opnd::i(t));
-		g.alui(op::AND, t, t, 31);
-		g.alui(op::XOR, t, t, 7);       // (sx & ~7) | (~sx & 7)
-		const int bit = alloc_i();
-		g.alu(op::SHR, bit, stip_row, opnd::i(t));
-		g.alui(op::AND, bit, bit, 1);
-		const int p = g.alloc_p();
-		g.cmp(puml::C_EQ, p, bit, opnd::imm(0));
-		g.kill(p);
-		g.release(m);
-	}
-
-	// auxiliary scissors
-	if (rs.aux_cntl & 0x15)
-	{
-		g.comment("aux scissors");
-		const regmark m = g.mark();
-		const int or_hit = g.alloc_p();
-		bool any_or = false;
-		for (int i = 0; i < 3; i++)
-		{
-			if (!BIT(rs.aux_cntl, i * 2))
-				continue;
-			const regmark m2 = g.mark();
-			const int inside = g.alloc_p(), t = g.alloc_p();
-			const size_t base = offsetof(raster_state, aux) + 16 * i;
-			const int l = istate(base + 0, puml::SZ_U32), r = istate(base + 4, puml::SZ_U32);
-			const int tp = istate(base + 8, puml::SZ_U32), bt = istate(base + 12, puml::SZ_U32);
-			g.cmp(puml::C_GE, inside, ix, opnd::i(l));
-			g.cmp(puml::C_LE, t, ix, opnd::i(r));
-			g.pop(op::PAND, inside, inside, t);
-			g.cmp(puml::C_GE, t, iy, opnd::i(tp));
-			g.pop(op::PAND, inside, inside, t);
-			g.cmp(puml::C_LE, t, iy, opnd::i(bt));
-			g.pop(op::PAND, inside, inside, t);
-			if (BIT(rs.aux_cntl, i * 2 + 1))
-				g.kill(inside);
-			else
-			{
-				g.pop(op::POR, or_hit, any_or ? or_hit : inside, inside);
-				any_or = true;
-			}
-			g.release(m2);
-		}
-		if (any_or)
-		{
-			const int t = g.alloc_p();
-			g.pnot(t, or_hit);
-			g.kill(t);
-		}
-		g.release(m);
-	}
-
-	// depth and stencil buffer
-	int zaddr = -1, zval = -1, zword = -1, zstored = -1;
-	pred zpass = always;
-	if (rs.z_test || rs.stencil)
-	{
-		g.comment("depth");
-		zaddr = alloc_i(); zval = alloc_i(); zword = alloc_i(); zstored = alloc_i();
-		const regmark m = g.mark();
-		const int xb = alloc_i();
-		g.alui(op::SHL, xb, ix, (rs.z_bytes == 2) ? 1 : 2);
-		const int pitch = istate(offsetof(raster_state, z_pitch), puml::SZ_U32);
-		surface(zaddr, xb, iy, pitch, rs.z_tiled && tile_pitch_ok(rs.z_pitch));
-		const int zb = istate(offsetof(raster_state, z_base), puml::SZ_U32);
-		g.alu(op::ADD, zaddr, zb, opnd::i(zaddr));
-
-		// zval = u32(double(clamp01(z)) * double(z_max))
-		const int z = alloc_f();
-		plane(z, PL_Z);
-		clamp01(z, z);
-		const int zd = alloc_f(), zm = alloc_f();
-		g.fcvt(zd, z, puml::type::F64);
-		g.fldi64(zm, double(rs.z_max));
-		g.fop(op::FMUL, zd, zd, zm, puml::type::F64);
-		g.ftoi(zval, zd, puml::CV_U32, puml::type::F64);
-
-		const int a = alloc_i();
-		g.alui(op::AND, a, zaddr, (rs.z_bytes == 2) ? ~1U : ~3U);
-		g.ld(zword, RGN_VRAM, a, 0, (rs.z_bytes == 2) ? puml::SZ_U16 : puml::SZ_U32);
-		g.alui(op::SHR, zstored, zword, rs.z_shift);
-		g.alui(op::AND, zstored, zstored, rs.z_max);
-		g.release(m);
-
-		if (rs.z_test)
-			zpass = dtest(rs.z_func, zval, opnd::i(zstored));      // lives to the end
-		if (!rs.stencil)
-			kill_unless(zpass, ix);
-	}
-
-	// colour
-	g.comment("colour");
-	const int cr = alloc_f(), cg = alloc_f(), cb = alloc_f(), ca = alloc_f();
-	const int col[4] = { cr, cg, cb, ca };
-	{
-		const regmark m = g.mark();
-		const int inv = fconst(1.0f / 255.0f);
-		for (int c = 0; c < 4; c++)
-		{
-			plane(col[c], PL_R + c);
-			g.fop(op::FMUL, col[c], col[c], inv);
-		}
-		g.release(m);
-	}
-
-	if (rs.textured)
-	{
-		const bool persp = rs.perspective;
-		const regmark mt = g.mark();
-		for (int unit = 0; unit < 2; unit++)
-		{
-			const texunit &tu = rs.tex[unit];
-			if (!tu.enabled)
-				continue;
-			g.comment(util::string_format("texture unit %d, combine %08x", unit, tu.combine));
-			const regmark mu = g.mark();
-			const int texel = alloc_i(), nearest = alloc_i();
-			const bool key = !unit && (rs.chroma_key || rs.clr_cmp_fn || rs.alpha_mask);
-			const int sp = tu.sec_st ? PL_S1 : PL_S0, tp = tu.sec_st ? PL_T1 : PL_T0;
-			const bool lod = tu.need_lod;
-			{
-				const regmark m = g.mark();
-				const int iq = alloc_f();
-				if (persp)
-				{
-					// iq = (Q != 0) ? 1 / Q : 0
-					const regmark mq = g.mark();
-					const int q = alloc_f(), r = alloc_f();
-					plane(q, PL_Q);
-					const int p = g.alloc_p();
-					g.fcmp(puml::C_NE, p, q, fzero);
-					g.fop(op::FDIV, r, fone, q);
-					g.fsel(iq, p, r, fzero);
-					g.release(mq);
-				}
-				else
-					g.fldi(iq, 1.0f);
-				const int rho = alloc_f();
-				if (lod)
-				{
-					// rho^2 = max(dudx^2 + dvdx^2, dudy^2 + dvdy^2); unit 0 uses the primary coordinates
-					const int lsp = unit ? sp : PL_S0, ltp = unit ? tp : PL_T0;
-					const regmark m2 = g.mark();
-					const int ls = alloc_f(), lt = alloc_f();
-					plane(ls, lsp);
-					g.fop(op::FMUL, ls, ls, iq);
-					plane(lt, ltp);
-					g.fop(op::FMUL, lt, lt, iq);
-					// d = ((d[pl] - coord * d[Q]) * iq) * size, for dx and dy
-					auto deriv = [&] (int dst, size_t table, int pl, int coord, size_t size) {
-						const regmark m3 = g.mark();
-						g.fld(dst, RGN_TRI, -1, u32(table + 4 * pl));
-						const int dq = ftri(table + 4 * PL_Q);
-						g.fop(op::FMUL, dq, coord, dq);
-						g.fop(op::FSUB, dst, dst, dq);
-						g.fop(op::FMUL, dst, dst, iq);
-						g.fld(dq, RGN_TRI, -1, u32(size));
-						g.fop(op::FMUL, dst, dst, dq);
-						g.release(m3);
-					};
-					const size_t w = offsetof(puml_tri, tex_w) + 4 * unit, h = offsetof(puml_tri, tex_h) + 4 * unit;
-					const int sum = alloc_f(), u = alloc_f(), v = alloc_f();
-					deriv(u, offsetof(puml_tri, dx), lsp, ls, w);
-					deriv(v, offsetof(puml_tri, dx), ltp, lt, h);
-					g.fop(op::FMUL, u, u, u);
-					g.fop(op::FMUL, v, v, v);
-					g.fop(op::FADD, sum, u, v);
-					deriv(u, offsetof(puml_tri, dy), lsp, ls, w);
-					deriv(v, offsetof(puml_tri, dy), ltp, lt, h);
-					g.fop(op::FMUL, u, u, u);
-					g.fop(op::FMUL, v, v, v);
-					g.fop(op::FADD, u, u, v);
-					g.fop(op::FMAX, rho, sum, u);     // std::max(dx term, dy term)
-					g.release(m2);
-				}
-				const int s = alloc_f(), t = alloc_f();
-				plane(s, sp);
-				g.fop(op::FMUL, s, s, iq);
-				plane(t, tp);
-				g.fop(op::FMUL, t, t, iq);
-				puml::call_info regs;
-				regs.read_i = 0;
-				regs.read_f = (1U << s) | (1U << t) | (lod ? (1U << rho) : 0);
-				regs.write_i = (1U << texel) | (1U << nearest);
-				regs.write_f = 0;
-
-				// One level, read straight from VRAM, as sample_level() does for 16-bit
-				// textures there; other textures, or this one outside VRAM, use the helper.
-				const int fmt = tu.fmt & 15;
-				const bool inline_fetch = PUML_TEXTURE && !lod && ((fmt == 3) || (fmt == 4) || (fmt == 15));
-				if (inline_fetch)
-				{
-					const regmark mf = g.mark();
-					const int pd = g.alloc_p(), df = alloc_i();
-					g.ld(df, RGN_TRI, -1, u32(offsetof(puml_tri, tex_direct) + 4 * unit), puml::SZ_U32);
-					g.cmp(puml::C_NE, pd, df, opnd::imm(0));
-					g.if_(pd);
-					g.comment(util::string_format("unit %d: fetch and %s inline", unit, tu.linear_mag ? "filter" : "point sample"));
-					puml_fetch_texture(g, unit, tu, s, t, texel, key ? nearest : -1, fzero, fone);
-					g.else_();
-					g.call(tex_helper, tex_param(unit, lod, key, s, t, rho, texel, nearest), regs);
-					g.endif();
-					g.release(mf);
-				}
-				else
-					g.call(tex_helper, tex_param(unit, lod, key, s, t, rho, texel, nearest), regs);
-				g.release(m);
-			}
-			const int tr = alloc_f(), tg = alloc_f(), tb = alloc_f(), ta = alloc_f();
-			{
-				if (key)
-				{
-					g.comment("colour keys");
-					const regmark mk = g.mark();
-					const int k = alloc_i(), p = g.alloc_p();
-					if (rs.alpha_mask)
-					{
-						g.alui(op::SHR, k, nearest, 24);
-						g.cmp(puml::C_EQ, p, k, opnd::imm(0));
-						g.kill(p);
-					}
-					if (rs.chroma_key)
-					{
-						const regmark m2 = g.mark();
-						const int msk = istate(offsetof(raster_state, chroma_msk), puml::SZ_U32), clr = istate(offsetof(raster_state, chroma_clr), puml::SZ_U32);
-						g.alu(op::AND, k, nearest, opnd::i(msk));
-						g.cmp(puml::C_EQ, p, k, opnd::i(clr));
-						g.kill(p);
-						g.release(m2);
-					}
-					if (rs.clr_cmp_fn == 1)
-						kill_if(always, ix);
-					else if (rs.clr_cmp_fn)
-					{
-						const regmark m2 = g.mark();
-						const int msk = istate(offsetof(raster_state, clr_cmp_msk), puml::SZ_U32), clr = istate(offsetof(raster_state, clr_cmp_clr), puml::SZ_U32);
-						g.alu(op::AND, k, nearest, opnd::i(msk));
-						g.cmp((rs.clr_cmp_fn == 3) ? puml::C_EQ : puml::C_NE, p, k, opnd::i(clr));
-						g.kill(p);
-						g.release(m2);
-					}
-					g.release(mk);
-				}
-
-				// texel |= tex_amask, then unpack_argb
-				const regmark m2 = g.mark();
-				const int am = istate(offsetof(raster_state, tex_amask), puml::SZ_U32);
-				g.alu(op::OR, texel, texel, opnd::i(am));
-				const int k = alloc_i(), inv = fconst(1.0f / 255.0f);
-				const int dsts[4] = { ta, tr, tg, tb };
-				for (int c = 0; c < 4; c++)
-				{
-					g.alui(op::SHR, k, texel, 24 - 8 * c);
-					if (c)
-						g.alui(op::AND, k, k, 0xff);
-					g.itof(dsts[c], k, puml::CV_U32);
-					g.fop(op::FMUL, dsts[c], dsts[c], inv);
-				}
-				g.release(m2);
-			}
-
-			// combine(tu.combine, !unit, ...), with i = the current colour
-			const u32 cntl = tu.combine;
-			const bool first = !unit;
-			const int comb = cntl & 0xf, cfac = BIT(cntl, 4, 4), ifac = BIT(cntl, 10, 4);
-			const int acomb = BIT(cntl, 14, 4), afac = BIT(cntl, 18, 4), iafac = BIT(cntl, 25, 3);
-			const int texc[3] = { tr, tg, tb };
-			const size_t constoff[4] = { offsetof(raster_state, const_r), offsetof(raster_state, const_g), offsetof(raster_state, const_b), offsetof(raster_state, const_a) };
-
-			const regmark mc = g.mark();
-			int blend_a = ca;
-			if (comb == 9)
-				blend_a = ta;
-			else if (comb == 10)
-				blend_a = fstate(constoff[3]);
-
-			// op(mode, f, x, blend_a, tex_a, c), writing dst last so that it may alias an input
-			auto combine_op = [&] (int dst, int mode, int f, int x, int c) {
-				const regmark m = g.mark();
-				switch (mode)
-				{
-				case 1: g.fmov(dst, f); break;
-				case 3: g.fop(op::FMUL, dst, f, x); break;
-				case 4: case 5:
-				{
-					const int t = alloc_f(), k = fconst((mode == 4) ? 2.0f : 4.0f);
-					g.fop(op::FMUL, t, k, f);
-					g.fop(op::FMUL, t, t, x);
-					clamp01(dst, t);
-					break;
-				}
-				case 6:
-				{
-					const int t = alloc_f();
-					g.fop(op::FADD, t, f, x);
-					clamp01(dst, t);
-					break;
-				}
-				case 7: case 14:
-				{
-					const int t = alloc_f(), k = fconst(0.5f);
-					g.fop(op::FADD, t, f, x);
-					g.fop(op::FSUB, t, t, k);
-					if (mode == 14)
-					{
-						g.fldi(k, 2.0f);
-						g.fop(op::FMUL, t, k, t);
-					}
-					clamp01(dst, t);
-					break;
-				}
-				case 8: case 9: case 10: case 12: case 15:
-				{
-					const int w = (mode == 15) ? c : blend_a;
-					const int t = alloc_f(), u = alloc_f();
-					g.fop(op::FMUL, t, f, w);
-					one_minus(u, w);
-					g.fop(op::FMUL, u, x, u);
-					g.fop(op::FADD, dst, t, u);
-					break;
-				}
-				case 11: case 13:
-				{
-					const int t = alloc_f(), u = alloc_f();
-					one_minus(u, ta);
-					if (mode == 11)
-					{
-						g.fop(op::FMUL, u, x, u);
-						g.fop(op::FADD, t, f, u);
-					}
-					else
-					{
-						g.fop(op::FMUL, u, f, u);
-						g.fop(op::FADD, t, u, x);
-					}
-					clamp01(dst, t);
-					break;
-				}
-				default:        // 0, 2
-					g.fmov(dst, x);
-					break;
-				}
-				g.release(m);
-			};
-
-			const bool needs_c = (cfac == 0) || (cfac == 1) || (ifac == 2) || (comb == 15);
-			for (int ch = 0; ch < 3; ch++)
-			{
-				const regmark m = g.mark();
-				const int c = needs_c ? fstate(constoff[ch]) : -1;
-				int f;
-				switch (cfac)
-				{
-				case 0: f = c; break;
-				case 1: f = alloc_f(); one_minus(f, c); break;
-				case 5: f = alloc_f(); one_minus(f, texc[ch]); break;
-				case 6: f = ta; break;
-				case 7: f = alloc_f(); one_minus(f, ta); break;
-				case 8: f = col[ch]; break;
-				default: f = texc[ch]; break;
-				}
-				int x;
-				switch (ifac)
-				{
-				case 2: x = c; break;
-				case 3: x = fstate(constoff[3]); break;
-				case 5: case 9: x = ca; break;
-				default: x = col[ch]; break;
-				}
-				// the result replaces this channel of the colour; alpha is done last
-				if (comb == 0)
-				{
-					if (BIT(cntl, 8))
-					{
-						g.fop(op::FSUB, col[ch], f, x);
-						g.fop(op::FMAX, col[ch], col[ch], fzero);     // std::max(f - x, 0.0f)
-					}
-					else
-						g.fmov(col[ch], texc[ch]);
-				}
-				else
-					combine_op(col[ch], comb, f, x, c);
-				g.release(m);
-			}
-			{
-				const regmark m = g.mark();
-				const int c = fstate(constoff[3]);
-				int fa = ta;
-				if (afac == 7)
-				{
-					fa = alloc_f();
-					one_minus(fa, ta);
-				}
-				const int xa = (iafac == 1) ? c : ca;
-				if (acomb == 0)
-					g.fmov(ca, first ? ta : ca);
-				else
-					combine_op(ca, acomb, fa, xa, c);
-				g.release(m);
-			}
-			g.release(mc);
-			g.release(mu);
-		}
-		g.release(mt);
-	}
-
-	if (rs.specular)
-	{
-		g.comment("specular");
-		const regmark m = g.mark();
-		const int inv = fconst(1.0f / 255.0f), s = alloc_f();
-		for (int c = 0; c < 3; c++)
-		{
-			plane(s, PL_SR + c);
-			g.fop(op::FMUL, s, s, inv);
-			g.fop(op::FADD, s, col[c], s);
-			clamp01(col[c], s);
-		}
-		g.release(m);
-	}
-
-	if (rs.fog)
-	{
-		g.comment("fog");
-		const regmark m = g.mark();
-		const int inv = fconst(1.0f / 255.0f), f = alloc_f(), omf = alloc_f(), t = alloc_f(), u = alloc_f();
-		plane(f, PL_SF);
-		g.fop(op::FMUL, f, f, inv);
-		clamp01(f, f);
-		one_minus(omf, f);
-		const size_t fogoff[3] = { offsetof(raster_state, fog_r), offsetof(raster_state, fog_g), offsetof(raster_state, fog_b) };
-		for (int c = 0; c < 3; c++)
-		{
-			g.fop(op::FMUL, t, col[c], f);
-			g.fld(u, RGN_STATE, -1, u32(fogoff[c]));
-			g.fop(op::FMUL, u, u, omf);
-			g.fop(op::FADD, col[c], t, u);
-		}
-		g.release(m);
-	}
-
-	if (rs.alpha_test)
-	{
-		g.comment("alpha test");
-		const regmark m = g.mark();
-		const int t = alloc_f(), k = fconst(255.0f), h = fconst(0.5f), v = alloc_i();
-		g.fop(op::FMUL, t, ca, k);
-		g.fop(op::FADD, t, t, h);
-		g.ftoi(v, t, puml::CV_U32);
-		const int ref = istate(offsetof(raster_state, alpha_ref), puml::SZ_U32);
-		kill_unless(dtest(rs.alpha_func, v, opnd::i(ref)), ix);
-		g.release(m);
-	}
-
-	g.order();
-
-	if (rs.stencil)
-	{
-		g.comment("stencil");
-		const regmark m = g.mark();
-		const int value = alloc_i();
-		g.alui(op::SHR, value, zword, 24);
-		const int ref = istate(offsetof(raster_state, sten_ref), puml::SZ_U8);
-		const int msk = istate(offsetof(raster_state, sten_mask), puml::SZ_U8);
-		const int a = alloc_i(), bb = alloc_i();
-		g.alu(op::AND, a, ref, opnd::i(msk));
-		g.alu(op::AND, bb, value, opnd::i(msk));
-		const pred spass = dtest(rs.sten_func, a, opnd::i(bb));
-
-		// stencil_op for each of the three operations
-		auto sop = [&] (int dst, int opn) {
-			const regmark m2 = g.mark();
-			switch (opn & 7)
-			{
-			case 1: g.ldi(dst, 0); break;
-			case 2: g.mov(dst, ref); break;
-			case 3: g.alui(op::ADD, dst, value, 1); g.alui(op::MINU, dst, dst, 0xff); break;
-			case 4: g.alui(op::MAXU, dst, value, 1); g.alui(op::SUB, dst, dst, 1); break;
-			case 5: g.alui(op::XOR, dst, value, 0xff); break;
-			default: g.mov(dst, value); break;
-			}
-			g.release(m2);
-		};
-		const int rfail = alloc_i(), rpass = alloc_i(), rzfail = alloc_i(), res = alloc_i();
-		sop(rfail, rs.sten_fail_op);
-		sop(rpass, rs.sten_zpass_op);
-		sop(rzfail, rs.sten_zfail_op);
-		if (zpass.reg >= 0)
-			g.sel(res, zpass.reg, opnd::i(rpass), opnd::i(rzfail));
-		else
-			g.mov(res, zpass.k ? rpass : rzfail);
-		if (spass.reg >= 0)
-			g.sel(res, spass.reg, opnd::i(res), opnd::i(rfail));
-		else if (!spass.k)
-			g.mov(res, rfail);
-
-		// (result & wmask) | (value & ~wmask)
-		const int wm = istate(offsetof(raster_state, sten_wmask), puml::SZ_U8);
-		g.alu(op::AND, res, res, opnd::i(wm));
-		g.alui(op::XOR, wm, wm, 0xff);
-		g.alu(op::AND, a, value, opnd::i(wm));
-		g.alu(op::OR, res, res, opnd::i(a));
-
-		// zwrite = spass && zpass && z_write
-		pred both = never;
-		const int pb = g.alloc_p();
-		if (spass.reg >= 0 && zpass.reg >= 0)
-		{
-			g.pop(op::PAND, pb, spass.reg, zpass.reg);
-			both = pred{ pb, false };
-		}
-		else if (spass.reg >= 0)
-			both = zpass.k ? spass : never;
-		else if (zpass.reg >= 0)
-			both = spass.k ? zpass : never;
-		else
-			both = pred{ -1, spass.k && zpass.k };
-
-		const int low = alloc_i();
-		if (rs.z_write && (both.reg >= 0))
-		{
-			g.alui(op::AND, a, zval, 0xff'ffff);
-			g.sel(low, both.reg, opnd::i(a), opnd::i(zstored));
-		}
-		else if (rs.z_write && both.k)
-			g.alui(op::AND, low, zval, 0xff'ffff);
-		else
-			g.mov(low, zstored);
-		g.alui(op::SHL, res, res, 24);
-		g.alu(op::OR, res, res, opnd::i(low));
-		g.alui(op::AND, a, zaddr, ~3U);
-		g.st(RGN_VRAM, a, 0, res, puml::SZ_U32);
-		kill_unless(both, ix);
-		g.release(m);
-	}
-
-	if (rs.dst_bpp)
-	{
-		g.comment("destination");
-		const int bpp = rs.dst_bpp;
-		const bool partial = rs.write_mask != ~0U;
-		const bool tiled = rs.dst_tiled && tile_pitch_ok(rs.dst_pitch);
-		const regmark m = g.mark();
-
-		// byte addresses: one, or three for 24-bit pixels, which can straddle a tile column
-		int caddr[3] = { -1, -1, -1 };
-		for (int k = 0; k < ((bpp == 3) ? 3 : 1); k++)
-			caddr[k] = alloc_i();
-		{
-			const regmark m2 = g.mark();
-			const int pitch = istate(offsetof(raster_state, dst_pitch), puml::SZ_U32);
-			const int base = istate(offsetof(raster_state, dst_base), puml::SZ_U32);
-			const int xb = alloc_i(), xk = alloc_i();
-			if (bpp == 3)
-				g.alui(op::MUL, xb, ix, 3);
-			else
-				g.alui(op::SHL, xb, ix, (bpp == 4) ? 2 : (bpp == 2) ? 1 : 0);
-			for (int k = 0; k < ((bpp == 3) ? 3 : 1); k++)
-			{
-				if (k)
-					g.alui(op::ADD, xk, xb, k);
-				surface(caddr[k], k ? xk : xb, iy, pitch, tiled);
-				g.alu(op::ADD, caddr[k], base, opnd::i(caddr[k]));
-			}
-			g.release(m2);
-		}
-		auto aligned = [&g, &alloc_i] (int a, int bytes) {
-			const int r = alloc_i();
-			g.alui(op::AND, r, a, (bytes == 2) ? ~1U : ~3U);
-			return r;
-		};
-
-		int old = -1;
-		if (rs.blend || partial)
-		{
-			old = alloc_i();
-			switch (bpp)
-			{
-			case 1: g.ld(old, RGN_VRAM, caddr[0], 0, puml::SZ_U8); break;
-			case 2: g.ld(old, RGN_VRAM, aligned(caddr[0], 2), 0, puml::SZ_U16); break;
-			case 3:
-			{
-				const regmark m2 = g.mark();
-				const int t = alloc_i();
-				g.ld(old, RGN_VRAM, caddr[0], 0, puml::SZ_U8);
-				for (int k = 1; k < 3; k++)
-				{
-					g.ld(t, RGN_VRAM, caddr[k], 0, puml::SZ_U8);
-					g.alui(op::SHL, t, t, 8 * k);
-					g.alu(op::OR, old, old, opnd::i(t));
-				}
-				g.release(m2);
-				break;
-			}
-			default: g.ld(old, RGN_VRAM, aligned(caddr[0], 4), 0, puml::SZ_U32); break;
-			}
-		}
-
-		// output colour, 0..255
-		const int o[4] = { alloc_f(), alloc_f(), alloc_f(), alloc_f() };
-		{
-			const regmark m2 = g.mark();
-			const int k255 = fconst(255.0f);
-			if (rs.blend)
-			{
-				g.comment("blend");
-				// unpack_color: dv = channel (0..255) / 255
-				const int d[4] = { alloc_f(), alloc_f(), alloc_f(), alloc_f() };
-				const int t = alloc_i();
-				auto expand = [&] (int dst, int shift, int bits) {
-					const regmark m3 = g.mark();
-					g.alui(op::SHR, t, old, shift);
-					g.alui(op::AND, t, t, (1U << bits) - 1);
-					const int u = alloc_i();
-					switch (bits)
-					{
-					case 2: g.alui(op::MUL, t, t, 0x55); break;
-					case 3:
-					{
-						const int w = alloc_i();
-						g.alui(op::SHL, u, t, 5);
-						g.alui(op::SHL, w, t, 2);
-						g.alu(op::OR, u, u, opnd::i(w));
-						g.alui(op::SHR, w, t, 1);
-						g.alu(op::OR, t, u, opnd::i(w));
-						break;
-					}
-					case 4: g.alui(op::MUL, t, t, 0x11); break;
-					case 5: g.alui(op::SHL, u, t, 3); g.alui(op::SHR, t, t, 2); g.alu(op::OR, t, u, opnd::i(t)); break;
-					case 6: g.alui(op::SHL, u, t, 2); g.alui(op::SHR, t, t, 4); g.alu(op::OR, t, u, opnd::i(t)); break;
-					default: break;     // 8 bits
-					}
-					g.itof(d[dst], t, puml::CV_U32);
-					g.release(m3);
-				};
-				auto opaque = [&] (int dst) { g.fmov(d[dst], k255); };
-				switch (rs.dst_type & 15)
-				{
-				case 2: case 9: expand(0, 0, 8); g.fmov(d[1], d[0]); g.fmov(d[2], d[0]); opaque(3); break;
-				case 3:
-				{
-					const regmark m3 = g.mark();
-					const int p = g.alloc_p(), zero = fconst(0.0f);
-					g.tst(p, old, opnd::imm(0x8000));
-					g.fsel(d[3], p, k255, zero);
-					g.release(m3);
-					expand(0, 10, 5); expand(1, 5, 5); expand(2, 0, 5);
-					break;
-				}
-				case 4: opaque(3); expand(0, 11, 5); expand(1, 5, 6); expand(2, 0, 5); break;
-				case 5: opaque(3); expand(0, 16, 8); expand(1, 8, 8); expand(2, 0, 8); break;
-				case 7: opaque(3); expand(0, 5, 3); expand(1, 2, 3); expand(2, 0, 2); break;
-				case 15: expand(3, 12, 4); expand(0, 8, 4); expand(1, 4, 4); expand(2, 0, 4); break;
-				default: expand(3, 24, 8); expand(0, 16, 8); expand(1, 8, 8); expand(2, 0, 8); break;
-				}
-				{
-					const int inv = fconst(1.0f / 255.0f);
-					for (int c = 0; c < 4; c++)
-						g.fop(op::FMUL, d[c], d[c], inv);
-				}
-
-				// blend_factors for source and destination, channel by channel
-				auto factor = [&] (int dst, int mode, int ch) {
-					switch (mode)
-					{
-					case 0: g.fldi(dst, 0.0f); break;
-					case 2: g.fmov(dst, col[ch]); break;
-					case 3: one_minus(dst, col[ch]); break;
-					case 4: case 11: g.fmov(dst, ca); break;
-					case 5: case 12: one_minus(dst, ca); break;
-					case 6: g.fmov(dst, d[3]); break;
-					case 7: one_minus(dst, d[3]); break;
-					case 8: g.fmov(dst, d[ch]); break;
-					case 9: one_minus(dst, d[ch]); break;
-					case 10:
-						if (ch == 3)
-							g.fldi(dst, 1.0f);
-						else
-						{
-							const regmark m3 = g.mark();
-							const int t2 = alloc_f();
-							one_minus(t2, d[3]);
-							g.fop(op::FMIN, dst, ca, t2);     // std::min(s[3], 1 - d[3])
-							g.release(m3);
-						}
-						break;
-					default: g.fldi(dst, 1.0f); break;
-					}
-				};
-				const int sf = alloc_f(), df = alloc_f();
-				for (int c = 0; c < 4; c++)
-				{
-					factor(sf, rs.blend_src & 15, c);
-					factor(df, rs.blend_dst & 15, c);
-					g.fop(op::FMUL, sf, col[c], sf);
-					g.fop(op::FMUL, df, d[c], df);
-					g.fop(rs.blend_subtract ? op::FSUB : op::FADD, sf, sf, df);
-					clamp01(sf, sf);
-					g.fop(op::FMUL, o[c], sf, k255);
-				}
-			}
-			else
-			{
-				for (int c = 0; c < 4; c++)
-					g.fop(op::FMUL, o[c], col[c], k255);
-			}
-			g.release(m2);
-		}
-
-		// pack_color: clamp8 the channels it needs, then pack
-		g.comment("pack");
-		const int dtype = rs.dst_type & 15;
-		const bool need_a = (dtype == 3) || (dtype == 6) || (dtype == 15) || ((dtype != 2) && (dtype != 9) && (dtype != 4) && (dtype != 5) && (dtype != 7));
-		int c8[4] = { -1, -1, -1, -1 };
-		{
-			for (int c = 0; c < 4; c++)
-			{
-				if ((c == 3) && !need_a)
-					continue;
-				if ((c > 0) && (c < 3) && ((dtype == 2) || (dtype == 9)))
-					continue;
-				c8[c] = alloc_i();
-			}
-			const regmark m2 = g.mark();
-			const int zero = fconst(0.0f), k255 = fconst(255.0f), h = fconst(0.5f), t = alloc_f();
-			const int p = g.alloc_p();
-			for (int c = 0; c < 4; c++)
-			{
-				if (c8[c] < 0)
-					continue;
-				// u8(std::clamp(v, 0.0f, 255.0f) + 0.5f)
-				g.fcmp(puml::C_GT, p, o[c], k255);
-				g.fsel(t, p, k255, o[c]);
-				g.fcmp(puml::C_LT, p, o[c], zero);
-				g.fsel(t, p, zero, t);
-				g.fop(op::FADD, t, t, h);
-				g.ftoi(c8[c], t, puml::CV_U32);
-				g.alui(op::AND, c8[c], c8[c], 0xff);
-			}
-			g.release(m2);
-		}
-		const int res = alloc_i(), t = alloc_i();
-		auto field = [&] (int c, int shr, int shl, u32 mask = ~0U) {
-			g.alui(op::SHR, t, c8[c], shr);
-			if (mask != ~0U)
-				g.alui(op::AND, t, t, mask);
-			g.alui(op::SHL, t, t, shl);
-			g.alu(op::OR, res, res, opnd::i(t));
-		};
-		g.ldi(res, 0);
-		switch (dtype)
-		{
-		case 2: case 9: g.mov(res, c8[0]); break;
-		case 3:
-		{
-			const int p = g.alloc_p();
-			g.cmp(puml::C_GEU, p, c8[3], opnd::imm(128));
-			g.sel(res, p, opnd::imm(0x8000), opnd::imm(0));
-			field(0, 3, 10); field(1, 3, 5); field(2, 3, 0);
-			break;
-		}
-		case 4: field(0, 3, 11); field(1, 2, 5); field(2, 3, 0); break;
-		case 5: field(0, 0, 16); field(1, 0, 8); field(2, 0, 0); break;
-		case 7:
-			g.alui(op::AND, res, c8[0], 0xe0);
-			field(1, 3, 0, 0x1c);
-			field(2, 6, 0);
-			break;
-		case 15: field(3, 4, 12); field(0, 4, 8); field(1, 4, 4); field(2, 4, 0); break;
-		default: field(3, 0, 24); field(0, 0, 16); field(1, 0, 8); field(2, 0, 0); break;
-		}
-
-		if (partial)
-		{
-			const int wm = istate(offsetof(raster_state, write_mask), puml::SZ_U32);
-			g.alu(op::AND, res, res, opnd::i(wm));
-			g.alui(op::XOR, wm, wm, ~0U);
-			g.alu(op::AND, t, old, opnd::i(wm));
-			g.alu(op::OR, res, res, opnd::i(t));
-		}
-
-		switch (bpp)
-		{
-		case 1: g.st(RGN_VRAM, caddr[0], 0, res, puml::SZ_U8); break;
-		case 2: g.st(RGN_VRAM, aligned(caddr[0], 2), 0, res, puml::SZ_U16); break;
-		case 3:
-			g.st(RGN_VRAM, caddr[0], 0, res, puml::SZ_U8);
-			for (int k = 1; k < 3; k++)
-			{
-				g.alui(op::SHR, t, res, 8 * k);
-				g.st(RGN_VRAM, caddr[k], 0, t, puml::SZ_U8);
-			}
-			break;
-		default: g.st(RGN_VRAM, aligned(caddr[0], 4), 0, res, puml::SZ_U32); break;
-		}
-		g.release(m);
-
-		// depth write without stencil
-		if (!rs.stencil && rs.z_write)
-		{
-			g.comment("depth write");
-			const regmark m2 = g.mark();
-			const int a = alloc_i(), v = alloc_i(), u = alloc_i();
-			if (rs.z_bytes == 2)
-			{
-				g.alui(op::AND, a, zaddr, ~1U);
-				g.st(RGN_VRAM, a, 0, zval, puml::SZ_U16);
-			}
-			else
-			{
-				g.alui(op::AND, a, zaddr, ~3U);
-				if (rs.z_width == 1)
-				{
-					g.alui(op::AND, v, zword, 0xff00'0000);
-					g.alui(op::AND, u, zval, 0xff'ffff);
-				}
-				else
-				{
-					g.alui(op::AND, v, zword, 0xff);
-					g.alui(op::SHL, u, zval, 8);
-				}
-				g.alu(op::OR, v, v, opnd::i(u));
-				g.st(RGN_VRAM, a, 0, v, puml::SZ_U32);
-			}
-			g.release(m2);
-		}
-	}
-
-	if (g.overflow())
-	{
-		const puml::builder::regmark peak = g.peak();
-		m_puml->log(util::string_format("PUML: block %s needs more registers than PUML has (I%d F%d P%d), drawing with C++\n", b.name, peak.i, peak.f, peak.p));
-		return false;
-	}
-	return true;
-}
-
-// The compiled block for a state, compiling it if need be; nullptr draws with
-// the C++ path.  Called on the emulation thread only.
-const puml::compiled *ati_rage128_device::puml_block(const raster_state &rs)
-{
-	if (!PUML_ENABLE || !m_puml || (VERBOSE & LOG_PROBE))
-		return nullptr;
-
-	const std::string key = puml_key(rs);
-	if (const puml::compiled *code = m_puml->find(key))
-		return code;
-	if (m_puml_refused.count(key))
-		return nullptr;
-
-	// a full cache is flushed once nothing that might use it is queued or rendering
-	if (m_puml->full())
-	{
-		wait_for_render();
-		m_puml->flush();
-		m_puml_refused.clear();
-		LOG("PUML: block cache flushed\n");
-	}
-
-	puml::block b;
-	b.name = util::string_format("rage128_%u", u32(m_puml->statistics().compiled + m_puml->statistics().refused));
-	const puml::compiled *code = puml_generate(rs, b) ? m_puml->add(key, std::move(b)) : nullptr;
-	if (!code)
-		m_puml_refused.insert(key);
-	return code;
-}
-
-// Runs one pixel through the block and through the C++ path, keeps the C++
-// result and records any difference in the bytes either may write.
-void ati_rage128_device::puml_verify_pixel(const puml::compiled &code, puml::ctx &pc, puml::frame &pf, const raster_state &rs,
-		int x, int y, const std::function<void ()> &cpp)
-{
-	// what the pixel may write: its colour bytes and the depth/stencil word
-	u32 addr[8];
-	int count = 0;
-	if (rs.dst_bpp)
-	{
-		const u32 xb = u32(x) * rs.dst_bpp;
-		for (int k = 0; k < rs.dst_bpp; k++)
-			addr[count++] = (rs.dst_base + surface_offset(xb + k, u32(y), rs.dst_pitch, rs.dst_tiled)) & m_vram_mask;
-	}
-	if (rs.z_test || rs.stencil)
-	{
-		const u32 z = ((rs.z_base + surface_offset(u32(x) * rs.z_bytes, u32(y), rs.z_pitch, rs.z_tiled)) & m_vram_mask) & ~3U;
-		for (int k = 0; k < 4; k++)
-			addr[count++] = (z + k) & m_vram_mask;
-	}
-	u8 before[8], jit[8], ref[8];
-	for (int n = 0; n < count; n++)
-		before[n] = m_vram[addr[n]];
-
-	pc.x0 = x;
-	pc.x1 = x + 1;
-	code.run(pc, pf);
-	// (the colour and depth bytes may overlap, so read everything before restoring)
-	for (int n = 0; n < count; n++)
-		jit[n] = m_vram[addr[n]];
-	for (int n = count - 1; n >= 0; n--)
-		m_vram[addr[n]] = before[n];
-	cpp();
-	for (int n = 0; n < count; n++)
-		ref[n] = m_vram[addr[n]];
-
-	if (std::memcmp(jit, ref, count))
-	{
-		const u32 seen = m_puml_mismatches.fetch_add(1, std::memory_order_relaxed);
-		if (seen < PUML_VERIFY_LOG_LIMIT)
-		{
-			std::string text = util::string_format("PUML verify: %s mismatch at %d,%d:", code.backend_name, x, y);
-			for (int n = 0; n < count; n++)
-				text += util::string_format(" %06x:%02x/%02x", addr[n], jit[n], ref[n]);
-			std::lock_guard<std::mutex> lock(m_probe_lock);
-			m_puml_verify_log.push_back(std::move(text));
-		}
-	}
-}
-
-// Only this band's rows are drawn: rows go to the bands in 16-line stripes.
-u32 ati_rage128_device::draw_triangle(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, int band, int bands, const puml::compiled *block)
-{
-	const float ex1 = v1.x - v0.x, ey1 = v1.y - v0.y;
-	const float ex2 = v2.x - v0.x, ey2 = v2.y - v0.y;
-	const float area = ex1 * ey2 - ex2 * ey1;
-	if (!(area != 0.0f) || !std::isfinite(area))
-		return 0;
-
-	// face culling and fill mode (PM4_VC_FPU_SETUP: front is CCW with bit 0 set,
-	// back and front face functions in bits 2:1 and 4:3, bit 18 draws every face solid)
-	const bool ccw_front = BIT(rs.fpu_setup, 0);
-	const bool front = ccw_front ? (area < 0.0f) : (area > 0.0f);
-	const int face_fn = BIT(rs.fpu_setup, 18) ? 3 : (front ? BIT(rs.fpu_setup, 3, 2) : BIT(rs.fpu_setup, 1, 2));
-	switch (face_fn)
-	{
-	case 0:
-		return 0;
-	case 1:
-		draw_point(rs, v0, band, bands);
-		draw_point(rs, v1, band, bands);
-		draw_point(rs, v2, band, bands);
-		return 0;
-	case 2:
-		draw_line3d(rs, v0, v1, band, bands);
-		draw_line3d(rs, v1, v2, band, bands);
-		draw_line3d(rs, v2, v0, band, bands);
-		return 0;
-	}
-
-	// flat colour source; the fog factor is still interpolated
-	vertex3d flat = (rs.flat_vertex == 1) ? v1 : (rs.flat_vertex == 2) ? v2 : v0;
-	if (rs.shade == SHADE_SOLID)
-		apply_solid_color(rs, flat);
-	const bool gouraud = rs.shade == SHADE_GOURAUD;
-
-	// Every parameter is a plane a(x, y) = base + dx * x + dy * y.  With
-	// perspective correction the texture coordinates are interpolated
-	// multiplied by RHW (Q), by the setup engine or already by the driver,
-	// and divided again per pixel.
-	enum { P_Z, P_R, P_G, P_B, P_A, P_SR, P_SG, P_SB, P_SF, P_Q, P_S0, P_T0, P_S1, P_T1, P_COUNT };
-	const bool persp = rs.textured && rs.perspective;
-	auto load = [&] (const vertex3d &v, float *a) {
-		const vertex3d &c = gouraud ? v : flat;
-		const float q = persp ? v.w : 1.0f;
-		const float m = (persp && rs.premultiply) ? q : 1.0f;
-		a[P_Z] = v.z;
-		a[P_R] = c.r; a[P_G] = c.g; a[P_B] = c.b; a[P_A] = c.a;
-		a[P_SR] = c.sr; a[P_SG] = c.sg; a[P_SB] = c.sb; a[P_SF] = v.sf;
-		a[P_Q] = q;
-		a[P_S0] = v.s0 * m; a[P_T0] = v.t0 * m;
-		a[P_S1] = v.s1 * m; a[P_T1] = v.t1 * m;
-	};
-	float a0[P_COUNT], a1[P_COUNT], a2[P_COUNT];
-	load(v0, a0);
-	load(v1, a1);
-	load(v2, a2);
-
-	const float inv_area = 1.0f / area;
-	float base[P_COUNT], dx[P_COUNT], dy[P_COUNT];
-	for (int i = 0; i < P_COUNT; i++)
-	{
-		const float d1 = a1[i] - a0[i], d2 = a2[i] - a0[i];
-		dx[i] = (d1 * ey2 - d2 * ey1) * inv_area;
-		dy[i] = (d2 * ex1 - d1 * ex2) * inv_area;
-		base[i] = a0[i] - dx[i] * v0.x - dy[i] * v0.y;
-	}
-
-	// Edge functions, positive inside.  Each edge is evaluated with its end points
-	// in a fixed order and the sign flipped as needed, so that triangles sharing
-	// an edge get bit-identical values and the top-left rule (an edge owns pixel
-	// centres exactly on it if it is a top or left edge) gives each pixel to
-	// exactly one of them.  a, b and c are the same function scaled by 1/area,
-	// only used to find each row's span.
-	struct edge_t
-	{
-		float a, b, c;
-		float x0, y0, dxe, dye;
-		bool negate, owns;
-
-		float eval(float px, float py) const
-		{
-			const float v = dxe * (py - y0) - dye * (px - x0);
-			return negate ? -v : v;
-		}
-	};
-	auto make_edge = [area, inv_area] (const vertex3d &p, const vertex3d &q) {
-		const float dxe = q.x - p.x, dye = q.y - p.y;
-		edge_t e;
-		e.a = -dye * inv_area;
-		e.b = dxe * inv_area;
-		e.c = (dye * p.x - dxe * p.y) * inv_area;
-		e.owns = (area > 0) ? ((dye < 0) || ((dye == 0) && (dxe > 0))) : ((dye > 0) || ((dye == 0) && (dxe < 0)));
-		const bool swap = (q.y < p.y) || ((q.y == p.y) && (q.x < p.x));
-		const vertex3d &s = swap ? q : p, &t = swap ? p : q;
-		e.x0 = s.x;
-		e.y0 = s.y;
-		e.dxe = t.x - s.x;
-		e.dye = t.y - s.y;
-		e.negate = swap != (area < 0);
-		return e;
-	};
-	const edge_t edges[3] = { make_edge(v1, v2), make_edge(v2, v0), make_edge(v0, v1) };
-
-	const int miny = std::max(rs.sc_top, int(std::floor(std::min({ v0.y, v1.y, v2.y }))));
-	const int maxy = std::min(rs.sc_bottom, int(std::ceil(std::max({ v0.y, v1.y, v2.y }))));
-	const int bminx = std::max(rs.sc_left, int(std::floor(std::min({ v0.x, v1.x, v2.x }))));
-	const int bmaxx = std::min(rs.sc_right, int(std::ceil(std::max({ v0.x, v1.x, v2.x }))));
-	if ((miny > maxy) || (bminx > bmaxx))
-		return 0;
-
-	// level of detail, for units whose filters depend on it
-	const bool lod_unit[2] = { rs.tex[0].enabled && rs.tex[0].need_lod, rs.tex[1].enabled && rs.tex[1].need_lod };
-	const int s_param[2] = { P_S0, rs.tex[1].sec_st ? P_S1 : P_S0 };
-	const int t_param[2] = { P_T0, rs.tex[1].sec_st ? P_T1 : P_T0 };
-
-	float row[P_COUNT];
-	float val[P_COUNT];
-	vertex3d p;
-
-	// one pixel through the C++ pipeline
-	auto shade_cpp = [&] (int x, int y, float px, float py) {
-		for (int i = 0; i < P_COUNT; i++)
-			val[i] = row[i] + dx[i] * px;
-
-		p.x = px;
-		p.y = py;
-		p.z = val[P_Z];
-		p.w = val[P_Q];
-		p.r = val[P_R]; p.g = val[P_G]; p.b = val[P_B]; p.a = val[P_A];
-		p.sr = val[P_SR]; p.sg = val[P_SG]; p.sb = val[P_SB]; p.sf = val[P_SF];
-
-		float lod[2] = { 0.0f, 0.0f };
-		if (rs.textured)
-		{
-			const float iq = persp ? ((val[P_Q] != 0.0f) ? (1.0f / val[P_Q]) : 0.0f) : 1.0f;
-			p.s0 = val[P_S0] * iq; p.t0 = val[P_T0] * iq;
-			p.s1 = val[P_S1] * iq; p.t1 = val[P_T1] * iq;
-
-			for (int unit = 0; unit < 2; unit++)
-			{
-				if (!lod_unit[unit])
-					continue;
-				const int sp = s_param[unit], tp = t_param[unit];
-
-				// d(S/Q) = (dS - (S/Q) dQ) / Q; without perspective Q is 1 and dQ 0
-				const float s = val[sp] * iq, t = val[tp] * iq;
-				const float w = float(1 << rs.tex[unit].width_l2), h = float(1 << rs.tex[unit].height_l2);
-				const float dudx = (dx[sp] - s * dx[P_Q]) * iq * w, dvdx = (dx[tp] - t * dx[P_Q]) * iq * h;
-				const float dudy = (dy[sp] - s * dy[P_Q]) * iq * w, dvdy = (dy[tp] - t * dy[P_Q]) * iq * h;
-				const float rho2 = std::max(dudx * dudx + dvdx * dvdx, dudy * dudy + dvdy * dvdy);
-				lod[unit] = ((rho2 > 0.0f) && std::isfinite(rho2)) ? (0.5f * std::log2(rho2)) : 0.0f;
-			}
-		}
-
-		shade_pixel(rs, x, y, p, lod, true);
-	};
-
-	// With a PUML block the covered pixels of each row are handed over a run at
-	// a time; the block repeats the per-pixel work above.
-	static_assert((puml_tri::PLANES == int(P_COUNT)) && (int(PL_COUNT) == int(P_COUNT)) && (int(PL_Q) == int(P_Q)) && (int(PL_T1) == int(P_T1)));
-	puml_tri tri;
-	puml::ctx pc{};
-	puml::frame pf{};
-	if (block)
-	{
-		std::copy_n(dx, P_COUNT, tri.dx);
-		std::copy_n(dy, P_COUNT, tri.dy);
-		for (int unit = 0; unit < 2; unit++)
-		{
-			const texunit &tu = rs.tex[unit];
-			tri.tex_w[unit] = tu.enabled ? float(1 << tu.width_l2) : 1.0f;
-			tri.tex_h[unit] = tu.enabled ? float(1 << tu.height_l2) : 1.0f;
-
-			// as sample_level() sees the largest level
-			const u32 tbase = tu.offset[tu.top];
-			const u32 w = u32(1) << tu.width_l2, h = u32(1) << tu.height_l2;
-			tri.tex_vbase[unit] = tbase & TEX_OFFSET_MASK;
-			tri.tex_pitch[unit] = w * 2;
-			tri.tex_wi[unit] = w;
-			tri.tex_hi[unit] = h;
-			tri.tex_direct[unit] = tu.enabled && (TEXEL_BITS[tu.fmt & 15] == 16) && (((tbase & TEX_OFFSET_MASK) + w * 2 * h) <= AGP_WINDOW_BASE);
-		}
-		pc.base[RGN_VRAM] = m_vram;
-		pc.mask[RGN_VRAM] = m_vram_mask;
-		pc.base[RGN_STATE] = const_cast<u8 *>(reinterpret_cast<const u8 *>(&rs));
-		pc.base[RGN_TRI] = reinterpret_cast<u8 *>(&tri);
-		pc.base[RGN_STIPPLE] = const_cast<u8 *>(reinterpret_cast<const u8 *>(rs.stipple_rows));
-		pc.mask[RGN_STIPPLE] = sizeof(rs.stipple_rows) - 1;
-		pc.user = this;
-		pc.thread = u32(band);
-	}
-
-	u32 pixels = 0;
-	for (int y = miny; y <= maxy; y++)
-	{
-		// skip to this band's next stripe
-		if (((y >> 4) % bands) != band)
-		{
-			y |= 15;
-			continue;
-		}
-		const float py = float(y) + 0.5f;
-
-		// the span where every edge function is non-negative, widened by a pixel
-		// each side so that the exact test below decides the boundary pixels
-		float lo = float(bminx), hi = float(bmaxx) + 1.0f;
-		for (const edge_t &e : edges)
-		{
-			const float k = e.b * py + e.c;
-			if (e.a > 0.0f)
-				lo = std::max(lo, -k / e.a);
-			else if (e.a < 0.0f)
-				hi = std::min(hi, -k / e.a);
-		}
-		if (!(lo <= hi + 2.0f))
-			continue;
-		const int minx = std::max(bminx, int(std::floor(lo - 0.5f)) - 1);
-		const int maxx = std::min(bmaxx, int(std::ceil(hi - 0.5f)) + 1);
-		if (minx > maxx)
-			continue;
-
-		for (int i = 0; i < P_COUNT; i++)
-			row[i] = base[i] + dy[i] * py;
-		if (block)
-		{
-			std::copy_n(row, P_COUNT, tri.row);
-			pc.y = y;
-		}
-
-		int run = 0;
-		bool in_run = false;
-		for (int x = minx; x <= maxx + (block ? 1 : 0); x++)
-		{
-			const float px = float(x) + 0.5f;
-			bool inside = x <= maxx;
-			for (const edge_t &e : edges)
-			{
-				if (!inside)
-					break;
-				const float w = e.eval(px, py);
-				if ((w < 0.0f) || ((w == 0.0f) && !e.owns))
-					inside = false;
-			}
-
-			pixels += inside ? 1 : 0;
-			if (block)
-			{
-				if (inside && !in_run)
-				{
-					run = x;
-					in_run = true;
-				}
-				else if (!inside && in_run)
-				{
-					in_run = false;
-					if (PUML_VERIFY)
-					{
-						for (int vx = run; vx < x; vx++)
-							puml_verify_pixel(*block, pc, pf, rs, vx, y, [&] { shade_cpp(vx, y, float(vx) + 0.5f, py); });
-					}
-					else
-					{
-						pc.x0 = run;
-						pc.x1 = x;
-						block->run(pc, pf);
-					}
-				}
-			}
-			else if (inside)
-				shade_cpp(x, y, px, py);
-		}
-	}
-	return pixels;
-}
-
-// solid shading: CONSTANT_COLOR_C, no specular
-void ati_rage128_device::apply_solid_color(const raster_state &rs, vertex3d &v)
-{
-	const u32 c = rs.solid_color;
-	v.a = float(c >> 24);
-	v.r = float((c >> 16) & 0xff);
-	v.g = float((c >> 8) & 0xff);
-	v.b = float(c & 0xff);
-	v.sr = v.sg = v.sb = 0.0f;
-}
-
-// points and lines have no perspective to correct, but coordinates the driver
-// multiplied by RHW still need dividing
-void ati_rage128_device::direct_st(const raster_state &rs, vertex3d &v)
-{
-	if (rs.textured && rs.perspective && !rs.premultiply && (v.w != 0.0f))
-	{
-		const float iw = 1.0f / v.w;
-		v.s0 *= iw; v.t0 *= iw;
-		v.s1 *= iw; v.t1 *= iw;
-	}
-}
-
-void ati_rage128_device::draw_point(const raster_state &rs, const vertex3d &v, int band, int bands)
-{
-	const int y = int(std::floor(v.y));
-	if ((y < 0) || (((y >> 4) % bands) != band))
-		return;
-	const float lod[2] = { 0.0f, 0.0f };
-	vertex3d p = v;
-	direct_st(rs, p);
-	if (rs.shade == SHADE_SOLID)
-		apply_solid_color(rs, p);
-	shade_pixel(rs, int(std::floor(v.x)), y, p, lod, false);
-}
-
-void ati_rage128_device::draw_line3d(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, int band, int bands)
-{
-	const float lod[2] = { 0.0f, 0.0f };
-	const float dx = v1.x - v0.x, dy = v1.y - v0.y;
-	const float len = std::max(std::fabs(dx), std::fabs(dy));
-	if (!std::isfinite(len))
-		return;
-	const int steps = std::clamp(int(std::ceil(len)), 1, 8192);
-	for (int i = 0; i < steps; i++)
-	{
-		const float f = float(i) / float(steps);
-		vertex3d p;
-		p.x = v0.x + dx * f;
-		p.y = v0.y + dy * f;
-		p.z = v0.z + (v1.z - v0.z) * f;
-		p.w = v0.w + (v1.w - v0.w) * f;
-		p.r = v0.r + (v1.r - v0.r) * f;
-		p.g = v0.g + (v1.g - v0.g) * f;
-		p.b = v0.b + (v1.b - v0.b) * f;
-		p.a = v0.a + (v1.a - v0.a) * f;
-		p.sr = v0.sr + (v1.sr - v0.sr) * f;
-		p.sg = v0.sg + (v1.sg - v0.sg) * f;
-		p.sb = v0.sb + (v1.sb - v0.sb) * f;
-		p.sf = v0.sf + (v1.sf - v0.sf) * f;
-		p.s0 = v0.s0 + (v1.s0 - v0.s0) * f;
-		p.t0 = v0.t0 + (v1.t0 - v0.t0) * f;
-		p.s1 = v0.s1 + (v1.s1 - v0.s1) * f;
-		p.t1 = v0.t1 + (v1.t1 - v0.t1) * f;
-		const int y = int(std::floor(p.y));
-		if ((y < 0) || (((y >> 4) % bands) != band))
-			continue;
-		direct_st(rs, p);
-		if (rs.shade == SHADE_SOLID)
-			apply_solid_color(rs, p);
-		shade_pixel(rs, int(std::floor(p.x)), y, p, lod, false);
-	}
+	m_renderer->kick_full_batch();
 }

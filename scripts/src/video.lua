@@ -1535,6 +1535,10 @@ if VIDEOS["RAGE128"] then
 	files {
 		MAME_DIR .. "src/devices/video/rage128.cpp",
 		MAME_DIR .. "src/devices/video/rage128.h",
+		MAME_DIR .. "src/devices/video/rage128_puml.cpp",
+		MAME_DIR .. "src/devices/video/rage128_regs.h",
+		MAME_DIR .. "src/devices/video/rage128_render.cpp",
+		MAME_DIR .. "src/devices/video/rage128_render.h",
 		-- PUML pixel pipeline code generation
 		MAME_DIR .. "src/devices/video/puml.cpp",
 		MAME_DIR .. "src/devices/video/puml.h",
