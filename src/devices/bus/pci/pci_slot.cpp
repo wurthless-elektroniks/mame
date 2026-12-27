@@ -25,7 +25,7 @@
 #include "pdc20262.h"
 #include "permedia2.h"
 #include "promotion.h"
-#include "rage128.h"
+#include "rage128_pci.h"
 #include "riva128.h"
 #include "rivatnt.h"
 #include "rtl8029as_pci.h"
@@ -65,9 +65,9 @@ u8 pci_slot_device::get_slot() const
 	return m_slot;
 }
 
-pci_card_device *pci_slot_device::get_card() const
+pci_device *pci_slot_device::get_card() const
 {
-	return dynamic_cast<pci_card_device *>(get_card_device());
+	return dynamic_cast<pci_device *>(get_card_device());
 }
 
 pci_card_interface::pci_card_interface(const machine_config &mconfig, device_t &device) :

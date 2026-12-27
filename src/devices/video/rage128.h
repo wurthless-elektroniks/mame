@@ -1,12 +1,11 @@
 // license:BSD-3-Clause
 // copyright-holders:<author>
-#ifndef MAME_BUS_PCI_RAGE128_H
-#define MAME_BUS_PCI_RAGE128_H
+#ifndef MAME_VIDEO_RAGE128_H
+#define MAME_VIDEO_RAGE128_H
 
 #pragma once
 
-#include "pci_slot.h"
-
+#include "machine/pci.h"
 #include "video/pc_vga.h"
 #include "video/puml.h"
 
@@ -86,13 +85,22 @@ private:
 };
 
 
-class ati_rage128_device : public pci_card_device
+// The chip as a PCI or AGP device.  It has no option ROM of its own: the cards in
+// bus/pci/rage128_pci.cpp add theirs, and a board with the chip soldered on may do without.
+class ati_rage128_device : public pci_device
 {
 public:
 	// 2D engine, display, overlay and CCE are emulated; the 3D pipeline is approximate
 	static constexpr feature_type imperfect_features() { return feature::GRAPHICS; }
 
 	void set_vram_size(u32 size) { m_vram_size = size; }
+
+	// The MONID pins, in bits 3:0: monitor sense, or DDC with SDA on bit 1 and SCL on bit 2.
+	// The chip sets the levels it leaves them at (1 if it isn't driving) and gets the board's
+	// (0 where something pulls a pin low).
+	auto gpio_get_cb() { return read_gpio.bind(); }
+	auto gpio_set_cb() { return write_gpio.bind(); }
+	auto irq_cb() { return write_irq.bind(); }
 
 protected:
 	enum : u32
@@ -101,8 +109,23 @@ protected:
 		CHIP_AGP4X      = 1U << 1   // AGP 4x capable (Rage 128 Pro)
 	};
 
+	struct chip_info
+	{
+		u16 device_id;
+		u32 flags;
+		u32 vram_size;      // the usual fit, which set_vram_size() changes
+	};
+
+	// named after the ASCII in their device IDs, as ATI does
+	static constexpr chip_info CHIP_RE = { 0x5245, 0, 16 << 20 };
+	static constexpr chip_info CHIP_RF = { 0x5246, CHIP_AGP, 16 << 20 };
+	static constexpr chip_info CHIP_RK = { 0x524b, 0, 8 << 20 };
+	static constexpr chip_info CHIP_RL = { 0x524c, CHIP_AGP, 8 << 20 };
+	static constexpr chip_info CHIP_PD = { 0x5044, 0, 32 << 20 };
+	static constexpr chip_info CHIP_PF = { 0x5046, CHIP_AGP | CHIP_AGP4X, 32 << 20 };
+
 	ati_rage128_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock,
-			u16 device_id, u32 subsystem, u32 flags, u32 vram_size);
+			const chip_info &chip, u32 subsystem = 0x1002'0008);
 
 	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
@@ -112,8 +135,6 @@ protected:
 	virtual void device_pre_save() override ATTR_COLD;
 	virtual void device_stop() override ATTR_COLD;
 	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
-	virtual const tiny_rom_entry *device_rom_region() const override ATTR_COLD;
-	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
 	// pci_device implementation
 	virtual void map_extra(uint64_t memory_window_start, uint64_t memory_window_end, uint64_t memory_offset, address_space *memory_space,
@@ -466,8 +487,10 @@ private:
 
 	required_device<ati_rage128_vga_device> m_vga;
 	required_device<screen_device> m_screen;
-	required_memory_region m_bios;
-	required_ioport m_monitor;
+
+	devcb_read8 read_gpio;
+	devcb_write8 write_gpio;
+	devcb_write_line write_irq;
 
 	const u32 m_chip_flags;
 	u32 m_vram_size;
@@ -496,11 +519,8 @@ private:
 	// cursor
 	u32 m_cursor_offset;
 
-	// DDC monitor (an I2C EEPROM at 0x50 holding a generated EDID block)
-	u8 m_edid[128];
-	u8 m_ddc_scl, m_ddc_sda_in, m_ddc_sda_out;
-	u8 m_ddc_state, m_ddc_bits, m_ddc_shift, m_ddc_ptr;
-	bool m_ddc_read;
+	// I2C engine
+	u8 m_i2c_scl, m_i2c_sda;    // the levels it leaves its pins at
 	u32 m_i2c_cntl0, m_i2c_cntl1;
 	u8 m_i2c_fifo[I2C_FIFO_SIZE];
 	u8 m_i2c_fifo_count, m_i2c_fifo_rd;
@@ -624,12 +644,12 @@ private:
 	void draw_overlay(bitmap_rgb32 &bitmap, const rectangle &cliprect, int bits, u32 base, u32 pitch);
 	void draw_cursor(bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
-	// DDC / I2C / GPIO
-	void build_edid() ATTR_COLD;
-	bool ddc_present();
-	void ddc_update();
-	void ddc_clock(int scl, int sda);
-	int monid_pins();
+	// GPIO and I2C
+	int monid_pins() const;
+	void i2c_lines(int scl, int sda);
+	int i2c_bit(int sda);
+	bool i2c_write(u8 data);
+	u8 i2c_read(bool ack);
 	void i2c_go();
 
 	// GUI engine
@@ -740,60 +760,54 @@ private:
 };
 
 
-class ati_rage128_gl_pci_device : public ati_rage128_device
+// Rage 128 GL, PCI
+class ati_rage128re_device : public ati_rage128_device
 {
 public:
-	ati_rage128_gl_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+	ati_rage128re_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
-// Apple OEM Rage 128 GL, 16 MiB (ATY,Rage128y): the stock card in the Power Mac G3 (Blue & White)
-// and Power Mac G4 (PCI Graphics).  Its option ROM carries Open Firmware FCode and the Mac OS ndrv.
-class ati_rage128_gl_pci_mac_device : public ati_rage128_device
+// Rage 128 GL, AGP 2x
+class ati_rage128rf_device : public ati_rage128_device
 {
 public:
-	ati_rage128_gl_pci_mac_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
-
-protected:
-	virtual const tiny_rom_entry *device_rom_region() const override ATTR_COLD;
+	ati_rage128rf_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
-class ati_rage128_gl_agp_device : public ati_rage128_device
+// Rage 128 VR, PCI
+class ati_rage128rk_device : public ati_rage128_device
 {
 public:
-	ati_rage128_gl_agp_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+	ati_rage128rk_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
-class ati_rage128_vr_pci_device : public ati_rage128_device
+// Rage 128 VR, AGP 2x
+class ati_rage128rl_device : public ati_rage128_device
 {
 public:
-	ati_rage128_vr_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+	ati_rage128rl_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
-class ati_rage128_vr_agp_device : public ati_rage128_device
+// Rage 128 Pro, PCI
+class ati_rage128pd_device : public ati_rage128_device
 {
 public:
-	ati_rage128_vr_agp_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+	ati_rage128pd_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
-class ati_rage128_pro_pci_device : public ati_rage128_device
+// Rage 128 Pro, AGP 4x
+class ati_rage128pf_device : public ati_rage128_device
 {
 public:
-	ati_rage128_pro_pci_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+	ati_rage128pf_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
-class ati_rage128_pro_agp_device : public ati_rage128_device
-{
-public:
-	ati_rage128_pro_agp_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
-};
+DECLARE_DEVICE_TYPE(ATI_RAGE128_VGA, ati_rage128_vga_device)
+DECLARE_DEVICE_TYPE(ATI_RAGE128RE,   ati_rage128re_device)
+DECLARE_DEVICE_TYPE(ATI_RAGE128RF,   ati_rage128rf_device)
+DECLARE_DEVICE_TYPE(ATI_RAGE128RK,   ati_rage128rk_device)
+DECLARE_DEVICE_TYPE(ATI_RAGE128RL,   ati_rage128rl_device)
+DECLARE_DEVICE_TYPE(ATI_RAGE128PD,   ati_rage128pd_device)
+DECLARE_DEVICE_TYPE(ATI_RAGE128PF,   ati_rage128pf_device)
 
-DECLARE_DEVICE_TYPE(ATI_RAGE128_VGA,     ati_rage128_vga_device)
-DECLARE_DEVICE_TYPE(ATI_RAGE128_GL_PCI,  ati_rage128_gl_pci_device)
-DECLARE_DEVICE_TYPE(ATI_RAGE128_GL_PCI_MAC, ati_rage128_gl_pci_mac_device)
-DECLARE_DEVICE_TYPE(ATI_RAGE128_GL_AGP,  ati_rage128_gl_agp_device)
-DECLARE_DEVICE_TYPE(ATI_RAGE128_VR_PCI,  ati_rage128_vr_pci_device)
-DECLARE_DEVICE_TYPE(ATI_RAGE128_VR_AGP,  ati_rage128_vr_agp_device)
-DECLARE_DEVICE_TYPE(ATI_RAGE128_PRO_PCI, ati_rage128_pro_pci_device)
-DECLARE_DEVICE_TYPE(ATI_RAGE128_PRO_AGP, ati_rage128_pro_agp_device)
-
-#endif // MAME_BUS_PCI_RAGE128_H
+#endif // MAME_VIDEO_RAGE128_H

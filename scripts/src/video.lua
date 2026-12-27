@@ -1528,6 +1528,23 @@ end
 
 --------------------------------------------------
 --
+--@src/devices/video/rage128.h,VIDEOS["RAGE128"] = true
+--------------------------------------------------
+
+if VIDEOS["RAGE128"] then
+	files {
+		MAME_DIR .. "src/devices/video/rage128.cpp",
+		MAME_DIR .. "src/devices/video/rage128.h",
+		-- PUML pixel pipeline code generation
+		MAME_DIR .. "src/devices/video/puml.cpp",
+		MAME_DIR .. "src/devices/video/puml.h",
+		MAME_DIR .. "src/devices/video/pumlbec.cpp",
+		MAME_DIR .. "src/devices/video/pumlbearm64.cpp",
+	}
+end
+
+--------------------------------------------------
+--
 --@src/devices/video/ramdac.h,VIDEOS["RAMDAC"] = true
 --------------------------------------------------
 

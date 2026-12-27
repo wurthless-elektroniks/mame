@@ -64,7 +64,7 @@
 #include "bus/pci/opti82c861.h"
 #include "bus/pci/pci_slot.h"
 #include "bus/pci/pcilynx.h"
-#include "bus/pci/rage128.h"
+#include "bus/pci/rage128_pci.h"
 #include "cpu/powerpc/ppc.h"
 #include "machine/cmd646.h"
 #include "machine/dimm_spd.h"
@@ -268,8 +268,8 @@ static void yosemite_gfx_cards(device_slot_interface &device)
 	// carries the Mac OS ndrv.
 	device.option_add("rage128gl_mac", ATI_RAGE128_GL_PCI_MAC);
 
-	// TODO: 3dfx Voodoo cards.  voodoo_pci.cpp's devices derive from pci_device, not
-	// pci_card_device, so they can't sit in a slot yet, and each needs a Mac FCode ROM
+	// TODO: 3dfx Voodoo cards.  voodoo_pci.cpp's devices need card versions with a
+	// pci_card_interface, as in rage128_pci.cpp, and each needs a Mac FCode ROM
 	// (3dfx shipped Mac editions of the Voodoo3).
 	// device.option_add("voodoo3", VOODOO_3_PCI);
 }

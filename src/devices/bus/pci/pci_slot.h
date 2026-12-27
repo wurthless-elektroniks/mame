@@ -35,7 +35,7 @@ public:
 	virtual ~pci_slot_device();
 
 	u8 get_slot() const;
-	class pci_card_device *get_card() const;
+	pci_device *get_card() const;
 
 	void get_irq_map(std::array<u8, 4> &map) const { map = m_irq; }
 
