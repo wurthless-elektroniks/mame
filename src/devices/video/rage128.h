@@ -259,6 +259,8 @@ private:
 	u32 m_cfg_pclk;
 	emu_timer *m_vline_timer;
 	emu_timer *m_vsync_timer;
+	emu_timer *m_dma_timer;
+	attotime m_dma_free;        // when GUI DMA is done with what it has been given
 	emu_timer *m_idle_timer;    // looks for the engine to go idle once GUI_IDLE has been acknowledged
 	emu_timer *m_flip_timer;
 	bool m_trig_inside;         // the raster is in the CRTC_GUI_TRIG_VLINE window
@@ -372,6 +374,8 @@ private:
 	TIMER_CALLBACK_MEMBER(vsync_tick);
 	void arm_vsync_timer();
 	TIMER_CALLBACK_MEMBER(idle_tick);
+	TIMER_CALLBACK_MEMBER(dma_tick);
+	bool dma_busy() const { return m_dma_free > machine().time(); }
 	void update_flip();
 	void finish_flip();
 	void trig_lines(int &enter, int &leave) const;
@@ -420,7 +424,7 @@ private:
 	void scale_packet(const u32 *b);
 	void gradient_rect(int w, int h);
 	void draw_scaled(rage128::scale_job &j, u64 src_start, u64 src_end);
-	void gui_dma_run(u32 table);
+	void gui_dma_run(u32 table, bool down);
 
 	// CCE
 	void cce_write(u32 data);

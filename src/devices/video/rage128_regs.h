@@ -113,9 +113,10 @@ enum : u32
 	PM4_BUFFER_ADDR         = 0x07f0,
 	PM4_MICRO_CNTL          = 0x07fc,
 
-	// bus master unit; 0xa10 bit 27 is polled as "busy" and 0xa50 takes the
-	// GUI DMA descriptor table (names after r128_reg.h, 0xa50 unconfirmed)
+	// Bus master unit; names after r128_reg.h, except that 0xa50 takes the table for GUI DMA and
+	// WAIT_UNTIL's bit for VIP channel 3 waits for it, so that's probably the channel it is
 	BM_QUEUE_STATUS         = 0x0a10,
+	BM_QUEUE_FREE_STATUS    = 0x0a14,
 	BM_CHUNK_0_VAL          = 0x0a18,
 	BM_GUI_TABLE            = 0x0a50,
 
@@ -288,6 +289,7 @@ enum : int
 inline constexpr u32 INT_CRTC_VBLANK = 1U << 0;
 inline constexpr u32 INT_CRTC_VLINE  = 1U << 1;
 inline constexpr u32 INT_CRTC_VSYNC  = 1U << 2;
+inline constexpr u32 INT_BM_EOL      = 1U << 16;
 inline constexpr u32 INT_GUI_IDLE    = 1U << 19;
 inline constexpr u32 INT_CNTL_MASK   = 0x010f'000f;     // the bits GEN_INT_CNTL keeps
 
@@ -300,6 +302,7 @@ inline constexpr u32 WAIT_CRTC_OFFSET   = 1U << 0;
 inline constexpr u32 WAIT_RE_CRTC_VLINE = 1U << 1;
 inline constexpr u32 WAIT_FE_CRTC_VLINE = 1U << 2;
 inline constexpr u32 WAIT_CRTC_VLINE    = 1U << 3;
+inline constexpr u32 WAIT_BM_VIP3       = 1U << 7;
 inline constexpr u32 WAIT_CMDFIFO       = 1U << 10;
 
 // DP_GUI_MASTER_CNTL
@@ -365,6 +368,14 @@ inline constexpr u32 BM_GLOBAL_FORCE_TO_PCI = 1U << 23;
 
 // GUI DMA descriptor command word
 inline constexpr u32 BM_CMD_EOL = 1U << 31;
+inline constexpr u32 BM_CMD_HOLD = 1U << 30;        // the frame buffer offset stays within 16 bytes
+
+// BM_QUEUE_STATUS: what a real card reads when idle, and what changes while GUI DMA goes on
+inline constexpr u32 BM_QUEUE_IDLE = 0x0080'2222;
+inline constexpr u32 BM_QUEUE_BUSY = 0x0880'1222;
+
+// bytes a second, with a real card in an Intel 810 PC
+inline constexpr double GUI_DMA_DOWN = 60e6, GUI_DMA_UP = 76e6;
 
 // PLL reference crystal: 29.498 MHz on the Apple OEM Rage 128 GL (FEI CXO-52B oscillator).
 // Drivers round it to the 29.50 MHz they assume when no BIOS PLL block is found;

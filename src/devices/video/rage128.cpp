@@ -74,7 +74,8 @@
         - Trapezoid GUI primitives; packets 0x26, 0x27 and 0x2e
         - Whether the filter treats 4:2:2 textures as it does the scaler's
           sources, whose chroma it blends before the conversion to RGB
-        - WAIT_UNTIL's waits for bus master channels and the overlay
+        - WAIT_UNTIL's waits for the overlay and for bus master channels other
+          than GUI DMA's
         - DVD sub-picture (0x540-0x588) and motion compensation
           (0x1840-0x1898, IDCT at 0x1f80-0x1fbc) blocks, used by the Mac OS X
           DVD player
@@ -84,10 +85,6 @@
             - pattern origin (BRUSH_Y_X) added to screen coordinates
             - float colour components as 0.0-1.0 in vertex formats
             - cursor vertical offset shortening rather than skipping rows
-            - AGP_APER_OFFSET as an offset into the AGP aperture, with the
-              card's AGP/GART window fixed at 0x02000000
-            - GUI DMA register names (BM_QUEUE_STATUS 0xa10, 0xa50 table
-              pointer) and the descriptor direction
             - chip revisions: the Win9x driver only knows Rage 128 GL/VR
               revisions 2 and 3.  The Apple card's PCI revision is 0 and its
               CONFIG_CNTL says 2 (confirmed on hardware); the other variants
@@ -130,6 +127,11 @@
           and the FIFO depths (pcipoke, rage128_cce_pio.py)
         - reset values, the PLL registers and post dividers, and the CRTC and
           GUI_IDLE interrupts (pcipoke, rage128_power.py)
+        - the PCI GART, indirect buffers, the ring and GUI DMA (pcipoke,
+          rage128_bm.py).  A real card keeps one page's translation until the CCE
+          fetches from another, even if the table changes; here it's looked up anew for
+          each buffer.  2D and vertices don't get to the GART there with all three
+          force-to-PCI bits set, but do here
         - when CRTC_OFFSET flips take effect, with OFFSET_FLIP_CNTL and
           OFFSET_LOCK; WAIT_UNTIL and the CRTC_GUI_TRIG_VLINE window (pcipoke,
           rage128_wait_until.py)
@@ -589,6 +591,8 @@ void ati_rage128_device::device_start()
 	m_vline_timer = timer_alloc(FUNC(ati_rage128_device::vline_tick), this);
 	m_vsync_timer = timer_alloc(FUNC(ati_rage128_device::vsync_tick), this);
 	m_idle_timer = timer_alloc(FUNC(ati_rage128_device::idle_tick), this);
+	m_dma_timer = timer_alloc(FUNC(ati_rage128_device::dma_tick), this);
+	m_dma_free = attotime::zero;
 	m_flip_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
 	m_trig_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
 	m_engine_timer = timer_alloc(FUNC(ati_rage128_device::engine_tick), this);
@@ -676,6 +680,7 @@ void ati_rage128_device::device_start()
 	save_item(NAME(m_stalled));
 	save_item(NAME(m_engine_behind));
 	save_item(NAME(m_engine_free));
+	save_item(NAME(m_dma_free));
 	save_item(STRUCT_MEMBER(m_held, reg));
 	save_item(STRUCT_MEMBER(m_held, data));
 	save_item(STRUCT_MEMBER(m_held, mem_mask));
@@ -755,9 +760,10 @@ void ati_rage128_device::device_reset()
 	m_regs[MEM_CNTL / 4] = 0x0800'0300;
 	m_regs[BUS_CNTL / 4] = 0x880f'4f41;     // bus mastering disabled (bit 6)
 	m_regs[AGP_CNTL / 4] = 0x0070'0000;
-	m_regs[AGP_APER_OFFSET / 4] = 0;        // 0x02000000 on the card; see the TODO about it
+	m_regs[AGP_APER_OFFSET / 4] = AGP_WINDOW_BASE;  // read-only
 	m_regs[PCI_GART_PAGE / 4] = 1;          // PCI GART disabled
 	m_regs[BM_CHUNK_0_VAL / 4] = 0x0000'00ff;
+	m_regs[BM_QUEUE_FREE_STATUS / 4] = BM_QUEUE_IDLE;
 	m_regs[SURFACE_DELAY / 4] = 0x0000'0131;
 	m_regs[DAC_CNTL / 4] = 0xff00'0000;      // DAC mask all on
 	m_regs[CRTC_EXT_CNTL / 4] = 0x00e0'0000;
@@ -829,6 +835,8 @@ void ati_rage128_device::device_reset()
 	m_vline_timer->adjust(attotime::never);
 	m_vsync_timer->adjust(attotime::never);
 	m_idle_timer->adjust(attotime::never);
+	m_dma_timer->adjust(attotime::never);
+	m_dma_free = attotime::zero;
 	m_flip_timer->adjust(attotime::never);
 	m_trig_timer->adjust(attotime::never);
 	update_irq();
@@ -1279,7 +1287,7 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return (engine_busy() ? 0x8000'0000 : 0) | pm4_fifo_depth();
 
 	case PM4_BUFFER_ADDR:
-		return m_regs[PM4_BUFFER_OFFSET / 4] + m_regs[PM4_BUFFER_DL_RPTR / 4] * 4;
+		return 0;       // on a real card, with the ring running too
 
 	case PM4_MICROCODE_ADDR:
 		return m_pm4_ucode_addr;
@@ -1314,8 +1322,7 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return (m_regs[reg / 4] & 0x7) | (BIT(m_regs[reg / 4], 0) ? 0x8 : 0);
 
 	case BM_QUEUE_STATUS:
-		// GUI DMA transfers complete immediately, so busy (bit 27) never reads set
-		return m_regs[reg / 4] & ~(1U << 27);
+		return dma_busy() ? BM_QUEUE_BUSY : BM_QUEUE_IDLE;
 
 	case TEX_PALETTE_WR_INDEX:
 		return (m_regs[reg / 4] & ~0xffU) | m_tex_pal_index;
@@ -2023,17 +2030,18 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		update_flip();
 		return;
 
+	case AGP_APER_OFFSET:
+		return;
+
 	case PCI_GART_PAGE:
 	case AGP_BASE:
-	case AGP_APER_OFFSET:
-		m_regs[reg / 4] = val;
+		m_regs[reg / 4] = val & ((reg == AGP_BASE) ? 0xffc0'0000 : 0xffff'f001);
 		gart_flush();
 		return;
 
 	case BM_GUI_TABLE:
 		m_regs[reg / 4] = val;
-		if (BIT(val, 0))
-			gui_dma_run(val & ~0xfU);
+		gui_dma_run(val & ~0xfU, BIT(val, 0));
 		return;
 
 	default:
@@ -4048,13 +4056,18 @@ void ati_rage128_device::scale_packet(const u32 *b)
 
     Mac OS X copies surfaces from VRAM to system memory with a table of
     16-byte little-endian descriptors: frame buffer offset, system memory
-    address, command (byte count in bits 20:0, 0x28000000, end of list in
-    bit 31) and a status word.  It waits for BM_QUEUE_STATUS bit 27 to clear,
-    writes the table address to 0xa50 with bit 0 set, and waits again.  The
-    copy direction for other command values isn't known.
+    address, command and an unused word.  The addresses don't go through the
+    GART.  It waits for BM_QUEUE_STATUS bit 27 to clear, writes the table address
+    to 0xa50 with bit 0 set, and waits again.  With bit 0 clear a real card copies
+    the other way.  The command has the byte count in bits 20:0 and the end of
+    the list in bit 31; bit 30 repeats the same 16 bytes of VRAM.  Bits 27 and 29,
+    which Mac OS X sets, make no difference, nor do 21-26 (pcipoke, rage128_bm.py
+    r128_bm_gui; bit 28 froze the PC's bus).
+
+    The copy is made at once, but takes its time to be done.
 ***************************************************************************/
 
-void ati_rage128_device::gui_dma_run(u32 table)
+void ati_rage128_device::gui_dma_run(u32 table, bool down)
 {
 	m_renderer->wait_for_render();
 
@@ -4067,20 +4080,41 @@ void ati_rage128_device::gui_dma_run(u32 table)
 	if (BIT(m_regs[BUS_CNTL / 4], 6))
 		LOGENGINE("GUI DMA with BUS_MASTER_DIS set\n");
 
+	u64 total = 0;
 	for (int entry = 0; entry < 4096; entry++, table += 16)
 	{
 		const u32 fb = space->read_dword(table + 0) & 0x03ff'ffff;
 		const u32 sys = space->read_dword(table + 4);
 		const u32 cmd = space->read_dword(table + 8);
 		const u32 bytes = cmd & 0x1f'ffff;
-		LOGENGINE("GUI DMA %06x bytes from VRAM %08x to %08x, command %08x\n", bytes, fb, sys, cmd);
+		LOGENGINE("GUI DMA %06x bytes VRAM %08x %s %08x, command %08x\n", bytes, fb, down ? "to" : "from", sys, cmd);
 
+		const u32 mask = (cmd & BM_CMD_HOLD) ? 15 : ~0U;
 		for (u32 i = 0; i < bytes; i++)
-			space->write_byte(sys + i, m_vram[(fb + i) & m_vram_mask]);
+		{
+			u8 &vram = m_vram[(fb + (i & mask)) & m_vram_mask];
+			if (down)
+				space->write_byte(sys + i, vram);
+			else
+				vram = space->read_byte(sys + i);
+		}
+		total += bytes;
 
 		if (cmd & BM_CMD_EOL)
 			break;
 	}
+
+	const attotime now = machine().time();
+	m_dma_free = std::max(m_dma_free, now) + attotime::from_double(double(total) / (down ? GUI_DMA_DOWN : GUI_DMA_UP));
+	m_dma_timer->adjust(m_dma_free - now);
+}
+
+TIMER_CALLBACK_MEMBER(ati_rage128_device::dma_tick)
+{
+	m_int_status |= INT_BM_EOL;
+	update_irq();
+	if (m_stalled)
+		cce_run();
 }
 
 
@@ -4148,13 +4182,13 @@ u32 ati_rage128_device::pm4_fifo_depth() const
 // The CCE only fetches from system memory.  Mac OS X gives indirect buffers as
 // plain GART offsets (masked to 25 bits) while Linux ORs in the 32 MiB window
 // base, so command fetch addresses are taken as GART offsets either way.
-// With BM_PTR_FORCE_TO_PCI the read pointer writeback address is a physical bus
-// address, as the Linux DRM programs it for PCI cards.
+// The read pointer writeback address is a physical bus address on a real PCI card, with
+// or without BM_PTR_FORCE_TO_PCI, which Linux sets for them.
 bool ati_rage128_device::card_to_bus(u32 addr, u32 &bus, bm_client client)
 {
 	const u32 chunk = m_regs[BM_CHUNK_0_VAL / 4];
 
-	if ((client == BM_PTR) && (chunk & BM_PTR_FORCE_TO_PCI))
+	if ((client == BM_PTR) && ((chunk & BM_PTR_FORCE_TO_PCI) || !(m_chip_flags & CHIP_AGP)))
 	{
 		bus = addr;
 		return true;
@@ -4171,7 +4205,7 @@ bool ati_rage128_device::card_to_bus(u32 addr, u32 &bus, bm_client client)
 	if (!force_pci && BIT(m_regs[PCI_GART_PAGE / 4], 0))
 	{
 		// AGP: the chipset GART translates the AGP aperture
-		bus = m_regs[AGP_BASE / 4] + m_regs[AGP_APER_OFFSET / 4] + offset;
+		bus = m_regs[AGP_BASE / 4] + offset;
 	}
 	else
 	{
@@ -4325,6 +4359,8 @@ bool ati_rage128_device::wait_done(u32 edges) const
 		return false;
 	if ((wait & WAIT_CRTC_VLINE) && !m_trig_inside)
 		return false;
+	if ((wait & WAIT_BM_VIP3) && dma_busy())
+		return false;
 	if ((wait & WAIT_CMDFIFO) && (cce_waiting() < std::max<u32>(BIT(wait, 20, 7), 1)))
 		return false;
 	return true;
@@ -4465,6 +4501,7 @@ void ati_rage128_device::cce_start_indirect(u32 addr, u32 dwords)
 		return;
 	}
 	LOGCCE("indirect buffer at %08x, %u dwords\n", addr, dwords);
+	addr &= ~7U;        // a real card fetches 8 bytes at a time
 	gart_flush();
 
 	ib_state &ib = m_ib[m_ib_level++];
