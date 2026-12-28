@@ -162,7 +162,7 @@ struct raster_state
 	s32 lod_bias;           // taken off the level of detail, in 2^-23 levels
 	u32 tex_amask;          // forced texture alpha when TEX_MAP_ALPHA_IN_TEXTURE is clear
 	int shade;              // SHADE_SOLID, SHADE_FLAT or SHADE_GOURAUD
-	int flat_vertex;        // vertex giving the colour in flat shading
+	int flat_vertex;        // vertex giving the colour in flat shading: 0 first (see queue_prim()), 2 last
 	u32 solid_color;        // SOLID_COLOR, for solid shading
 	u32 fpu_setup;
 	float subpixels;        // positions a pixel, 4 or 16
@@ -252,6 +252,7 @@ struct queued_prim
 {
 	u8 kind;
 	bool swapped;           // see queue_prim()
+	u8 first;
 	u32 state;
 	vertex3d v[3];
 };
@@ -411,8 +412,9 @@ public:
 	void setup_raster_state();
 	const raster_state &state() const { return m_rs; }
 	// swapped: the setup engine has a triangle's last two vertices in each other's places, which
-	// decides ties between them
-	void queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false);
+	// decides ties between them.  first: which of the three gives a triangle its colour if it's
+	// flat shaded by the first vertex
+	void queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false, u8 first = 0);
 	float prim_clocks(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2) const;   // the time it takes on a card
 	void kick_full_batch() { if (m_pending->prims.size() >= RENDER_BATCH_PRIMS) kick_render(); }
 	void kick_if_idle();    // or full: more will follow soon
@@ -589,7 +591,7 @@ private:
 	static void apply_solid_color(const raster_state &rs, vertex3d &v);
 	static void direct_st(const raster_state &rs, vertex3d &v);
 	static void place(const raster_state &rs, vertex3d &v);
-	u32 draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, bool swapped, int band, int bands, const puml::compiled *block = nullptr);
+	u32 draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, bool swapped, u8 first, int band, int bands, const puml::compiled *block = nullptr);
 	std::string puml_key(const raster_state &rs) const;
 	bool puml_generate(const raster_state &rs, puml::block &b) const;
 	const puml::compiled *puml_block(const raster_state &rs);

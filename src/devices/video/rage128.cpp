@@ -5023,10 +5023,12 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	const size_t n = verts.size();
 	if (prim >= 4)      // lines and points don't show it
 		m_engine_work += float(n) * float(vertex_dwords(vc_format)) * CLOCKS_VERTEX_DWORD;
-	auto draw = [this] (u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false) {
+	auto draw = [this] (u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false, u8 first = 0) {
 		m_engine_work += m_renderer->prim_clocks(kind, v0, v1, v2);
-		m_renderer->queue_prim(kind, v0, v1, v2, swapped);
+		m_renderer->queue_prim(kind, v0, v1, v2, swapped, first);
 	};
+	// The "first" vertex of flat shading is Direct3D's: the oldest in a strip, and the one after
+	// the middle in a fan (pcipoke, rage128_3d_tri.py r128_tri_prim).
 	switch (prim)
 	{
 	case 1:     // points
@@ -5048,13 +5050,13 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 		break;
 	case 5:     // fan: a new vertex takes the place of the older of the last two (pcipoke, rage128_scenes.py)
 		for (size_t i = 1; i + 1 < n; i++)
-			draw(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1], !(i & 1));
+			draw(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1], !(i & 1), 1);
 		break;
 	case 6:     // strip
 		for (size_t i = 0; i + 2 < n; i++)
 		{
 			if (i & 1)
-				draw(PRIM_TRIANGLE, verts[i + 1], verts[i], verts[i + 2]);
+				draw(PRIM_TRIANGLE, verts[i + 1], verts[i], verts[i + 2], false, 1);
 			else
 				draw(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
 		}

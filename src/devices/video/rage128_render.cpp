@@ -293,7 +293,7 @@ void renderer::log_progress(u32 frame_count)
     memory are drawn on the emulation thread, since only it may touch the bus.
 ***************************************************************************/
 
-void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped)
+void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped, u8 first)
 {
 	if (m_rs.sync)
 	{
@@ -306,7 +306,7 @@ void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const
 		{
 			const puml::compiled *const block = puml_block(m_rs);
 			const osd_ticks_t start = (VERBOSE & LOG_PERF) ? osd_ticks() : 0;
-			const u32 pixels = draw_triangle(m_rs, v0, v1, v2, swapped, 0, 1, block);
+			const u32 pixels = draw_triangle(m_rs, v0, v1, v2, swapped, first, 0, 1, block);
 			if (VERBOSE & LOG_PERF)
 			{
 				const u32 id = perf_state_id(m_rs, block);
@@ -346,6 +346,7 @@ void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const
 	queued_prim &p = batch.prims.emplace_back();
 	p.kind = kind;
 	p.swapped = swapped;
+	p.first = first;
 	p.state = u32(batch.states.size() - 1);
 	p.v[0] = v0;
 	p.v[1] = v1;
@@ -957,7 +958,7 @@ void renderer::render_batch_band(const render_batch &batch, int band, int bands)
 		u32 pixels = 0;
 		switch (p.kind)
 		{
-		case PRIM_TRIANGLE: pixels = draw_triangle(batch.states[p.state], p.v[0], p.v[1], p.v[2], p.swapped, band, bands, batch.blocks[p.state]); break;
+		case PRIM_TRIANGLE: pixels = draw_triangle(batch.states[p.state], p.v[0], p.v[1], p.v[2], p.swapped, p.first, band, bands, batch.blocks[p.state]); break;
 		case PRIM_LINE: draw_line3d(batch.states[p.state], p.v[0], p.v[1], batch.states[p.state].flat_vertex ? p.v[1] : p.v[0], band, bands); break;
 		case PRIM_FILL: do_fill(batch.fills[p.state], band, bands); break;
 		default: draw_point(batch.states[p.state], p.v[0], p.v[0], band, bands); break;
@@ -2274,7 +2275,7 @@ depth_plane renderer::setup_depth(const raster_state &rs, const vertex3d &v0, co
 }
 
 // Only this band's rows are drawn: rows go to the bands in 16-line stripes.
-u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, bool swapped, int band, int bands, const puml::compiled *block)
+u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, bool swapped, u8 first, int band, int bands, const puml::compiled *block)
 {
 	// The setup engine cuts positions to its sub-pixel grid before anything else, so
 	// edges and every interpolated value follow the moved vertices.  With quarter pixels
@@ -2294,6 +2295,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	// back and front face functions in bits 2:1 and 4:3, bit 18 draws every face solid)
 	const bool ccw_front = BIT(rs.fpu_setup, 0);
 	const bool front = ccw_front ? (area < 0.0f) : (area > 0.0f);
+	const int flat_vertex = (rs.flat_vertex == 2) ? 2 : first;
 	const int face_fn = BIT(rs.fpu_setup, 18) ? 3 : (front ? BIT(rs.fpu_setup, 3, 2) : BIT(rs.fpu_setup, 1, 2));
 	switch (face_fn)
 	{
@@ -2302,8 +2304,8 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	case 1:
 	case 2:
 	{
-		const vertex3d &c = (rs.flat_vertex == 2) ? p2 : p0;
 		const vertex3d *const p[4] = { &p0, &p1, &p2, &p0 };
+		const vertex3d &c = *p[flat_vertex];
 		for (int i = 0; i < 3; i++)
 		{
 			if (face_fn == 1)
@@ -2316,7 +2318,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	}
 
 	// flat colour source; the fog factor is still interpolated
-	vertex3d flat = (rs.flat_vertex == 1) ? v1 : (rs.flat_vertex == 2) ? v2 : v0;
+	vertex3d flat = (flat_vertex == 1) ? v1 : (flat_vertex == 2) ? v2 : v0;
 	if (rs.shade == SHADE_SOLID)
 		apply_solid_color(rs, flat);
 	const bool gouraud = rs.shade == SHADE_GOURAUD;
