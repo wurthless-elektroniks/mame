@@ -258,6 +258,8 @@ private:
 	s32 m_cfg_htotal, m_cfg_vtotal, m_cfg_hdisp, m_cfg_vdisp;  // last screen configuration, rebuilt after loading
 	u32 m_cfg_pclk;
 	emu_timer *m_vline_timer;
+	emu_timer *m_vsync_timer;
+	emu_timer *m_idle_timer;    // looks for the engine to go idle once GUI_IDLE has been acknowledged
 	emu_timer *m_flip_timer;
 	bool m_trig_inside;         // the raster is in the CRTC_GUI_TRIG_VLINE window
 	emu_timer *m_trig_timer;
@@ -367,6 +369,9 @@ private:
 	void vblank_w(int state);
 	TIMER_CALLBACK_MEMBER(vline_tick);
 	void arm_vline_timer();
+	TIMER_CALLBACK_MEMBER(vsync_tick);
+	void arm_vsync_timer();
+	TIMER_CALLBACK_MEMBER(idle_tick);
 	void update_flip();
 	void finish_flip();
 	void trig_lines(int &enter, int &leave) const;
@@ -425,6 +430,7 @@ private:
 	bool wait_done(u32 edges) const;
 	bool held_up() const { return m_stalled || m_engine_behind; }
 	bool engine_busy() const { return m_engine_free > machine().time(); }
+	bool gui_active() const { return held_up() || m_held_count || engine_busy() || ((m_host.active || m_host.npend) && !m_host.packet); }
 	void engine_settle();
 	TIMER_CALLBACK_MEMBER(engine_tick);
 	u32 cce_waiting() const;

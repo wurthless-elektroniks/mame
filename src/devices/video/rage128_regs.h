@@ -279,16 +279,17 @@ enum : int
 	PLL_XCLK_CNTL           = 0x0d,
 	PLL_MPLL_CNTL           = 0x0e,
 	PLL_MCLK_CNTL           = 0x0f,
-	PLL_P2PLL_CNTL          = 0x2a,
-	PLL_P2PLL_REF_DIV       = 0x2b,
-	PLL_P2PLL_DIV_0         = 0x2c,
-	PLL_AGP_PLL_CNTL        = 0x10
+	PLL_AGP_PLL_CNTL        = 0x10,
+	PLL_FCP_CNTL            = 0x12,
+	PLL_PLL_TEST_CNTL       = 0x13
 };
 
 // GEN_INT_CNTL / GEN_INT_STATUS
 inline constexpr u32 INT_CRTC_VBLANK = 1U << 0;
 inline constexpr u32 INT_CRTC_VLINE  = 1U << 1;
 inline constexpr u32 INT_CRTC_VSYNC  = 1U << 2;
+inline constexpr u32 INT_GUI_IDLE    = 1U << 19;
+inline constexpr u32 INT_CNTL_MASK   = 0x010f'000f;     // the bits GEN_INT_CNTL keeps
 
 // CRTC_OFFSET
 inline constexpr u32 CRTC_OFFSET_PENDING = 1U << 30;     // reads set until the flip is done
@@ -370,7 +371,11 @@ inline constexpr u32 BM_CMD_EOL = 1U << 31;
 // ATI's NT miniport falls back to reference divider 64 and a 118-236 MHz VCO for it.
 inline constexpr u32 REF_CLOCK = 29'498'000;
 inline constexpr u32 REF_DIV_DEFAULT = 0x40;
+inline constexpr u32 PCI_CLOCK = 33'333'333;
 inline constexpr double VCO_MIN = 118'000'000.0, VCO_MAX = 236'000'000.0;
+
+// CONFIG_CNTL bits 20:16 on the Apple Rage 128 GL, whose PCI revision is 0
+inline constexpr u32 CHIP_REVISION = 2;
 
 // Card address of the AGP/GART window.  Linux (R128_AGP_OFFSET) and Mac OS X both
 // put GART memory at 32 MiB in the card's address space.
@@ -382,8 +387,8 @@ inline constexpr u32 PLL_CNTL_RESET = 1U << 0;
 inline constexpr u32 PLL_CNTL_SLEEP = 1U << 1;
 inline constexpr u32 PLL_CNTL_NOREAD = 0x38;
 
-// PPLL post divider encoding; value 5 is reserved (assumed /16 as on later ATI parts)
-inline constexpr int PLL_POST_DIV[8] = { 1, 2, 4, 8, 3, 16, 6, 12 };
+// PPLL post divider encoding.  5 is reserved and gives the PCI clock on a real card.
+inline constexpr int PLL_POST_DIV[8] = { 1, 2, 4, 8, 3, 0, 6, 12 };
 
 // bytes per pixel for each engine datatype (0 means unsupported)
 inline constexpr int DTYPE_BYTES[16] = { 0, 0, 1, 2, 2, 3, 4, 1, 1, 1, 0, 2, 2, 0, 4, 2 };

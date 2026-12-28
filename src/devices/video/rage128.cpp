@@ -89,8 +89,9 @@
             - GUI DMA register names (BM_QUEUE_STATUS 0xa10, 0xa50 table
               pointer) and the descriptor direction
             - chip revisions: the Win9x driver only knows Rage 128 GL/VR
-              revisions 2 and 3, but the Apple card reports revision 0
-              (confirmed on hardware for the Apple card)
+              revisions 2 and 3.  The Apple card's PCI revision is 0 and its
+              CONFIG_CNTL says 2 (confirmed on hardware); the other variants
+              are assumed to match
             - colour brushes from packets at 24 bpp
             - 0x740 reporting free FIFO entries in its low byte, as Mac OS 9
               takes it.  It doesn't on a real card, and what it is isn't known
@@ -127,6 +128,8 @@
         - the PLL reference crystal (29.498 MHz, FEI CXO-52B)
         - the CCE in PIO mode: the microcode store, FREERUN, the FIFO window
           and the FIFO depths (pcipoke, rage128_cce_pio.py)
+        - reset values, the PLL registers and post dividers, and the CRTC and
+          GUI_IDLE interrupts (pcipoke, rage128_power.py)
         - when CRTC_OFFSET flips take effect, with OFFSET_FLIP_CNTL and
           OFFSET_LOCK; WAIT_UNTIL and the CRTC_GUI_TRIG_VLINE window (pcipoke,
           rage128_wait_until.py)
@@ -584,6 +587,8 @@ void ati_rage128_device::device_start()
 	m_host.span_lo = m_host.span_hi = 0;
 	std::fill(std::begin(m_host_ring), std::end(m_host_ring), 0);
 	m_vline_timer = timer_alloc(FUNC(ati_rage128_device::vline_tick), this);
+	m_vsync_timer = timer_alloc(FUNC(ati_rage128_device::vsync_tick), this);
+	m_idle_timer = timer_alloc(FUNC(ati_rage128_device::idle_tick), this);
 	m_flip_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
 	m_trig_timer = timer_alloc(FUNC(ati_rage128_device::raster_tick), this);
 	m_engine_timer = timer_alloc(FUNC(ati_rage128_device::engine_tick), this);
@@ -741,18 +746,25 @@ void ati_rage128_device::device_reset()
 	std::fill(std::begin(m_regs), std::end(m_regs), 0);
 	std::fill(std::begin(m_pll), std::end(m_pll), 0);
 
-	// configuration straps and read-only registers
+	// As read from the Apple PCI card, before anything had written to it.  A PCI reset
+	// leaves most of the 2D engine's registers and the brush alone, and they hold
+	// garbage at power-on; here they start from something sensible.
 	m_regs[CONFIG_CNTL / 4] = 0;
-	m_regs[CONFIG_XSTRAP / 4] = 0;
-	m_regs[CONFIG_BONDS / 4] = 0;
-	m_regs[MEM_CNTL / 4] = 0x0000'0001;      // SDR SGRAM
-	m_regs[BUS_CNTL / 4] = 1U << 6;         // bus mastering disabled
-	m_regs[AGP_APER_OFFSET / 4] = 0;
-	m_regs[PCI_GART_PAGE / 4] = (m_chip_flags & CHIP_AGP) ? 1 : 0;
-	m_regs[BM_CHUNK_0_VAL / 4] = 0;
+	m_regs[CONFIG_XSTRAP / 4] = 0x0000'2442;
+	m_regs[CONFIG_BONDS / 4] = 0x0000'000e;
+	m_regs[MEM_CNTL / 4] = 0x0800'0300;
+	m_regs[BUS_CNTL / 4] = 0x880f'4f41;     // bus mastering disabled (bit 6)
+	m_regs[AGP_CNTL / 4] = 0x0070'0000;
+	m_regs[AGP_APER_OFFSET / 4] = 0;        // 0x02000000 on the card; see the TODO about it
+	m_regs[PCI_GART_PAGE / 4] = 1;          // PCI GART disabled
+	m_regs[BM_CHUNK_0_VAL / 4] = 0x0000'00ff;
+	m_regs[SURFACE_DELAY / 4] = 0x0000'0131;
 	m_regs[DAC_CNTL / 4] = 0xff00'0000;      // DAC mask all on
-	m_regs[CRTC_EXT_CNTL / 4] = 0;
-	m_regs[CRTC_GEN_CNTL / 4] = 0;          // VGA mode
+	m_regs[CRTC_EXT_CNTL / 4] = 0x00e0'0000;
+	m_regs[CRTC_GEN_CNTL / 4] = 0x0400'0000; // VGA mode, memory requests off
+	m_regs[OV0_SCALE_CNTL / 4] = 0x80ff'0000;
+	m_regs[PC_GUI_MODE / 4] = 0x0000'0102;
+	m_regs[TRI_LIN_CNTL / 4] = 0x0000'00f0;
 	m_regs[PM4_BUFFER_CNTL / 4] = 0;        // non-PM4
 	m_regs[PM4_MICRO_CNTL / 4] = PM4_MICRO_FREERUN; // Mac OS 9 relies on this
 	m_regs[PLANE_3D_MASK_C / 4] = 0xffff'ffff;
@@ -764,20 +776,24 @@ void ati_rage128_device::device_reset()
 	m_regs[MEM_SDRAM_MODE_REG / 4] = 0x0030'0000;   // as read from a real card at power-on
 
 	// The PLL control registers power up asleep and held in reset, as on a real
-	// card.  The dividers resemble a BIOS-initialised card instead, so that
-	// drivers which read them back (Linux on PowerPC does) get sane numbers.  The
-	// reference divider is the one ATI's NT miniport uses for a 29.5 MHz crystal.
-	m_pll[PLL_PPLL_CNTL] = PLL_CNTL_RESET | PLL_CNTL_SLEEP;
-	m_pll[PLL_XPLL_CNTL] = PLL_CNTL_RESET | PLL_CNTL_SLEEP;
-	m_pll[PLL_MPLL_CNTL] = PLL_CNTL_RESET | PLL_CNTL_SLEEP;
+	// card.  The dividers and clock sources, 0 on a real card, resemble a
+	// BIOS-initialised card instead, so that drivers which read them back (Linux on
+	// PowerPC does) get sane numbers.  The reference divider is the one ATI's NT
+	// miniport uses for a 29.5 MHz crystal.
+	m_pll[PLL_CLK_PIN_CNTL] = 0x0000'00f7;
+	m_pll[PLL_PPLL_CNTL] = 0x0000'cc00 | PLL_CNTL_RESET | PLL_CNTL_SLEEP;
+	m_pll[PLL_XPLL_CNTL] = 0x0000'cc00 | PLL_CNTL_RESET | PLL_CNTL_SLEEP;
+	m_pll[PLL_XDLL_CNTL] = 0x000b'000b;
+	m_pll[PLL_MPLL_CNTL] = 0x0000'cc00 | PLL_CNTL_RESET | PLL_CNTL_SLEEP;
 	m_pll[PLL_AGP_PLL_CNTL] = 0x0c77'0000;
+	m_pll[PLL_FCP_CNTL] = 0x0000'0404;
+	m_pll[PLL_PLL_TEST_CNTL] = 0x0000'0200;
 	m_pll[PLL_PPLL_REF_DIV] = REF_DIV_DEFAULT;
 	m_pll[PLL_PPLL_DIV_3] = 0x0003'01b5;     // VCO 201.4 MHz / 8 = 25.18 MHz
 	m_pll[PLL_VCLK_ECP_CNTL] = 0x0000'0003;  // VCLK from PPLL, ECP divider 1
 	m_pll[PLL_X_MPLL_REF_FB_DIV] = 0x004c'4c1e;
 	m_pll[PLL_XCLK_CNTL] = 0x0000'0002;
 	m_pll[PLL_MCLK_CNTL] = 0x0000'0000;
-	m_pll[PLL_P2PLL_REF_DIV] = REF_DIV_DEFAULT;
 
 	m_vga->set_dac_cntl(m_regs[DAC_CNTL / 4]);
 	m_vga->set_banks(0, 0);
@@ -811,6 +827,8 @@ void ati_rage128_device::device_reset()
 
 	gui_power_on();
 	m_vline_timer->adjust(attotime::never);
+	m_vsync_timer->adjust(attotime::never);
+	m_idle_timer->adjust(attotime::never);
 	m_flip_timer->adjust(attotime::never);
 	m_trig_timer->adjust(attotime::never);
 	update_irq();
@@ -1138,12 +1156,13 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return pll_r(m_regs[CLOCK_CNTL_INDEX / 4] & 0x3f);
 
 	case GEN_INT_STATUS:
-		return m_int_status;
+		return m_int_status | (gui_active() ? 0 : INT_GUI_IDLE);
 
 	case CRTC_STATUS:
 	{
 		const bool vblank = m_native_mode ? m_screen->vblank() : m_vga->vga_mode_vblank();
-		return (vblank ? 1 : 0) | (m_crtc_vblank_save ? 2 : 0);
+		// bit 2 is set in odd lines and bit 3 in odd frames, which here start with line 0
+		return (vblank ? 1 : 0) | (m_crtc_vblank_save ? 2 : 0) | (BIT(m_screen->vpos(), 0) << 2) | (BIT(m_frame_count - (vblank ? 1 : 0), 0) << 3);
 	}
 
 	case CRTC_VLINE_CRNT_VLINE:
@@ -1198,8 +1217,8 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 		return m_vga->palette_data_r();
 
 	case CONFIG_CNTL:
-		// chip revision in bits 20:16
-		return (m_regs[reg / 4] & 0x0000'ffff) | (u32(revision & 0x1f) << 16);
+		// chip revision in bits 20:16, not the PCI revision
+		return (m_regs[reg / 4] & 0x0000'ffff) | (CHIP_REVISION << 16);
 
 	case CONFIG_MEMSIZE:
 		return m_vram_size;
@@ -1470,7 +1489,7 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		return;
 
 	case GEN_INT_CNTL:
-		m_regs[reg / 4] = val;
+		m_regs[reg / 4] = val & INT_CNTL_MASK;
 		update_irq();
 		return;
 
@@ -1501,6 +1520,8 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		m_regs[reg / 4] = val;
 		if (old != val)
 			update_mode();
+		if (reg == CRTC_V_SYNC_STRT_WID)
+			arm_vsync_timer();
 		return;
 
 	case CRTC_OFFSET:
@@ -2028,19 +2049,25 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 
 u32 ati_rage128_device::pll_r(int index)
 {
-	return m_pll[index & 0x3f];
+	return m_pll[index & 0x1f];
 }
 
 void ati_rage128_device::pll_w(int index, u32 data)
 {
-	index &= 0x3f;
+	index &= 0x1f;      // the registers repeat from 0x20
 	LOGCRTC("%s: PLL[%02x] = %08x\n", machine().describe_context(), index, data);
 	switch (index)
 	{
 	case PLL_PPLL_REF_DIV:
-	case PLL_P2PLL_REF_DIV:
 		// atomic updates complete immediately, so the update bit never reads back as set
 		m_pll[index] = data & ~0x8000;
+		break;
+
+	case PLL_PPLL_DIV_0:
+	case PLL_PPLL_DIV_0 + 1:
+	case PLL_PPLL_DIV_0 + 2:
+	case PLL_PPLL_DIV_3:
+		m_pll[index] = data & 0x0007'07ff;  // the update bit here too
 		break;
 
 	case PLL_PPLL_CNTL:
@@ -2062,13 +2089,18 @@ void ati_rage128_device::pll_w(int index, u32 data)
 double ati_rage128_device::pixel_clock() const
 {
 	const double ref = REF_CLOCK;
-	if ((m_pll[PLL_VCLK_ECP_CNTL] & 3) != 3)
+	const u32 source = m_pll[PLL_VCLK_ECP_CNTL] & 3;
+	if (source == 0)
+		return PCI_CLOCK / 8.0;     // as measured
+	if (source != 3)
 		return ref;
 
 	const int sel = BIT(m_regs[CLOCK_CNTL_INDEX / 4], 8, 2);
 	const u32 div = m_pll[PLL_PPLL_DIV_0 + sel];
 	const u32 fb = div & 0x7ff;
 	const int post = PLL_POST_DIV[BIT(div, 16, 3)];
+	if (!post)
+		return PCI_CLOCK;           // reserved in the manual; gives the PCI clock on a real card
 	const u32 ref_div = m_pll[PLL_PPLL_REF_DIV] & 0x3ff;
 	if (!fb || !ref_div)
 		return 25'175'000.0;
@@ -2129,12 +2161,22 @@ void ati_rage128_device::update_mode()
 	LOGCRTC("native mode %dx%d (total %dx%d), %.3f MHz, format %d\n", hdisp, vdisp, htotal, vtotal, pclk / 1e6, BIT(gen, 8, 3));
 
 	arm_vline_timer();
+	arm_vsync_timer();
 	arm_trig_timer();
 	update_flip();
 }
 
+// The status bits latch whether they're enabled or not, and the interrupt line follows
+// the enabled ones.  The CRTC's come up once at their line and stay clear once
+// acknowledged, even in the same line; GUI_IDLE comes up whenever the engine is idle, so
+// it can only be acknowledged while the engine is busy.
 void ati_rage128_device::update_irq()
 {
+	if (!gui_active())
+		m_int_status |= INT_GUI_IDLE;
+	else if (!(m_int_status & INT_GUI_IDLE))
+		m_idle_timer->adjust(std::max(m_engine_free - machine().time(), attotime::from_usec(20)));
+
 	const bool state = (m_int_status & m_regs[GEN_INT_CNTL / 4]) != 0;
 	if (state != m_irq_state)
 	{
@@ -2151,13 +2193,39 @@ void ati_rage128_device::vblank_w(int state)
 	m_frame_count++;
 	m_crtc_vblank_save = true;
 
-	m_int_status |= INT_CRTC_VBLANK | INT_CRTC_VSYNC;
+	m_int_status |= INT_CRTC_VBLANK | (m_native_mode ? 0 : INT_CRTC_VSYNC);
 	update_irq();
 #ifdef RAGE128_CAPTURE
 	capture_vblank();
 #endif
 }
 
+TIMER_CALLBACK_MEMBER(ati_rage128_device::idle_tick)
+{
+	update_irq();
+}
+
+// VSYNC comes up at the end of the line in CRTC_V_SYNC_STRT_WID, well after VBLANK
+void ati_rage128_device::arm_vsync_timer()
+{
+	const int line = m_regs[CRTC_V_SYNC_STRT_WID / 4] & 0x7ff;
+	if (!m_native_mode || (line >= m_screen->height()))
+		m_vsync_timer->adjust(attotime::never);
+	else
+		m_vsync_timer->adjust(m_screen->time_until_pos((line + 1) % m_screen->height()));
+}
+
+TIMER_CALLBACK_MEMBER(ati_rage128_device::vsync_tick)
+{
+	if (m_native_mode)
+	{
+		m_int_status |= INT_CRTC_VSYNC;
+		update_irq();
+		m_vsync_timer->adjust(m_screen->frame_period());
+	}
+}
+
+// VLINE comes up at the end of its line, so also if it's set to the current one
 void ati_rage128_device::arm_vline_timer()
 {
 	const int line = m_regs[CRTC_VLINE_CRNT_VLINE / 4] & 0x7ff;
@@ -2166,7 +2234,7 @@ void ati_rage128_device::arm_vline_timer()
 		m_vline_timer->adjust(attotime::never);
 		return;
 	}
-	m_vline_timer->adjust(m_screen->time_until_pos(line));
+	m_vline_timer->adjust(m_screen->time_until_pos((line + 1) % m_screen->height()));
 }
 
 TIMER_CALLBACK_MEMBER(ati_rage128_device::vline_tick)
@@ -2703,6 +2771,7 @@ void ati_rage128_device::gui_power_on()
 // compare and aux scissors all survive it (pcipoke, rage128_2d.py
 // r128_engine_reset).  Only state that can't be read goes: a host data
 // transfer in progress, the packet parser, and a WAIT_UNTIL with what's behind it.
+// It also sets FREERUN, as a PCI reset does (pcipoke, rage128_power.py).
 void ati_rage128_device::gui_reset()
 {
 	// A transfer stopped partway through a row loses the aligned 16 bytes of VRAM
@@ -2723,6 +2792,7 @@ void ati_rage128_device::gui_reset()
 	m_engine_work = 0.0f;
 	m_held_head = m_held_count = 0;
 	m_ib_level = 0;
+	m_regs[PM4_MICRO_CNTL / 4] |= PM4_MICRO_FREERUN;
 }
 
 // DP_GUI_MASTER_CNTL is an alias for fields of DP_DATATYPE and DP_MIX, plus
