@@ -1160,13 +1160,227 @@ void renderer::host_rows(const host_job &j, int first, int last)
 	}
 }
 
+// The scaler is the 3D engine's texture unit walking a rectangle.  Texel formats, the filter,
+// combining, blending, the alpha test, the colour key, the alpha mask and dithering are those of
+// 3D, by the same registers (pcipoke, rage128_2d_scaler.py).  The registers must be up to date,
+// the 3D context's copies of the 2D ones too.  Only wants the destination's place and size.
+bool renderer::setup_scale(scale_job &j, u64 &src_lo, u64 &src_hi)
+{
+	setup_raster_state();
+	j.rs = m_rs;
+	const u32 texcntl = m_regs[TEX_CNTL_C / 4], misc = m_regs[MISC_3D_STATE_CNTL_REG / 4];
+	const u32 pitch = m_regs[SCALE_PITCH / 4], size = m_regs[SCALE_SRC_HEIGHT_WIDTH / 4];
+	const texunit &tu = j.rs.tex[0];
+
+	j.gradient = false;
+	j.src_fmt = tu.fmt;
+	j.dtype = j.rs.dst_type;
+	j.bpp = j.rs.dst_bpp;
+	j.replicate = BIT(misc, 10);
+
+	// SCALE_PITCH bits 20:17 pick one of the 3D engine's offsets, the first one being SCALE_OFFSET_0;
+	// bits 31:30 double the pitch, or double it twice.  3 does nothing.
+	const int slot = BIT(pitch, 17, 4), times = BIT(pitch, 30, 2);
+	const u32 offset = m_regs[((slot < 11) ? (PRIM_TEX_0_OFFSET_C / 4 + slot) : (SEC_TEX_0_OFFSET_C / 4 + slot - 11))];
+	j.src_base = offset & TEX_OFFSET_MASK;
+	j.src_tiled = BIT(offset, 31);
+	j.src_pitch = ((pitch & 0x1ff) * 8) << ((times == 3) ? 0 : times);
+
+	const int bits = TEXEL_BITS[j.src_fmt];
+	if ((j.w <= 0) || (j.h <= 0) || !j.bpp || !bits || !j.src_pitch)
+		return false;
+
+	// Past the size in SCALE_SRC_HEIGHT_WIDTH the last texel repeats.  0 is no end.
+	j.last_u = ((size & 0xfff) - 1) & 0xfff;
+	j.last_v = (BIT(size, 16, 11) - 1) & 0x7ff;
+	j.u0 = m_regs[SCALE_HACC / 4];
+	j.v0 = m_regs[SCALE_VACC / 4];
+	j.x_inc = m_regs[SCALE_X_INC / 4];
+	j.y_inc = m_regs[SCALE_Y_INC / 4];
+
+	// The keys don't need the texture switched on here, but the alpha mask does nothing with
+	// texture alpha switched off.
+	j.rs.key.fn = (texcntl & TEX_CHROMA_KEY_ENABLE) ? BIT(misc, 30, 2) : 0;
+	j.rs.key.mask = (texcntl & TEX_AMASK_ENABLE) && !j.rs.tex_amask;
+	const bool palettised = (j.src_fmt == 1) || (j.src_fmt == 2) || (j.src_fmt == 10);
+	if (palettised)
+		std::copy_n(m_tex_palette, std::size(j.rs.palette), j.rs.palette);
+
+	// 3D drawing can leave its wrap mode for T here, and it counts.  Mode 3 mixes in the border
+	// colour, and does so everywhere.  No other bit of PRIM_TEX_CNTL_C changes anything.
+	j.border_row = tu.t_mode == TEX_BORDER;
+
+	// combining function 0 is the texel, for colour and alpha
+	j.plain = !(tu.combine & 0x0003'c00f) && !j.rs.key.on() && !j.rs.alpha_test && !j.rs.blend;
+
+	// the memory the source may take: the rows and columns walked, and one more of each for the filter
+	auto walked = [] (u32 start, u32 inc, int n, u32 limit, u32 last, u32 &lo, u32 &hi) {
+		const s64 a = start & (limit - 1), b = a + s64(s32(inc)) * (n - 1);
+		const bool wraps = (b < 0) || (b >= limit);
+		lo = wraps ? 0 : std::min<u32>(std::min(a, b) >> 16, last);
+		hi = wraps ? last : std::min<u32>((std::max(a, b) >> 16) + 1, last);
+	};
+	u32 u_lo, u_hi, v_lo, v_hi;
+	walked(j.u0, j.x_inc, j.w, 1U << 28, j.last_u, u_lo, u_hi);
+	walked(j.v0, j.y_inc, j.h, 1U << 27, j.last_v, v_lo, v_hi);
+	if (j.src_tiled)
+	{
+		v_lo &= ~15U;
+		v_hi |= 15;
+	}
+	const u64 pitch_bytes = (u64(j.src_pitch) * bits) >> 3;
+	src_lo = u64(j.src_base) + v_lo * pitch_bytes;
+	src_hi = u64(j.src_base) + v_hi * pitch_bytes + std::max<u64>(pitch_bytes, ((u64(u_hi) + 2) * bits) >> 3);
+	if (j.src_tiled)
+		src_hi = u64(j.src_base) + (v_hi + 1 + 16) * pitch_bytes;       // tiles swapped with their neighbours
+	const bool linear = !j.src_tiled && (src_hi <= AGP_WINDOW_BASE) && (src_hi <= u64(m_vram_mask) + 1);
+	j.direct16 = linear && (bits == 16) && !texel_paired(j.src_fmt);
+
+	// the common copy: unpacking the texels and packing them again would change nothing
+	j.raw = linear && j.plain && j.replicate && (j.src_fmt == j.dtype)
+			&& ((j.dtype == 6) || (((j.dtype == 3) || (j.dtype == 4) || (j.dtype == 15)) && !j.rs.dither && !j.rs.round_color));
+	j.raw_alpha = !j.rs.tex_amask ? 0 : (j.dtype == 3) ? 0x8000 : (j.dtype == 6) ? 0xff00'0000 : (j.dtype == 15) ? 0xf000 : 0;
+	return true;
+}
+
+// With SCALE_3D_FN 2 or 3 the interpolators give a rectangle its colours, by steps and starts from
+// the registers (pcipoke, rage128_2d_gradient.py).  Textures and the combiner have no part in it.
+// Drawn right to left or bottom to top the steps go that way; it's turned round here.
+bool renderer::setup_gradient(scale_job &j, bool leftwards, bool upwards)
+{
+	setup_raster_state();
+	j.rs = m_rs;
+	j.dtype = j.rs.dst_type;
+	j.bpp = j.rs.dst_bpp;
+	if ((j.w <= 0) || (j.h <= 0) || !j.bpp)
+		return false;
+
+	j.gradient = j.replicate = true;
+	j.raw = j.border_row = j.src_tiled = j.direct16 = false;
+	j.raw_alpha = 0;
+	j.src_fmt = 0;
+	j.src_base = j.src_pitch = j.last_u = j.last_v = j.u0 = j.v0 = j.x_inc = j.y_inc = 0;
+	j.plain = !j.rs.alpha_test && !j.rs.blend;
+	for (int i = 0; i < 8; i++)
+	{
+		const u32 *const reg = &m_regs[RED_X_INC / 4 + i * 3];
+		u32 start = reg[2], across = reg[0], down = reg[1];
+		if (leftwards)
+		{
+			start += u32(j.w - 1) * across;
+			across = -across;
+		}
+		if (upwards)
+		{
+			// a card has taken two steps before the first row, and is two units short
+			start += u32(j.h + 1) * down - 0x20;
+			down = -down;
+		}
+		j.plane[i][0] = start;
+		j.plane[i][1] = across;
+		j.plane[i][2] = down;
+	}
+	return true;
+}
+
+// Levels are modulo 512, the last quarter of them being negative.
+color4 renderer::gradient_color(const scale_job &j, int col, int row)
+{
+	auto level = [&j, col, row] (int i) -> int {
+		const int v = BIT(j.plane[i][0] + u32(col) * j.plane[i][1] + u32(row) * j.plane[i][2], 16, 9);
+		return (v >= 384) ? 0 : std::min(v, 255);
+	};
+	color4 c{ level(6), level(0), level(1), level(2) };
+	if (j.rs.specular)
+		for (int i = 1; i < 4; i++)
+			c[i] += level(i + 2);
+	if (j.rs.fog && !j.rs.fog_table)        // table fog hasn't been tried here
+	{
+		const color4 fog = unpack_argb(j.rs.fog_color);
+		const int f = level(7);
+		for (int i = 1; i < 4; i++)
+			c[i] = mix(c[i], fog[i], f);
+	}
+	for (int i = 1; i < 4; i++)
+		c[i] = std::min(c[i], 255);
+	return c;
+}
+
+// What a pixel gets from the source, up to the combiner.  u and v are the texel's position in 1/65536
+// texels, of which the scaler has 12 bits of whole ones across and 11 down.  They're unsigned, so
+// anything left of or above the source is past its end.  Returns false if a key leaves the pixel out.
+bool renderer::scale_texel(const scale_job &j, u32 u, u32 v, color4 &c)
+{
+	const u32 opaque = j.rs.tex_amask;
+	const texel_key &key = j.rs.key;
+	const bool paired = !j.replicate && texel_paired(j.src_fmt);
+	const int x0 = std::min((u >> 16) & 0xfff, j.last_u), y0 = std::min((v >> 16) & 0x7ff, j.last_v);
+
+	auto fetch = [this, &j, &key, paired] (int x, int y, bool &drawn) -> u32 {
+		u32 stored, texel;
+		if (j.direct16)
+		{
+			const u32 addr = j.src_base + u32(y) * j.src_pitch * 2 + u32(x) * 2;
+			stored = get_u16le(&m_vram[addr & m_vram_mask & ~1U]);
+			texel = decode_texel(j.src_fmt, j.rs.tex[0].pal_fmt, stored, j.rs.palette);
+		}
+		else
+		{
+			texel = read_texel(j.src_base, j.src_pitch, x, y, j.src_fmt, j.rs.tex[0].pal_fmt, j.src_tiled, j.rs.palette, &stored);
+		}
+		if (key.on())
+			drawn = !(key.mask && !(texel >> 24)) && ((key.fn < 2) ? !key.fn : (((stored & key.msk) == key.clr) != (key.fn == 3)));
+		return paired ? (0xff00'0000 | stored) : texel;
+	};
+
+	u32 texel;
+	if (j.replicate)
+	{
+		bool drawn = true;
+		texel = fetch(x0, y0, drawn) | opaque;
+		if (!drawn)
+			return false;
+	}
+	else
+	{
+		const int x1 = std::min<int>(x0 + 1, j.last_u), y1 = std::min<int>(y0 + 1, j.last_v);
+		const u32 fx = BIT(u, 12, 4), fy = BIT(v, 12, 4);
+		bool drawn[4] = { true, true, true, true };
+		u32 t[4] = { fetch(x0, y0, drawn[0]), fetch(x1, y0, drawn[1]), fetch(x0, y1, drawn[2]), fetch(x1, y1, drawn[3]) };
+		if (key.on())
+		{
+			// as for textures: the nearest texel decides, and takes the place of any left out
+			const int nearest = BIT(fx, 3) | (BIT(fy, 3) << 1);
+			if (!drawn[nearest])
+				return false;
+			for (int i = 0; i < 4; i++)
+				if (!drawn[i])
+					t[i] = t[nearest];
+		}
+		for (u32 &i : t)
+			i |= opaque;
+		if (j.border_row && (fy >= 8) && (y1 != y0))
+			t[0] = t[1] = j.rs.tex[0].border;
+		texel = filter_texels(t[0], t[1], t[2], t[3], fx, fy);
+		if (paired)     // 4:2:2 is blended as it is, each texel with its own pair's chroma, then converted
+			texel = decode_texel(14, 0, texel, nullptr);
+	}
+
+	c = unpack_argb(texel);
+	// no functions that use the interpolated colour have been tried
+	if (j.rs.tex[0].combine & 0x0003'c00f)
+		c = combine(j.rs.tex[0].combine, true, c, same(255), same(0), unpack_argb(j.rs.const_color));
+	return true;
+}
+
 void renderer::queue_scale(const scale_job &j, u32 src_lo, u32 src_hi, u32 dst_lo, u32 dst_hi)
 {
 	kick_render();
 	render_batch &batch = *m_pending;
 	batch.is_scale = true;
 	batch.scale = j;
-	batch.reads.add(src_lo, src_hi);
+	if (src_hi > src_lo)
+		batch.reads.add(src_lo, src_hi);
 	batch.writes.add(dst_lo, dst_hi);
 	kick_render();
 }
@@ -1199,66 +1413,6 @@ void *renderer::scale_band_callback(void *param, int threadid)
 
 void renderer::scale_rows(const scale_job &j, int first, int last)
 {
-	auto fetch = [this, &j] (int x, int y) -> u32 {
-		if (j.direct16)
-		{
-			const u32 addr = j.src_base + u32(y) * j.src_pitch * 2 + u32(x) * 2;
-			return decode_texel(j.src_fmt, 0, get_u16le(&m_vram[addr & m_vram_mask & ~1U]), m_tex_palette);
-		}
-		return read_texel(j.src_base, j.src_pitch, x, y, j.src_fmt, 0);
-	};
-
-	// alpha comes out as all ones, unless it takes part in blending
-	const u32 raw_alpha = (j.dtype == 3) ? 0x8000 : (j.dtype == 6) ? 0xff00'0000 : (j.dtype == 15) ? 0xf000 : 0;
-
-	// a texel in the destination's format, without blending; u and v are its position
-	// from sx0, sy0 in 1/65536 texels
-	auto converted = [this, &j, &fetch, raw_alpha] (u32 u, u32 v) -> u32 {
-		const int sx = j.sx0 + int(u >> 16), sy = j.sy0 + int(v >> 16);
-		if (j.raw)
-			return read_pixel(j.src_base, j.src_pitch * j.bpp, j.bpp, sx, sy) | raw_alpha;
-		u32 texel;
-		if (j.replicate)
-			texel = fetch(sx, sy);
-		else
-			texel = rgbaint_t::bilinear_filter(fetch(sx, sy), fetch(sx + 1, sy), fetch(sx, sy + 1), fetch(sx + 1, sy + 1), u8(u >> 8), u8(v >> 8));
-		return pack_color(j.dtype, float((texel >> 16) & 0xff), float((texel >> 8) & 0xff), float(texel & 0xff), 255.0f);
-	};
-
-	// The colour a pixel is compared by, see scale_block().  Left of the rectangle, the
-	// row before supplies the pair's other pixel; to the right of it, its last pair.
-	auto compared = [&j, &converted] (int col, int row, u32 color) -> u32 {
-		int c = ((j.dst_x + col) ^ 1) - j.dst_x, r = row;
-		if (c < 0)
-		{
-			c = j.w - 1 - (((j.dst_x + j.w - 1) ^ j.dst_x ^ 1) & 1);
-			r--;
-		}
-		else if (c >= j.w)
-			c -= 2;
-		if ((c < 0) || (r < 0))
-			return color;
-		return converted(j.x_phase + u32(c) * j.x_inc, j.y_phase + u32(r) * j.y_inc);
-	};
-
-	auto put = [this, &j, &compared] (int col, int row, u32 color) {
-		const int x = j.dst_x + col, y = j.dst_y + row;
-		if (!j.fast)
-		{
-			m_client.render_plot(x, y, color);
-			return;
-		}
-		if (j.compare || (j.wmask != ~0U))
-		{
-			const u32 dst = read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile);
-			const u32 keep = j.compare ? m_client.render_compare(j.compare_pair ? compared(col, row, color) : color, dst) : ~0U;
-			if (!keep)
-				return;
-			color = (color & j.wmask & keep) | (dst & ~(j.wmask & keep));
-		}
-		write_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, color, j.dst_tile);
-	};
-
 	// with the fast path only the columns inside the scissor are computed
 	int col0 = 0, col1 = j.w - 1;
 	if (j.fast)
@@ -1266,48 +1420,88 @@ void renderer::scale_rows(const scale_job &j, int first, int last)
 		col0 = std::max<s32>(col0, j.clip_l - j.dst_x);
 		col1 = std::min<s32>(col1, j.clip_r - j.dst_x);
 	}
+	const u32 pixel_mask = (j.bpp >= 4) ? ~0U : ((1U << (j.bpp * 8)) - 1);
+
+	auto source = [this, &j] (int col, int row, u32 u, u32 v, color4 &c) -> bool {
+		if (!j.gradient)
+			return scale_texel(j, u, v, c);
+		c = gradient_color(j, col, row);
+		return true;
+	};
+
+	// The colour a pixel is compared by, if that's the other one of its pair.  Left of the
+	// rectangle, the row before supplies it; to the right of it, its last pair.  A gradient
+	// goes on to the right, and on the left it's the pixel to the right that counts.
+	auto compared = [&j, &source, pixel_mask] (int col, int row, u32 color) -> u32 {
+		int c = ((j.dst_x + col) ^ 1) - j.dst_x, r = row;
+		if (j.gradient)
+		{
+			if (c < 0)
+				c = col + 1;
+		}
+		else if (c < 0)
+		{
+			c = j.w - 1 - (((j.dst_x + j.w - 1) ^ j.dst_x ^ 1) & 1);
+			r--;
+		}
+		else if (c >= j.w)
+			c -= 2;
+		color4 other;
+		if ((c < 0) || (r < 0) || !source(c, r, j.u0 + u32(c) * j.x_inc, j.v0 + u32(r) * j.y_inc, other))
+			return color;
+		u32 unused[2] = { 0, 0 };
+		return pack_pixel(j.rs, other, j.dst_x + c, j.dst_y + r, unused) & pixel_mask;
+	};
 
 	for (int row = first; row < last; row++)
 	{
 		const int y = j.dst_y + row;
 		if (j.fast && ((y < j.clip_t) || (y > j.clip_b)))
 			continue;
-		const u32 v_acc = j.y_phase + u32(row) * j.y_inc;
-		const int sy = j.sy0 + int(v_acc >> 16);
-		u32 h_acc = j.x_phase + u32(col0) * j.x_inc;
-		for (int col = col0; col <= col1; col++, h_acc += j.x_inc)
+		const u32 v = j.v0 + u32(row) * j.y_inc;
+		u32 u = j.u0 + u32(col0) * j.x_inc;
+		u32 error[2] = { 0, 0 };
+		if (j.rs.dither == DITHER_DIFFUSE)
+			diffuse_start(j.rs, j.dst_x + col0, y, error);
+
+		for (int col = col0; col <= col1; col++, u += j.x_inc)
 		{
-			if (!j.blend)
+			const int x = j.dst_x + col;
+			u32 color;
+			if (j.raw)
 			{
-				put(col, row, converted(h_acc, v_acc));
+				const int sx = std::min((u >> 16) & 0xfff, j.last_u), sy = std::min((v >> 16) & 0x7ff, j.last_v);
+				color = read_pixel(j.src_base, j.src_pitch * j.bpp, j.bpp, sx, sy) | j.raw_alpha;
+			}
+			else
+			{
+				color4 c;
+				if (!source(col, row, u, v, c))
+					continue;
+				if (!j.plain)
+				{
+					if (j.rs.alpha_test && !depth_test(j.rs.alpha_func, u32(c[0]), j.rs.alpha_ref))
+						continue;
+					if (j.rs.blend && (j.fast || m_client.render_clip_test(x, y)))
+						blend_pixel(j.rs, c, read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile));
+				}
+				color = pack_pixel(j.rs, c, x, y, error) & pixel_mask;
+			}
+
+			if (!j.fast)
+			{
+				m_client.render_plot(x, y, color);
 				continue;
 			}
-
-			const int x = j.dst_x + col;
-			const int sx = j.sx0 + int(h_acc >> 16);
-			u32 texel;
-			if (j.replicate)
-				texel = fetch(sx, sy);
-			else
-				texel = rgbaint_t::bilinear_filter(fetch(sx, sy), fetch(sx + 1, sy), fetch(sx, sy + 1), fetch(sx + 1, sy + 1), u8(h_acc >> 8), u8(v_acc >> 8));
-
-			float r = float((texel >> 16) & 0xff), g = float((texel >> 8) & 0xff), bl = float(texel & 0xff), a = float(texel >> 24);
-			if (j.fast || m_client.render_clip_test(x, y))
+			if (j.compare || (j.wmask != ~0U))
 			{
-				float dr, dg, db, da;
-				unpack_color(j.dtype, read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile), dr, dg, db, da);
-				const float sv[4] = { r / 255.0f, g / 255.0f, bl / 255.0f, a / 255.0f };
-				const float dv[4] = { dr / 255.0f, dg / 255.0f, db / 255.0f, da / 255.0f };
-				float out[4];
-				for (int ch = 0; ch < 4; ch++)
-				{
-					const float s = sv[ch] * blend_factor(j.sf, ch == 3, sv[0], sv[1], sv[2], sv[3], dv[0], dv[1], dv[2], dv[3], ch);
-					const float d = dv[ch] * blend_factor(j.df, ch == 3, sv[0], sv[1], sv[2], sv[3], dv[0], dv[1], dv[2], dv[3], ch);
-					out[ch] = std::clamp(s + d, 0.0f, 1.0f) * 255.0f;
-				}
-				r = out[0]; g = out[1]; bl = out[2]; a = out[3];
+				const u32 dst = read_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, j.dst_tile);
+				const u32 keep = j.compare ? m_client.render_compare(j.compare_pair ? compared(col, row, color) : color, dst) : ~0U;
+				if (!keep)
+					continue;
+				color = (color & j.wmask & keep) | (dst & ~(j.wmask & keep));
 			}
-			put(col, row, pack_color(j.dtype, r, g, bl, a));
+			write_pixel(j.dst_offset, j.dpitch, j.bpp, x, y, color, j.dst_tile);
 		}
 	}
 }
@@ -1609,9 +1803,6 @@ u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt
 		{
 		case 8: raw = m_vram[addr & m_vram_mask]; break;
 		case 16: raw = get_u16le(&m_vram[addr & m_vram_mask & ~1]); break;
-		case 24:
-			raw = m_vram[addr & m_vram_mask] | (u32(m_vram[(addr + 1) & m_vram_mask]) << 8) | (u32(m_vram[(addr + 2) & m_vram_mask]) << 16);
-			break;
 		default: raw = get_u32le(&m_vram[addr & m_vram_mask & ~3]); break;
 		}
 	}
@@ -1622,7 +1813,6 @@ u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt
 		{
 		case 8: raw = system_read8(addr); break;
 		case 16: raw = (m_client.render_read32(addr & ~3U) >> ((addr & 2) * 8)) & 0xffff; break;
-		case 24: raw = system_read8(addr) | (u32(system_read8(addr + 1)) << 8) | (u32(system_read8(addr + 2)) << 16); break;
 		default: raw = m_client.render_read32(addr & ~3U); break;
 		}
 	}
@@ -1658,8 +1848,7 @@ u32 renderer::decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) co
 		return (BIT(raw, 15) ? 0xff00'0000 : 0) | (u32(pal5bit(raw >> 10)) << 16) | (u32(pal5bit(raw >> 5)) << 8) | pal5bit(raw);
 	case 4:
 		return 0xff00'0000 | (u32(pal5bit(raw >> 11)) << 16) | (u32(pal6bit(raw >> 5)) << 8) | pal5bit(raw);
-	case 5:
-		return 0xff00'0000 | raw;
+	case 5:         // not RGB888, but a byte in blue
 	case 6:
 		return raw;
 	case 7:
@@ -1984,29 +2173,6 @@ u32 renderer::pack_pixel(const raster_state &rs, const color4 &c, int x, int y, 
 	return res;
 }
 
-float renderer::blend_factor(int mode, bool alpha, float sr, float sg, float sb, float sa, float dr, float dg, float db, float da, int chan)
-{
-	const float s[4] = { sr, sg, sb, sa };
-	const float d[4] = { dr, dg, db, da };
-	switch (mode)
-	{
-	case 0: return 0.0f;
-	case 1: return 1.0f;
-	case 2: return s[chan];
-	case 3: return 1.0f - s[chan];
-	case 4: return sa;
-	case 5: return 1.0f - sa;
-	case 6: return da;
-	case 7: return 1.0f - da;
-	case 8: return d[chan];
-	case 9: return 1.0f - d[chan];
-	case 10: return alpha ? 1.0f : std::min(sa, 1.0f - da);
-	case 11: return sa;
-	case 12: return 1.0f - sa;
-	default: return 1.0f;
-	}
-}
-
 // All four channels of a 3D blend function at once.  Codes 13 to 15 are reserved, as is 10 for
 // the destination.
 color4 renderer::blend_factors(int mode, const color4 &s, const color4 &d)
@@ -2027,22 +2193,6 @@ color4 renderer::blend_factors(int mode, const color4 &s, const color4 &d)
 	}
 }
 
-u32 renderer::pack_color(int dtype, float r, float g, float b, float a)
-{
-	const u8 r8 = clamp8(r), g8 = clamp8(g), b8 = clamp8(b), a8 = clamp8(a);
-	switch (dtype)
-	{
-	case 2: case 9: return r8;
-	case 3: return (a8 >= 128 ? 0x8000 : 0) | ((r8 >> 3) << 10) | ((g8 >> 3) << 5) | (b8 >> 3);
-	case 4: return ((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3);
-	case 5: return (u32(r8) << 16) | (u32(g8) << 8) | b8;
-	case 6: return (u32(a8) << 24) | (u32(r8) << 16) | (u32(g8) << 8) | b8;
-	case 7: return (r8 & 0xe0) | ((g8 >> 3) & 0x1c) | (b8 >> 6);
-	case 15: return ((a8 >> 4) << 12) | ((r8 >> 4) << 8) | ((g8 >> 4) << 4) | (b8 >> 4);
-	default: return (u32(a8) << 24) | (u32(r8) << 16) | (u32(g8) << 8) | b8;
-	}
-}
-
 void renderer::unpack_color(int dtype, u32 p, float &r, float &g, float &b, float &a)
 {
 	switch (dtype)
@@ -2054,6 +2204,26 @@ void renderer::unpack_color(int dtype, u32 p, float &r, float &g, float &b, floa
 	case 7: a = 255; r = pal3bit(p >> 5); g = pal3bit(p >> 2); b = pal2bit(p); break;
 	case 15: a = pal4bit(p >> 12); r = pal4bit(p >> 8); g = pal4bit(p >> 4); b = pal4bit(p); break;
 	default: a = (p >> 24) & 0xff; r = (p >> 16) & 0xff; g = (p >> 8) & 0xff; b = p & 0xff; break;
+	}
+}
+
+// a colour blended with the pixel it's drawn over
+void renderer::blend_pixel(const raster_state &rs, color4 &c, u32 old)
+{
+	float dr, dg, db, da;
+	unpack_color(rs.dst_type, old, dr, dg, db, da);
+	const color4 d{ int(da), int(dr), int(dg), int(db) };
+	const color4 sf = blend_factors(rs.blend_src, c, d), df = blend_factors(rs.blend_dst, c, d);
+	for (int i = 0; i < 4; i++)
+	{
+		int v;
+		if (rs.blend_how & 2)
+			v = multiply(c[i], sf[i]) - multiply(d[i], df[i]);
+		else if (blend_by_one(rs.blend_src, rs.blend_dst))
+			v = mix(c[i], d[i], sf[i]);
+		else
+			v = multiply(c[i], sf[i]) + multiply(d[i], df[i]);
+		c[i] = (rs.blend_how & 1) ? (v & 0xff) : clamp255(v);
 	}
 }
 
@@ -2200,23 +2370,7 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 	const u32 old = (rs.blend || rs.rop_dst || (rs.write_mask != ~0U)) ? read_pixel(rs.dst_base, rs.dst_pitch, rs.dst_bpp, x, y, rs.dst_tiled) : 0;
 
 	if (rs.blend)
-	{
-		float dr, dg, db, da;
-		unpack_color(rs.dst_type, old, dr, dg, db, da);
-		const color4 d{ int(da), int(dr), int(dg), int(db) };
-		const color4 sf = blend_factors(rs.blend_src, c, d), df = blend_factors(rs.blend_dst, c, d);
-		for (int i = 0; i < 4; i++)
-		{
-			int v;
-			if (rs.blend_how & 2)
-				v = multiply(c[i], sf[i]) - multiply(d[i], df[i]);
-			else if (blend_by_one(rs.blend_src, rs.blend_dst))
-				v = mix(c[i], d[i], sf[i]);
-			else
-				v = multiply(c[i], sf[i]) + multiply(d[i], df[i]);
-			c[i] = (rs.blend_how & 1) ? (v & 0xff) : clamp255(v);
-		}
-	}
+		blend_pixel(rs, c, old);
 
 	u32 res = pack_pixel(rs, c, x, y, error);
 	if (rs.rop != 0xcc)

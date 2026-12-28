@@ -222,12 +222,16 @@ enum : u32
 	SCALE_VACC              = 0x19ac,
 	SCALE_DST_X_Y           = 0x19b0,
 	SCALE_DST_HEIGHT_WIDTH  = 0x19b4,
+	SCALE_START             = 0x19d8,       // no known name; a start in half texels, which goes to SCALE_HACC and SCALE_VACC
 	SCALE_3D_CNTL           = 0x1a00,
+	SCALE_COMBINE_CNTL      = 0x1a08,       // no known name; PRIM_TEXTURE_COMBINE_CNTL_C
 	FOG_TABLE_INDEX         = 0x1a14,
 	FOG_TABLE_DATA          = 0x1a18,
-	SCALE_3D_DATATYPE       = 0x1a20,       // name assumed; the Mac OS X cursor puts the source format here
+	SCALE_3D_DATATYPE       = 0x1a20,       // name from X.Org's driver; texture datatypes, see reg_w()
 	CLR_CMP_CLR_3D          = 0x1a24,
 	CLR_CMP_MSK_3D          = 0x1a28,
+	RED_X_INC               = 0x1a40,       // first of eight triples, X_INC, Y_INC and START: red, green, blue, specular red, green and blue, alpha, fog
+	GRADIENT_LAST           = 0x1a9c,
 	SETUP_CNTL              = 0x1bc4,
 	SOLID_COLOR             = 0x1bc8,
 	WINDOW_XY_OFFSET        = 0x1bcc,
@@ -387,8 +391,8 @@ inline constexpr int DTYPE_BYTES[16] = { 0, 0, 1, 2, 2, 3, 4, 1, 1, 1, 0, 2, 2, 
 // Bits per texel for each texture datatype, as measured (pcipoke, rage128_3d_tex.py).
 // CI4 (1) takes a byte a texel, with the index in its low nibble; 10 is 8-bit alpha over an
 // 8-bit index, 13 alpha over intensity (86Box found it in Serious Sam).  0 is VQ and isn't
-// supported.  RGB888 (5) is for the 2D scaler: as a texture, a card reads it a byte a texel.
-inline constexpr int TEXEL_BITS[16] = { 0, 8, 8, 16, 16, 24, 32, 8, 8, 8, 16, 16, 16, 16, 32, 16 };
+// supported.  RGB888 (5) isn't either: a card reads it a byte a texel.
+inline constexpr int TEXEL_BITS[16] = { 0, 8, 8, 16, 16, 8, 32, 8, 8, 8, 16, 16, 16, 16, 32, 16 };
 
 // 4:2:2 datatypes, whose chroma is in the other half of an aligned dword
 inline bool texel_paired(int fmt) { return (fmt == 11) || (fmt == 12); }

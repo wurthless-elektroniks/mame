@@ -24,6 +24,7 @@ class capture;
 class renderer;
 struct copy_job;
 struct fill_job;
+struct scale_job;
 struct vertex3d;
 
 // what the renderer needs from the chip, besides VRAM and the registers.  The last three
@@ -409,9 +410,11 @@ private:
 	void host_data_w(u32 data, bool last);
 	void host_data_decode(u32 data);
 	void host_pixel(u32 src, bool draw = true);
-	void engine_rect(s32 x, s32 y, s32 w, s32 h, float clocks);
+	void engine_rect(s32 w, s32 h, float clocks, float start = 0.0f, float row = 0.0f);
 	void scaler_blit();
-	void scale_block(const u32 *b);
+	void scale_packet(const u32 *b);
+	void gradient_rect(int w, int h);
+	void draw_scaled(rage128::scale_job &j, u64 src_start, u64 src_end);
 	void gui_dma_run(u32 table);
 
 	// CCE

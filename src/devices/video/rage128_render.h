@@ -309,17 +309,25 @@ struct vram_ranges
 	}
 };
 
-// A SCALING packet's scaler block, decoded.  fast means plot() reduces to
+// A scaled copy, as setup_scale() and scaler_blit() work it out.  fast means plot() reduces to
 // the colour compare and write mask inside the clip rectangle.
 struct scale_job
 {
-	bool replicate, blend, raw, fast, direct16, compare;
+	raster_state rs;        // what the scaler shares with 3D: combining, blending, dithering, keys, the palette
+	bool replicate, fast, compare;
+	bool plain;             // the texel is the pixel, but for its format
+	bool raw;               // and that's the same
+	u32 raw_alpha;          // the alpha to set then
+	bool gradient;          // no source: the colours come from the interpolators, see setup_gradient()
+	u32 plane[8][3];        // each one's start and steps across and down, modulo 2^25
+	bool border_row;        // the filter takes the border colour for its upper row, see scale_texel()
 	bool compare_pair;      // pixels are compared by the other pixel of their aligned pair
+	bool src_tiled, direct16;
+	int src_fmt, dtype, bpp;
+	u32 src_base, src_pitch;        // the pitch in texels
+	u32 last_u, last_v;     // the source's last texel
+	u32 u0, v0, x_inc, y_inc;       // in 1/65536 texels
 	u32 wmask;
-	int src_fmt, sf, df, dtype, bpp;
-	u32 src_base, src_pitch;
-	int sx0, sy0;
-	u32 x_phase, y_phase, x_inc, y_inc;
 	s32 dst_x, dst_y;
 	int w, h;
 	u32 dpitch;
@@ -426,6 +434,8 @@ public:
 	void copy_rows(const copy_job &j, int band, int bands);
 	host_job &new_host_job();       // to be filled in, then queued with the VRAM it writes
 	void queue_host_job(u32 lo, u32 hi);
+	bool setup_scale(scale_job &j, u64 &src_lo, u64 &src_hi);   // from the registers; false if there's nothing to draw
+	bool setup_gradient(scale_job &j, bool leftwards, bool upwards);    // the same for a rectangle without a source
 	void queue_scale(const scale_job &j, u32 src_lo, u32 src_hi, u32 dst_lo, u32 dst_hi);
 	void run_scale(const scale_job &j, bool parallel);
 	bool threaded() const { return m_band_count > 1; }
@@ -446,8 +456,6 @@ public:
 	u32 read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt, bool tiled = false, const u32 *palette = nullptr, u32 *stored = nullptr);
 	void rows_span(u32 base, u32 pitch, int bpp, s32 top, s32 bottom, s32 right, u32 &lo, u32 &hi) const;
 	static u32 rop3(u8 rop, u32 p, u32 s, u32 d);
-	static float blend_factor(int mode, bool alpha, float sr, float sg, float sb, float sa, float dr, float dg, float db, float da, int chan);
-	static u32 pack_color(int dtype, float r, float g, float b, float a);
 	static void unpack_color(int dtype, u32 pix, float &r, float &g, float &b, float &a);
 
 	// logging, once a screen update
@@ -567,6 +575,8 @@ private:
 	u8 system_read8(u32 addr) { return u8(m_client.render_read32(addr & ~3U) >> ((addr & 3) * 8)); }
 
 	void host_rows(const host_job &j, int first, int last);
+	bool scale_texel(const scale_job &j, u32 u, u32 v, color4 &c);
+	color4 gradient_color(const scale_job &j, int col, int row);
 	void scale_rows(const scale_job &j, int first, int last);
 	static void *scale_band_callback(void *param, int threadid);
 	void puml_start();
@@ -615,6 +625,7 @@ private:
 	static u32 pack_pixel(const raster_state &rs, const color4 &c, int x, int y, u32 *error);
 	static void puml_table_fog(const puml::ctx &c, puml::frame &f, u64 param);
 	static color4 blend_factors(int mode, const color4 &s, const color4 &d);
+	static void blend_pixel(const raster_state &rs, color4 &c, u32 old);
 };
 
 

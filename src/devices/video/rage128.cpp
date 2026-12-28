@@ -71,13 +71,9 @@
         - CRTC2, LVDS/TMDS panel scaling (registers are kept)
         - Datatype 0 textures: VQ, which no known driver uses.  The Rage 128 Pro
           has S3TC there, the GL doesn't (checked on hardware)
-        - Direct (non-CCE) setup engine: the GDI GradientFill path in the
-          Windows NT driver programs RED_X_INC...ALPHA_START (0x1a40-0x1a6c)
-          and a trigger that hasn't been decoded
         - Trapezoid GUI primitives; packets 0x26, 0x27 and 0x2e
-        - Scaler blocks (CNTL_SCALING/CNTL_TRANS_SCALING): source tiling,
-          the source start phase in the filtered path; YUV sources are
-          converted as textures are, and filtered with 8-bit weights
+        - Whether the filter treats 4:2:2 textures as it does the scaler's
+          sources, whose chroma it blends before the conversion to RGB
         - WAIT_UNTIL's waits for bus master channels and the overlay
         - DVD sub-picture (0x540-0x588) and motion compensation
           (0x1840-0x1898, IDCT at 0x1f80-0x1fbc) blocks, used by the Mac OS X
@@ -90,16 +86,12 @@
             - cursor vertical offset shortening rather than skipping rows
             - AGP_APER_OFFSET as an offset into the AGP aperture, with the
               card's AGP/GART window fixed at 0x02000000
-            - SCALE_PITCH units, SCALE_3D_DATATYPE (0x1a20) as the source
-              format, and blending only when MISC_3D_STATE_CNTL_REG sets a
-              blend function
             - GUI DMA register names (BM_QUEUE_STATUS 0xa10, 0xa50 table
               pointer) and the descriptor direction
             - chip revisions: the Win9x driver only knows Rage 128 GL/VR
               revisions 2 and 3, but the Apple card reports revision 0
               (confirmed on hardware for the Apple card)
-            - colour brushes from packets at 24 bpp, and scaler blocks that
-              compare colours at other depths than 32 bpp or while scaling
+            - colour brushes from packets at 24 bpp
             - 0x740 reporting free FIFO entries in its low byte, as Mac OS 9
               takes it.  It doesn't on a real card, and what it is isn't known
             - CUR_OFFSET ignoring its low four bits
@@ -221,20 +213,27 @@ DEFINE_DEVICE_TYPE(ATI_RAGE128PF,        ati_rage128pf_device,        "rage128pf
 namespace {
 
 // How long the engine takes, in its own clocks, measured on a Rage 128 GL with a 90 MHz engine
-// and 100 MHz memory (pcipoke, rage128_3d_time.py).  Everything is drawn as soon as its command
+// and 100 MHz memory (pcipoke, rage128_3d_time.py and rage128_2d_time.py).  Everything is drawn as soon as its command
 // arrives; the time it would have taken goes to engine_settle(), which holds up the commands
-// behind it.  The 3D is in the renderer's prim_clocks().  Not measured, and so not counted:
-// 2D lines, mono patterns, host data beyond its pixels, and bus transfers.
+// behind it.  The 3D is in the renderer's prim_clocks().  Not counted: bus transfers.
 constexpr double ENGINE_CLOCK = 90'000'000.0;
 constexpr float CLOCKS_BYTE_FILL = 1.0f / 16;
 constexpr float CLOCKS_BYTE_FILL_TILED = 1.0f / 12;
 constexpr float CLOCKS_BYTE_COPY = 1.0f / 7.5f;
+constexpr float CLOCKS_BYTE_COPY_TILED[4] = { CLOCKS_BYTE_COPY, 1.0f / 6.6f, 1.0f / 6.2f, 1.0f / 4.8f };        // source tiled + 2 * destination
+constexpr float CLOCKS_BYTE_READ = 1.0f / 11;   // more if the destination is read, for the ROP or blending
+constexpr float CLOCKS_RECT = 11.0f;            // at least, for any rectangle.  Its rows cost something too,
+constexpr float CLOCKS_ROW_FILL = 3.0f;         // but only up to 64 of them
+constexpr float CLOCKS_ROW_COPY = 7.0f;
+constexpr float CLOCKS_START_COPY = 20.0f;
 constexpr float CLOCKS_PIXEL_SCALE = 0.5f;
 constexpr float CLOCKS_PIXEL_SCALE_FILTER = 0.6f;
+constexpr float CLOCKS_LINE[2] = { 16.0f, 12.0f };                      // level lines, and all others,
+constexpr float CLOCKS_LINE_PIXEL[2] = { 2.0f, 3.3f };                  // and each of their pixels
 constexpr float CLOCKS_VERTEX_DWORD = 6.0f;
 constexpr float CLOCKS_STATE_REG = 4.0f;        // a write to the 3D state,
 constexpr float CLOCKS_TEX_CNTL = 66.0f;        // more for TEX_CNTL_C, flushing or not,
-constexpr float CLOCKS_PURGE = 65.0f;           // and for PC_GUI_CTLSTAT
+constexpr float CLOCKS_PURGE = 65.0f;           // and for PC_GUI_CTLSTAT, flushing or purging
 
 // The commands behind are held once the engine is this far behind.  The card's FIFOs and pipeline
 // hold about as much of a game's drawing, and the timer goes off less often than for each triangle.
@@ -246,6 +245,12 @@ constexpr float ENGINE_SETTLE = 1000.0f;        // clocks collected before looki
 constexpr bool rop_uses_source(u8 rop)
 {
 	return ((rop >> 2) ^ rop) & 0x33;
+}
+
+// the same for the destination
+constexpr bool rop_uses_dest(u8 rop)
+{
+	return ((rop >> 1) ^ rop) & 0x55;
 }
 
 // the start of a packet's payload, for logging packets that aren't understood yet
@@ -1312,6 +1317,9 @@ u32 ati_rage128_device::reg_r(u32 reg, u32 mem_mask)
 	case SRC_Y:                 return m_src_y & 0x3fff;
 	case DST_Y_X:               return 0;
 	case DST_X_Y:               return (u32(m_dst_x & 0xffff) << 16) | (m_dst_y & 0xffff);
+	case TEX_CNTL:              return reg_r(TEX_CNTL_C, mem_mask);
+	case SCALE_DST_X_Y:         return 0;
+	case SCALE_DST_HEIGHT_WIDTH: return 0;
 	case SRC_Y_X:               return (u32(m_src_y & 0xffff) << 16) | (m_src_x & 0xffff);
 	case SRC_X_Y:               return (u32(m_src_x & 0xffff) << 16) | (m_src_y & 0xffff);
 	case DST_WIDTH:             return m_dst_width;
@@ -1367,6 +1375,15 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 	if (reg >= BRUSH_DATA0 && reg <= BRUSH_DATA63)
 	{
 		m_regs[reg / 4] = val;
+		return;
+	}
+
+	// The interpolators' steps and starts, 9.16 without the last four bits.  They can't be written
+	// while SCALE_3D_FN is 0 (pcipoke, rage128_2d_gradient.py r128_grad_regs).
+	if (reg >= RED_X_INC && reg <= GRADIENT_LAST)
+	{
+		if (BIT(m_regs[MISC_3D_STATE_CNTL_REG / 4], 8, 2))
+			m_regs[reg / 4] = val & ((((reg - RED_X_INC) / 4) % 3 == 2) ? 0x01ff'fff0 : 0x1fff'fff0);
 		return;
 	}
 
@@ -1861,6 +1878,9 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 	// Texture palette: an entry number, then data that auto-increments it.  The
 	// palette keeps 16 bits an entry, and bits 13:12 of the index register say how
 	// they're made: the data's low half as it is, or ARGB8888 cut to a 16-bit format.
+	// On a card it shares its memory with the texture cache: entries written while the
+	// source datatype isn't a palettised one are lost, and drawing with another format
+	// overwrites some (rage128_2d_scaler.py r128_scaler_palette).  Not emulated.
 	case TEX_PALETTE_WR_INDEX:
 		m_regs[reg / 4] = val;
 		m_tex_pal_index = val & 0xff;
@@ -1891,6 +1911,71 @@ void ati_rage128_device::reg_w(u32 reg, u32 data, u32 mem_mask)
 		if (m_regs[MISC_3D_STATE_CNTL_REG / 4] & 0x300)
 			m_fog_table[m_regs[FOG_TABLE_INDEX / 4]] = u8(val);
 		m_regs[FOG_TABLE_INDEX / 4] = (m_regs[FOG_TABLE_INDEX / 4] + 1) & 0xff;
+		return;
+
+	// The scaler (pcipoke, rage128_2d_scaler.py r128_scaler_regs).  It's part of the 3D
+	// engine's texture unit, and shares registers with it.
+	case SCALE_SRC_HEIGHT_WIDTH:
+		m_regs[reg / 4] = val & 0x07ff'0fff;
+		return;
+
+	case SCALE_PITCH:
+		m_regs[reg / 4] = val & 0xc01f'01ff;
+		return;
+
+	case SCALE_HACC:
+	case SCALE_VACC:
+		m_regs[reg / 4] = val & 0x0fff'ffff;
+		return;
+
+	// both accumulators in half texels, and the two top bits of SCALE_PITCH
+	case SCALE_START:
+		m_regs[reg / 4] = val & 0x3000'0000;
+		m_regs[SCALE_HACC / 4] = BIT(val, 0, 13) << 15;
+		m_regs[SCALE_VACC / 4] = BIT(val, 16, 12) << 15;
+		m_regs[SCALE_PITCH / 4] = (m_regs[SCALE_PITCH / 4] & 0x3fff'ffff) | (val & 0xc000'0000);
+		return;
+
+	// without the tile bits, which it clears
+	case SCALE_OFFSET_0:
+	case PRIM_TEX_0_OFFSET_C:
+		m_regs[PRIM_TEX_0_OFFSET_C / 4] = val & ((reg == SCALE_OFFSET_0) ? TEX_OFFSET_MASK : ~0U);
+		m_regs[SCALE_OFFSET_0 / 4] = val & TEX_OFFSET_MASK;
+		return;
+
+	case SCALE_COMBINE_CNTL:
+	case PRIM_TEXTURE_COMBINE_CNTL_C:
+		m_regs[SCALE_COMBINE_CNTL / 4] = m_regs[PRIM_TEXTURE_COMBINE_CNTL_C / 4] = val;
+		return;
+
+	// Bits 25:16 of both units' TEX_CNTL, the primary one's in bits 9:0.  The top two are the
+	// colour key's function: values without them switch it off (rage128_3d_pipe.py r128_pipe_keys).
+	case SCALE_3D_DATATYPE:
+		m_regs[reg / 4] = val;
+		m_regs[PRIM_TEX_CNTL_C / 4] = (m_regs[PRIM_TEX_CNTL_C / 4] & ~0x03ff'0000U) | (BIT(val, 0, 10) << 16);
+		m_regs[SEC_TEX_CNTL_C / 4] = (m_regs[SEC_TEX_CNTL_C / 4] & ~0x03ff'0000U) | (val & 0x03ff'0000);
+		m_regs[MISC_3D_STATE_CNTL_REG / 4] = (m_regs[MISC_3D_STATE_CNTL_REG / 4] & 0x3fff'ffff) | (val & 0xc000'0000);
+		return;
+
+	case PRIM_TEX_CNTL_C:
+		m_regs[reg / 4] = val;
+		m_regs[SCALE_3D_DATATYPE / 4] = (m_regs[SCALE_3D_DATATYPE / 4] & ~0x3ffU) | BIT(val, 16, 10);
+		return;
+
+	// TEX_CNTL_C by another address (pcipoke, rage128_2d_scaler.py r128_scaler_regs).  Mac OS X
+	// writes the blend enable for its cursor here.
+	case TEX_CNTL:
+		reg_w(TEX_CNTL_C, val, ~0U);
+		return;
+
+	case SEC_TEX_CNTL_C:
+		m_regs[reg / 4] = val;
+		m_regs[SCALE_3D_DATATYPE / 4] = (m_regs[SCALE_3D_DATATYPE / 4] & ~0x03ff'0000U) | (val & 0x03ff'0000);
+		return;
+
+	case SCALE_DST_X_Y:
+		m_dst_x = hi16s(val);
+		m_dst_y = lo16s(val);
 		return;
 
 	case SCALE_DST_HEIGHT_WIDTH:
@@ -3016,13 +3101,11 @@ void ati_rage128_device::plot(int x, int y, u32 src, bool src_valid, int line_pt
 	m_renderer->write_pixel(m_dst_offset, pitch, bpp, x, y, res, m_dst_tile);
 }
 
-// the time for a rectangle's pixels inside the scissor
-void ati_rage128_device::engine_rect(s32 x, s32 y, s32 w, s32 h, float clocks)
+// The time for a rectangle.  A card spends as long on pixels the scissor hides as on the others
+// (three quarters of it for a copy).
+void ati_rage128_device::engine_rect(s32 w, s32 h, float clocks, float start, float row)
 {
-	const s32 cols = std::min(x + w - 1, m_sc_right) - std::max({ x, m_sc_left, 0 }) + 1;
-	const s32 rows = std::min(y + h - 1, m_sc_bottom) - std::max({ y, m_sc_top, 0 }) + 1;
-	if ((cols > 0) && (rows > 0))
-		m_engine_work += float(cols) * float(rows) * clocks;
+	m_engine_work += std::max(start + float(std::min(h, 64)) * row + float(w) * float(h) * clocks, CLOCKS_RECT);
 }
 
 // A rectangle leaves DST_X and DST_Y where they were: a real card doesn't move
@@ -3055,9 +3138,19 @@ void ati_rage128_device::gui_trigger_rect()
 	}
 	m_rect_left = (x_step > 0) ? m_dst_x : (m_dst_x - w + 1);
 
-	const bool reads = (source >= SRC_SOURCE_MEMORY) && rop_uses_source(BIT(m_dp_mix, 16, 8));
-	engine_rect(m_rect_left, (y_step > 0) ? m_dst_y : (m_dst_y - h + 1), w, h,
-			bpp * (reads ? CLOCKS_BYTE_COPY : m_dst_tile ? CLOCKS_BYTE_FILL_TILED : CLOCKS_BYTE_FILL));
+	// with the 3D engine on, that's where the source comes from
+	if ((BIT(m_regs[MISC_3D_STATE_CNTL_REG / 4], 8, 2) >= 2) && (source == SRC_SOURCE_MEMORY) && rop_uses_source(BIT(m_dp_mix, 16, 8)))
+	{
+		gradient_rect(w, h);
+		return;
+	}
+
+	// characters and other host data take as long as fills
+	const bool copies = (source == SRC_SOURCE_MEMORY) && rop_uses_source(BIT(m_dp_mix, 16, 8));
+	float byte_clocks = copies ? CLOCKS_BYTE_COPY_TILED[(m_src_tile ? 1 : 0) | (m_dst_tile ? 2 : 0)] : m_dst_tile ? CLOCKS_BYTE_FILL_TILED : CLOCKS_BYTE_FILL;
+	if (rop_uses_dest(BIT(m_dp_mix, 16, 8)))
+		byte_clocks += CLOCKS_BYTE_READ;
+	engine_rect(w, h, bpp * byte_clocks, copies ? CLOCKS_START_COPY : 0.0f, copies ? CLOCKS_ROW_COPY : CLOCKS_ROW_FILL);
 
 	LOGENGINE("rect %dx%d at %d,%d src %d,%d%s source %d dtype %d rop %02x dir %d/%d\n", w, h, m_dst_x, m_dst_y,
 			m_src_x, m_src_y, rop_uses_source(BIT(m_dp_mix, 16, 8)) ? "" : " (unused)", source, m_dp_datatype & 0xf,
@@ -3337,7 +3430,7 @@ bool ati_rage128_device::queue_host_blit(const u32 *data, u32 avail)
 
 	m_host.active = false;
 	m_host.npend = 0;
-	engine_rect(m_dst_x, m_dst_y, w, h, bpp * CLOCKS_BYTE_COPY);
+	engine_rect(w, h, bpp * CLOCKS_BYTE_FILL, 0.0f, CLOCKS_ROW_FILL);
 	LOGENGINE("host blit %dx%d at %d,%d queued, dtype %d rop %02x\n", w, h, m_dst_x, m_dst_y, m_dp_datatype & 0xf, rop);
 
 	host_job &j = m_renderer->new_host_job();
@@ -3482,6 +3575,8 @@ void ati_rage128_device::gui_trigger_line()
 
 	if (!dst_bpp() || BIT(len, 13))
 		return;
+	const int slanted = (y_major || inc) ? 1 : 0;
+	m_engine_work += CLOCKS_LINE[slanted] + float(len) * CLOCKS_LINE_PIXEL[slanted];
 
 	// the source pixel, if the ROP or the colour compare reads one
 	const u32 source = BIT(m_dp_mix, 8, 3);
@@ -3733,147 +3828,89 @@ void ati_rage128_device::host_data_decode(u32 data)
     started by writing SCALE_DST_HEIGHT_WIDTH.  The Mac OS X accelerator
     draws its 32-bit ARGB cursor this way, blended with
     MISC_3D_STATE_CNTL_REG = 0x00540100 (source alpha, inverse source
-    alpha) and clipped to the cursor rectangle by SC_TOP_LEFT_C and
-    SC_BOTTOM_RIGHT_C.  Increments and accumulators are 16.16.
+    alpha) and TEX_CNTL = 0x300, and clipped to the cursor rectangle by SC_TOP_LEFT_C and
+    SC_BOTTOM_RIGHT_C.  Mac OS 9 shows RAVE frames rendered at a lower
+    resolution with SCALING packets, which write the same registers.
+
+    What a real card does with a texel is in setup_scale() and
+    scale_texel().  Of the destination (pcipoke, rage128_2d_scaler.py):
+     - clipping, ROP, colour compare and write mask are those of a blit
+     - in a rectangle that starts at an odd pixel, the source colour a pixel
+       is compared by is that of the other pixel of its aligned pair (what
+       the first column goes by isn't known for a filtered source)
+     - 8 bpp pixels get red
+    Not emulated: right to left (hangs a card) or bottom to top, and the
+    blit it does with SCALE_3D_FN 0.  With 2 or 3 it's a gradient.
 ***************************************************************************/
 
 void ati_rage128_device::scaler_blit()
 {
-	m_renderer->wait_for_render();
-
-	const u32 src_hw = m_regs[SCALE_SRC_HEIGHT_WIDTH / 4];
-	const u32 dst_xy = m_regs[SCALE_DST_X_Y / 4];
 	const u32 dst_hw = m_regs[SCALE_DST_HEIGHT_WIDTH / 4];
-	const int src_w = src_hw & 0x3fff, src_h = (src_hw >> 16) & 0x3fff;
-	const int dst_w = dst_hw & 0x3fff, dst_h = (dst_hw >> 16) & 0x3fff;
-	const s32 dst_x = hi16s(dst_xy), dst_y = lo16s(dst_xy);
-	const int src_fmt = m_regs[SCALE_3D_DATATYPE / 4] & 0xf;
-	const u32 src_base = m_regs[SCALE_OFFSET_0 / 4] & 0x03ff'ffff;
-	const u32 src_pitch = (m_regs[SCALE_PITCH / 4] & 0x3ff) * 8;
-	const u32 x_inc = m_regs[SCALE_X_INC / 4], y_inc = m_regs[SCALE_Y_INC / 4];
-	const u32 hacc = m_regs[SCALE_HACC / 4], vacc = m_regs[SCALE_VACC / 4];
-
-	const int dtype = m_dp_datatype & 0xf;
-	const int bpp = DTYPE_BYTES[dtype];
-
-	const u32 misc = m_regs[MISC_3D_STATE_CNTL_REG / 4];
-	const int sf = BIT(misc, 16, 4), df = BIT(misc, 20, 4);
-	const bool blend = sf || df;
-
-	LOGENGINE("scaler %dx%d format %d at %08x -> %dx%d at %d,%d dtype %d, blend %d/%d\n",
-			src_w, src_h, src_fmt, src_base, dst_w, dst_h, dst_x, dst_y, dtype, sf, df);
-
-	if (!src_w || !src_h || !dst_w || !dst_h || !bpp || !TEXEL_BITS[src_fmt])
-		return;
-	m_engine_work += float(dst_w) * float(dst_h) * CLOCKS_PIXEL_SCALE;
-	gart_flush();
-
-	load_context();
-	const u32 tl = m_regs[SC_TOP_LEFT_C / 4], br = m_regs[SC_BOTTOM_RIGHT_C / 4];
-	const u32 dpitch = m_dst_pitch * 8 * ((bpp == 3) ? 1 : bpp);
-	const u32 wmask = m_regs[DP_WRITE_MASK / 4];
-
-	for (int row = 0; row < dst_h; row++)
-	{
-		const s32 y = dst_y + row;
-		if ((y < 0) || (y < hi16s(tl)) || (y > hi16s(br)))
-			continue;
-		const int sy = std::min<int>(src_h - 1, int((u64(vacc) + u64(row) * y_inc) >> 16));
-
-		for (int col = 0; col < dst_w; col++)
-		{
-			const s32 x = dst_x + col;
-			if ((x < 0) || (x < lo16s(tl)) || (x > lo16s(br)))
-				continue;
-			const int sx = std::min<int>(src_w - 1, int((u64(hacc) + u64(col) * x_inc) >> 16));
-
-			const u32 texel = m_renderer->read_texel(src_base, src_pitch, sx, sy, src_fmt, 0);
-			const float sa = float(texel >> 24) / 255.0f, sr = float((texel >> 16) & 0xff) / 255.0f;
-			const float sg = float((texel >> 8) & 0xff) / 255.0f, sb = float(texel & 0xff) / 255.0f;
-			const u32 old = m_renderer->read_pixel(m_dst_offset, dpitch, bpp, x, y, m_dst_tile);
-
-			float out[4] = { sr, sg, sb, sa };
-			if (blend)
-			{
-				float dr, dg, db, da;
-				renderer::unpack_color(dtype, old, dr, dg, db, da);
-				const float dv[4] = { dr / 255.0f, dg / 255.0f, db / 255.0f, da / 255.0f };
-				const float sv[4] = { sr, sg, sb, sa };
-				for (int ch = 0; ch < 4; ch++)
-				{
-					const float s = sv[ch] * renderer::blend_factor(sf, ch == 3, sr, sg, sb, sa, dv[0], dv[1], dv[2], dv[3], ch);
-					const float d = dv[ch] * renderer::blend_factor(df, ch == 3, sr, sg, sb, sa, dv[0], dv[1], dv[2], dv[3], ch);
-					out[ch] = std::clamp(s + d, 0.0f, 1.0f);
-				}
-			}
-
-			const u32 res = renderer::pack_color(dtype, out[0] * 255.0f, out[1] * 255.0f, out[2] * 255.0f, out[3] * 255.0f);
-			m_renderer->write_pixel(m_dst_offset, dpitch, bpp, x, y, (res & wmask) | (old & ~wmask), m_dst_tile);
-		}
-	}
-}
-
-
-/***************************************************************************
-    Scaler block of the SCALING and TRANS_SCALING packets
-
-    Eleven dwords, after 86Box: MISC_3D_STATE_CNTL_REG (bit 10 replicates
-    pixels instead of filtering, bits 23:16 are the blend functions),
-    TEX_CNTL_C (bit 9 enables alpha blending), a combine control that isn't
-    used, the source datatype, source offset, source pitch in units of 8
-    pixels (bits 8:0), the source start in half pixels (Y in bits 29:16, X in
-    bits 13:0), the X and Y increments as 4.12 in bits 19:4, then
-    (x << 16) | y and (height << 16) | width of the destination.  The
-    destination, clipping, ROP, colour compare and write mask come from the
-    GUI master control header, as for a blit.
-
-    On a real card (pcipoke, rage128_cce_2d.py, at 32 bpp without blending):
-     - alpha is written as FF, even by a 1:1 copy, and the colour compare sees
-       it that way
-     - a 4 bpp source has a byte for each texel, the index in its low nibble
-     - the source colour a pixel is compared by is that of the other pixel of
-       its aligned pair, so pixels are keyed by a neighbour (seen at 1:1 only)
-***************************************************************************/
-
-void ati_rage128_device::scale_block(const u32 *b)
-{
 	scale_job j;
-	const u32 misc = b[0];
-	j.blend = BIT(b[1], 9);
-	j.replicate = BIT(misc, 10);
-	j.src_fmt = b[3] & 0xf;
-	j.src_base = b[4] & TEX_OFFSET_MASK;
-	j.src_pitch = (b[5] & 0x1ff) * 8;
-	j.sx0 = (b[6] & 0x3fff) >> 1;
-	j.sy0 = ((b[6] >> 16) & 0x3fff) >> 1;
-	j.x_phase = (b[6] & 1) << 15;
-	j.y_phase = BIT(b[6], 16) << 15;
-	j.x_inc = b[7] & 0x000f'fff0;
-	j.y_inc = b[8] & 0x000f'fff0;
-	j.dst_x = util::sext(b[9] >> 16, 14);
-	j.dst_y = util::sext(b[9], 14);
-	j.w = b[10] & 0x3fff;
-	j.h = (b[10] >> 16) & 0x3fff;
+	j.w = dst_hw & 0x3fff;
+	j.h = (dst_hw >> 16) & 0x3fff;
+	j.dst_x = util::sext(m_dst_x, 14);
+	j.dst_y = util::sext(m_dst_y, 14);
 
-	j.dtype = m_dp_datatype & 0xf;
-	j.bpp = DTYPE_BYTES[j.dtype];
-	LOGENGINE("scale %s%s format %d at %08x pitch %u from %d,%d step %05x/%05x -> %dx%d at %d,%d dtype %d rop %02x\n",
-			j.replicate ? "replicated" : "filtered", j.blend ? " blended" : "", j.src_fmt, j.src_base, j.src_pitch, j.sx0, j.sy0, j.x_inc, j.y_inc,
-			j.w, j.h, j.dst_x, j.dst_y, j.dtype, BIT(m_dp_mix, 16, 8));
-	if (!j.w || !j.h || !j.bpp || !TEXEL_BITS[j.src_fmt] || !j.src_pitch)
+	const int fn = BIT(m_regs[MISC_3D_STATE_CNTL_REG / 4], 8, 2);
+	if (fn >= 2)
+	{
+		gradient_rect(j.w, j.h);
 		return;
-	engine_rect(j.dst_x, j.dst_y, j.w, j.h, j.replicate ? CLOCKS_PIXEL_SCALE : CLOCKS_PIXEL_SCALE_FILTER);
-	m_host.active = false;
-	m_host.npend = 0;
+	}
+	if (!fn)
+	{
+		LOGUNIMPL("scaler started with SCALE_3D_FN 0\n");
+		return;
+	}
+	gart_flush();
+	load_context();
+	u64 src_start, src_end;
+	if (!m_renderer->setup_scale(j, src_start, src_end))
+		return;
+
+	LOGENGINE("scale %s%s format %d at %08x%s pitch %u from %08x,%08x step %08x/%08x -> %dx%d at %d,%d dtype %d rop %02x\n",
+			j.replicate ? "replicated" : "filtered", j.rs.blend ? " blended" : "", j.src_fmt, j.src_base, j.src_tiled ? " tiled" : "", j.src_pitch,
+			j.u0, j.v0, j.x_inc, j.y_inc, j.w, j.h, j.dst_x, j.dst_y, j.dtype, BIT(m_dp_mix, 16, 8));
 #ifdef RAGE128_CAPTURE
 	if (m_renderer->drew_into(j.src_base, j.src_base + j.src_pitch) && !m_renderer->drew_into(m_dst_offset, m_dst_offset + 1))
 		capture_shown();
 #endif
+	draw_scaled(j, src_start, src_end);
+}
 
-	// a source in the destination's own format is copied without conversion
-	j.raw = j.replicate && !j.blend && (j.src_fmt == j.dtype) && (TEXEL_BITS[j.src_fmt] == j.bpp * 8);
-	j.sf = BIT(misc, 16, 4);
-	j.df = BIT(misc, 20, 4);
+
+// A rectangle whose colours are the 3D engine's interpolators': GDI's GradientFill under Windows
+// XP, and Mac OS X's OpenGL writes the registers too.  Afterwards the starts have moved down by the
+// rectangle's rows.  A texture hangs a card here, and SETUP_CNTL bit 0 has it draw right to left and
+// bottom to top; neither is emulated.
+void ati_rage128_device::gradient_rect(int w, int h)
+{
+	const bool leftwards = !BIT(m_dp_cntl, 0), upwards = !BIT(m_dp_cntl, 1);
+	scale_job j;
+	j.w = w;
+	j.h = h;
+	j.dst_x = util::sext(m_dst_x, 14) - (leftwards ? (w - 1) : 0);
+	j.dst_y = util::sext(m_dst_y, 14) - (upwards ? (h - 1) : 0);
+	load_context();
+	if (!m_renderer->setup_gradient(j, leftwards, upwards))
+		return;
+
+	LOGENGINE("gradient%s %dx%d at %d,%d dtype %d rop %02x\n", j.rs.blend ? " blended" : "", w, h, j.dst_x, j.dst_y, j.dtype, BIT(m_dp_mix, 16, 8));
+	draw_scaled(j, 0, 0);
+	for (u32 reg = RED_X_INC / 4; reg < GRADIENT_LAST / 4; reg += 3)
+		m_regs[reg + 2] = (m_regs[reg + 2] + u32(h) * m_regs[reg + 1]) & 0x01ff'fff0;
+}
+
+
+// Draw what setup_scale() or setup_gradient() has worked out.  The source is given by the memory it
+// takes, if any.
+void ati_rage128_device::draw_scaled(scale_job &j, u64 src_start, u64 src_end)
+{
+	engine_rect(j.w, j.h, (j.replicate ? CLOCKS_PIXEL_SCALE : CLOCKS_PIXEL_SCALE_FILTER) + (j.rs.blend ? (j.bpp * CLOCKS_BYTE_READ) : 0.0f));
+	m_host.active = false;
+	m_host.npend = 0;
+
 	j.dpitch = dst_pitch_bytes();
 	j.dst_offset = m_dst_offset;
 	j.dst_tile = m_dst_tile;
@@ -3887,7 +3924,7 @@ void ati_rage128_device::scale_block(const u32 *b)
 			&& !(m_regs[AUX_SC_CNTL / 4] & 0x15)
 			&& !((brush < BRUSH_8X8_COLOR) && (brush & 1));
 	j.compare = color_compare_active();
-	j.compare_pair = j.compare && !j.blend && (j.bpp == 4) && (j.x_inc == 0x1'0000) && (j.y_inc == 0x1'0000);
+	j.compare_pair = j.compare && !j.rs.blend && BIT(j.dst_x, 0);
 	j.wmask = m_regs[DP_WRITE_MASK / 4] | ~pixel_mask;
 	j.clip_l = std::max<s32>(m_sc_left, 0);
 	j.clip_r = m_sc_right;
@@ -3897,16 +3934,10 @@ void ati_rage128_device::scale_block(const u32 *b)
 	// The rows are independent, so a large job is shared out among the render
 	// threads, as long as the source is all in VRAM and doesn't overlap the
 	// rows written.  The extents are conservative: whole 16-line tiles of the
-	// destination, and the extra source row and column the filter reads.
+	// destination.
 	const u64 vram_size = u64(m_vram_mask) + 1;
-	const u64 src_pitch_bytes = (u64(j.src_pitch) * TEXEL_BITS[j.src_fmt]) >> 3;
-	const u64 src_last_row = u64(j.sy0) + ((u64(j.y_phase) + u64(j.h - 1) * j.y_inc) >> 16) + 1;
-	const u64 src_start = u64(j.src_base) + u64(j.sy0) * src_pitch_bytes;
-	const u64 src_end = u64(j.src_base) + (src_last_row + 2) * src_pitch_bytes;
-	j.direct16 = (TEXEL_BITS[j.src_fmt] == 16) && !texel_paired(j.src_fmt) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
-
-	bool parallel = m_renderer->threaded() && ((u64(j.w) * u64(j.h)) >= 4096) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
 	const s32 dy0 = std::max<s32>(j.dst_y, 0), dy1 = j.dst_y + j.h - 1;
+	bool parallel = m_renderer->threaded() && ((u64(j.w) * u64(j.h)) >= 4096) && (src_end <= AGP_WINDOW_BASE) && (src_end <= vram_size);
 	u64 dst_start = 0, dst_end = 0;
 	if (parallel && (dy1 >= 0))
 	{
@@ -3918,15 +3949,27 @@ void ati_rage128_device::scale_block(const u32 *b)
 
 	// A job that needs nothing from the engine state but what it has captured
 	// is queued behind the 3D before it, and emulation carries on.  That rules
-	// out the general plot() path, the colour compare and palettised sources.
-	const bool palettised = (j.src_fmt == 1) || (j.src_fmt == 2) || (j.src_fmt == 10);
-	if (!DEBUG_NO_QUEUED_2D && parallel && (dy1 >= 0) && j.fast && !j.compare && !palettised)
+	// out the general plot() path and the colour compare.
+	if (!DEBUG_NO_QUEUED_2D && parallel && (dy1 >= 0) && j.fast && !j.compare)
 	{
 		m_renderer->queue_scale(j, u32(src_start), u32(src_end), u32(dst_start), u32(dst_end));
 		return;
 	}
 
 	m_renderer->run_scale(j, parallel);
+}
+
+// The eleven dwords of the SCALING and TRANS_SCALING packets.  The microcode writes them to
+// these registers in turn, and nothing else: SCALE_SRC_HEIGHT_WIDTH and most of PRIM_TEX_CNTL_C
+// keep what was there.  The destination, clipping, ROP, colour compare and write mask come from
+// the GUI master control header, as for a blit.
+void ati_rage128_device::scale_packet(const u32 *b)
+{
+	static constexpr u32 regs[11] = {
+		MISC_3D_STATE_CNTL_REG, TEX_CNTL_C, SCALE_COMBINE_CNTL, SCALE_3D_DATATYPE, SCALE_OFFSET_0, SCALE_PITCH,
+		SCALE_START, SCALE_X_INC, SCALE_Y_INC, SCALE_DST_X_Y, SCALE_DST_HEIGHT_WIDTH };
+	for (int i = 0; i < 11; i++)
+		reg_w(regs[i], b[i], ~0U);
 }
 
 
@@ -4726,7 +4769,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 			LOGUNIMPL("packet3 %02x: scaler block cut short (%u dwords):%s\n", opcode, count, dump_dwords(data, count).c_str());
 			break;
 		}
-		scale_block(data + idx);
+		scale_packet(data + idx);
 		break;
 	}
 
