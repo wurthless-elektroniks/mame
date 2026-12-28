@@ -70,7 +70,7 @@ inline constexpr bool PUML_VERIFY = RAGE128_PUML_VERIFY;
 enum : int { RGN_VRAM = 0, RGN_STATE, RGN_TRI };
 
 // plane order, as in draw_triangle
-enum : int { PL_Z, PL_R, PL_G, PL_B, PL_A, PL_SR, PL_SG, PL_SB, PL_SF, PL_Q, PL_S0, PL_T0, PL_S1, PL_T1, PL_COUNT };
+enum : int { PL_R, PL_G, PL_B, PL_A, PL_SR, PL_SG, PL_SB, PL_SF, PL_Q, PL_S0, PL_T0, PL_S1, PL_T1, PL_COUNT };
 
 // A card's 1 / Q comes out a little low, by 2^-17 for a Q of 1 and by about half of that on
 // average.  So a coordinate that's exactly on a sixteenth of a texel gets the filter weights of
@@ -143,6 +143,16 @@ enum : int
 	SHADE_GOURAUD
 };
 
+// Texels that aren't drawn
+struct texel_key
+{
+	bool mask;              // TEX_CNTL_C bit 13: those with alpha 0
+	u8 fn;                  // CLR_CMP_FCN_3D with TEX_CNTL_C bit 12: 1 all, 2 those that differ from clr, 3 those that match it
+	u32 clr, msk;           // compared with the texel as it's stored
+
+	bool on() const { return mask || fn; }
+};
+
 struct raster_state
 {
 	texunit tex[2];
@@ -172,7 +182,7 @@ struct raster_state
 
 	u32 tex_cntl, misc;
 	bool z_test, z_write, stencil;
-	int z_func, z_width, z_bytes, z_shift;
+	int z_func, z_width, z_bytes;
 	bool z_tiled;
 	u32 z_base, z_pitch, z_max;     // z_pitch in bytes
 	u32 z_swap;             // tile_swap() of the Z buffer
@@ -190,14 +200,10 @@ struct raster_state
 	bool blend;
 	int blend_how;          // ALPHA_COMB_FCN: bit 1 subtracts, bit 0 doesn't clamp
 	int blend_src, blend_dst;
-	bool chroma_key;
-	bool alpha_mask;        // TEX_CNTL_C bit 13: texels with alpha 0 aren't drawn
+	texel_key key;          // the first unit's
 	int dither;             // DITHER_NONE, DITHER_TABLE or DITHER_DIFFUSE
 	bool dither_reset;      // diffusion starts each row without an error
 	bool round_color;       // half a step is added before bits are dropped
-	u8 clr_cmp_fn;          // MISC_3D_STATE_CNTL_REG CLR_CMP_FCN_3D
-	u32 clr_cmp_clr, clr_cmp_msk;
-	u32 chroma_clr, chroma_msk;
 
 	bool sync;              // samples system memory or uses a pattern, so can't leave the emulation thread
 	u32 palette[256];       // texture palette, for palettised textures only
@@ -207,7 +213,8 @@ struct raster_state
 // with row holding this row's values at x = 0
 struct puml_tri
 {
-	static constexpr int PLANES = 14;
+	static constexpr int PLANES = 13;
+	s64 z_row, z_dx;                // see depth_plane; the row's value where x is 0
 	float row[PLANES];
 	float dx[PLANES], dy[PLANES];
 	float tex_w[2], tex_h[2];       // largest level, for the level of detail
@@ -218,6 +225,18 @@ struct puml_tri
 	u32 tex_swap[2];                // tile_swap()
 	u32 dither_row;                 // this row of the dither table, four bits for each of four pixels
 	u32 dither_error[2];            // what diffusion has left over at the start of the run, see diffuse_start()
+};
+
+// Z over a triangle, for the centre of pixel (x, y): (base + dx * x + dy * y) >> SHIFT, as a fraction
+// of 32 bits.  Sums may wrap on the way.
+struct depth_plane
+{
+	static constexpr int FRACTION = 26;     // below the vertices' 24 bits
+	static constexpr int SHIFT = FRACTION - 8;
+	s64 base, dx, dy;
+
+	s64 row(int y) const { return s64(u64(base) + u64(dy) * u64(s64(y))); }
+	static u32 at(s64 row, s64 dx, int x) { return u32(std::clamp<s64>(s64(u64(row) + u64(dx) * u64(s64(x))) >> SHIFT, 0, 0xffff'ffff)); }
 };
 
 // 3D primitives waiting for the render threads, each with its state
@@ -232,6 +251,7 @@ enum : u8
 struct queued_prim
 {
 	u8 kind;
+	bool swapped;           // see queue_prim()
 	u32 state;
 	vertex3d v[3];
 };
@@ -390,7 +410,9 @@ public:
 	// 3D: take the state once per primitive packet, then queue its primitives
 	void setup_raster_state();
 	const raster_state &state() const { return m_rs; }
-	void queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2);
+	// swapped: the setup engine has a triangle's last two vertices in each other's places, which
+	// decides ties between them
+	void queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false);
 	float prim_clocks(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2) const;   // the time it takes on a card
 	void kick_full_batch() { if (m_pending->prims.size() >= RENDER_BATCH_PRIMS) kick_render(); }
 	void kick_if_idle();    // or full: more will follow soon
@@ -419,7 +441,7 @@ public:
 	// pixels and surfaces
 	u32 read_pixel(u32 base, u32 pitch, int bpp, int x, int y, bool tiled = false) const;
 	void write_pixel(u32 base, u32 pitch, int bpp, int x, int y, u32 data, bool tiled = false);
-	u32 read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt, bool tiled = false, const u32 *palette = nullptr);
+	u32 read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt, bool tiled = false, const u32 *palette = nullptr, u32 *stored = nullptr);
 	void rows_span(u32 base, u32 pitch, int bpp, s32 top, s32 bottom, s32 right, u32 &lo, u32 &hi) const;
 	static u32 rop3(u8 rop, u32 p, u32 s, u32 d);
 	static float blend_factor(int mode, bool alpha, float sr, float sg, float sb, float sa, float dr, float dg, float db, float da, int chan);
@@ -567,23 +589,25 @@ private:
 	static void apply_solid_color(const raster_state &rs, vertex3d &v);
 	static void direct_st(const raster_state &rs, vertex3d &v);
 	static void place(const raster_state &rs, vertex3d &v);
-	u32 draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, int band, int bands, const puml::compiled *block = nullptr);
+	u32 draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, bool swapped, int band, int bands, const puml::compiled *block = nullptr);
 	std::string puml_key(const raster_state &rs) const;
 	bool puml_generate(const raster_state &rs, puml::block &b) const;
 	const puml::compiled *puml_block(const raster_state &rs);
 	static void puml_texture(const puml::ctx &c, puml::frame &f, u64 param);
-	static void puml_fetch_texture(puml::builder &g, int unit, const texunit &tu, int s, int t, int texel, int nearest, int fzero, int fone);
+	static void puml_fetch_texture(puml::builder &g, int unit, const texunit &tu, int s, int t, int texel, int fzero, int fone);
 	void puml_verify_pixel(const puml::compiled &code, puml::ctx &pc, puml::frame &pf, const raster_state &rs, int x, int y, const std::function<void ()> &cpp);
 	void puml_flush_log();
 	void draw_point(const raster_state &rs, const vertex3d &v, const vertex3d &flat, int band, int bands);
 	void draw_line3d(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &flat, int band, int bands);
-	void shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, u32 *error, int step = -1);     // error: dither_error, step: along a line
+	void shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, u32 z, const int *lod, u32 *error, int step = -1);     // z: 32 bits, p.z isn't used; error: dither_error, step: along a line
 	static int texture_lod(const raster_state &rs, float n, float q);
-	u32 sample_texture(const texunit &unit, const u32 *palette, float s, float t, int lod, bool mask, u32 *nearest);
-	u32 sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, bool mask, u32 *nearest);
+	u32 sample_texture(const texunit &unit, const u32 *palette, float s, float t, int lod, const texel_key *key, bool &drawn);
+	u32 sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, const texel_key *key, bool &drawn);
+	bool key_rejects(const texel_key &key, const texunit &unit, u32 base, int w, int x, int y, bool tiled);
 	u32 decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) const;
 	static color4 combine(u32 cntl, bool first, const color4 &t, const color4 &input, const color4 &c, const color4 &k);
-	static int table_fog(const raster_state &rs, float z);
+	static int table_fog(const raster_state &rs, u32 z);
+	static depth_plane setup_depth(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped);
 	static void diffuse_start(const raster_state &rs, int x, int y, u32 *error);
 	static u32 dither_row(int y);
 	static u32 pack_pixel(const raster_state &rs, const color4 &c, int x, int y, u32 *error);

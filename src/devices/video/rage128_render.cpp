@@ -18,6 +18,7 @@
 
 #include "corefloat.h"
 
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -72,8 +73,6 @@ inline bool depth_test(int fn, u32 incoming, u32 stored)
 	default: return true;
 	}
 }
-
-inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 
 // Z_STEN_CNTL_C stencil operations: keep, zero, replace, increment, decrement, invert
 inline u8 stencil_op(int op, u8 value, u8 ref)
@@ -180,6 +179,12 @@ inline int mix(int a, int b, int weight) { return b + (((a - b) * (weight ? (wei
 
 // an interpolated colour or fog factor, cut to a whole number
 inline int channel(float v) { return (v > 0.0f) ? int(std::min(v, 255.0f)) : 0; }
+
+// Z in steps of 2^-24; 1.0 gives the last one
+inline u32 depth24(float z) { return (z > 0.0f) ? std::min(u32(std::min(z, 1.0f) * 16'777'216.0f), 0xff'ffffU) : 0; }
+
+// cut to the 24 significant bits of a float
+inline double cut24(double v) { return std::bit_cast<double>(std::bit_cast<u64>(v) & ~((u64(1) << 29) - 1)); }
 
 } // anonymous namespace
 
@@ -288,7 +293,7 @@ void renderer::log_progress(u32 frame_count)
     memory are drawn on the emulation thread, since only it may touch the bus.
 ***************************************************************************/
 
-void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2)
+void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped)
 {
 	if (m_rs.sync)
 	{
@@ -301,7 +306,7 @@ void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const
 		{
 			const puml::compiled *const block = puml_block(m_rs);
 			const osd_ticks_t start = (VERBOSE & LOG_PERF) ? osd_ticks() : 0;
-			const u32 pixels = draw_triangle(m_rs, v0, v1, v2, 0, 1, block);
+			const u32 pixels = draw_triangle(m_rs, v0, v1, v2, swapped, 0, 1, block);
 			if (VERBOSE & LOG_PERF)
 			{
 				const u32 id = perf_state_id(m_rs, block);
@@ -340,6 +345,7 @@ void renderer::queue_prim(u8 kind, const vertex3d &v0, const vertex3d &v1, const
 
 	queued_prim &p = batch.prims.emplace_back();
 	p.kind = kind;
+	p.swapped = swapped;
 	p.state = u32(batch.states.size() - 1);
 	p.v[0] = v0;
 	p.v[1] = v1;
@@ -806,7 +812,7 @@ u32 renderer::perf_state_id(const raster_state &rs, const puml::compiled *block)
 		desc += "spec; ";
 	if (rs.dither)
 		desc += "dither; ";
-	if (rs.chroma_key || rs.alpha_mask || rs.clr_cmp_fn)
+	if (rs.key.on())
 		desc += "keys; ";
 	desc += util::string_format("dst %d%s; %s", rs.dst_type, rs.dst_tiled ? " tiled" : "", block ? block->backend_name : "C++ path");
 
@@ -951,7 +957,7 @@ void renderer::render_batch_band(const render_batch &batch, int band, int bands)
 		u32 pixels = 0;
 		switch (p.kind)
 		{
-		case PRIM_TRIANGLE: pixels = draw_triangle(batch.states[p.state], p.v[0], p.v[1], p.v[2], band, bands, batch.blocks[p.state]); break;
+		case PRIM_TRIANGLE: pixels = draw_triangle(batch.states[p.state], p.v[0], p.v[1], p.v[2], p.swapped, band, bands, batch.blocks[p.state]); break;
 		case PRIM_LINE: draw_line3d(batch.states[p.state], p.v[0], p.v[1], batch.states[p.state].flat_vertex ? p.v[1] : p.v[0], band, bands); break;
 		case PRIM_FILL: do_fill(batch.fills[p.state], band, bands); break;
 		default: draw_point(batch.states[p.state], p.v[0], p.v[0], band, bands); break;
@@ -1444,7 +1450,9 @@ void renderer::setup_raster_state()
 	rs.z_write = rs.z_test && (texcntl & TEX_Z_WRITE_ENABLE);
 	rs.z_func = BIT(zcntl, 4, 3);
 	// Z_STEN_CNTL_C Z_PIX_WIDTH (bits 2:1): 16-bit Z, 24-bit Z with 8-bit stencil
-	// above it, or 32 bits holding 24-bit Z in the upper three bytes.  Z_PITCH_C
+	// above it, or 32-bit Z, for which only the vertices are cut to 24 bits.  3 is never
+	// written.  With the stencil on, 2 and 3 are the same as 1 (pcipoke,
+	// rage128_3d_depth.py).  Z_PITCH_C
 	// is in units of 8 pixels, and bit 16 tiles the Z buffer.  86Box ignores
 	// bit 0 of the pitch, but Mac OS X sets odd pitches (47 for a Chess window
 	// 374 pixels wide) and clears its Z buffer at that pitch.  Read at one unit
@@ -1453,14 +1461,17 @@ void renderer::setup_raster_state()
 	// everything drawn there; the real card shows no such holes.
 	const u32 zpitch = m_regs[Z_PITCH_C / 4];
 	rs.z_width = BIT(zcntl, 1, 2);
+	rs.stencil = (texcntl & TEX_STENCIL_ENABLE) && rs.z_width;
+	if (rs.stencil)
+		rs.z_width = 1;
+	else if (rs.z_width == 3)
+		rs.z_write = false;
 	rs.z_bytes = (rs.z_width == 0) ? 2 : 4;
-	rs.z_max = (rs.z_width == 0) ? 0xffff : 0xff'ffff;
-	rs.z_shift = (rs.z_width == 2) ? 8 : 0;
+	rs.z_max = (rs.z_width == 0) ? 0xffff : (rs.z_width == 2) ? 0xffff'ffff : 0xff'ffff;
 	rs.z_base = m_regs[Z_OFFSET_C / 4] & TEX_OFFSET_MASK;
 	rs.z_pitch = (zpitch & 0x3ff) * 8 * rs.z_bytes;
 	rs.z_tiled = BIT(zpitch, 16);
 	rs.z_swap = rs.z_tiled ? tile_swap(rs.z_base, rs.z_pitch) : 0;
-	rs.stencil = (texcntl & TEX_STENCIL_ENABLE) && (rs.z_width == 1);
 
 	// STEN_REF_MASK_C: reference, compare mask in bits 23:16, write mask in bits
 	// 31:24; operations for stencil fail, Z pass and Z fail at bits 16, 20 and 24
@@ -1553,33 +1564,27 @@ void renderer::setup_raster_state()
 		}
 	}
 
-	// Neither this key nor the one below has rejected anything on a real card yet, with keys
-	// that matched exactly (pcipoke, rage128_3d_pipe.py r128_pipe_key), so something else may
-	// have to be set up first.  No program captured so far uses either.
-	rs.chroma_key = (texcntl & TEX_CHROMA_KEY_ENABLE) && rs.tex[0].enabled;
+	// The colour key needs both TEX_CHROMA_KEY_ENABLE and a function, CLR_CMP_FCN_3D in
+	// MISC_3D_STATE_CNTL_REG.  It compares the texel as it's stored, with alpha or as a palette index,
+	// to CLR_CMP_CLR_3D under CLR_CMP_MSK_3D; TEXTURE_CLR_CMP_CLR_C and _MSK_C do nothing (pcipoke,
+	// rage128_3d_pipe.py r128_pipe_keys).  Windows' Direct3D drivers use it, no Mac program seen does.
+	rs.key.fn = ((texcntl & TEX_CHROMA_KEY_ENABLE) && rs.tex[0].enabled) ? BIT(misc, 30, 2) : 0;
+	rs.key.msk = m_regs[CLR_CMP_MSK_3D / 4];
+	rs.key.clr = m_regs[CLR_CMP_CLR_3D / 4] & rs.key.msk;
 
 	// Alpha masking: Mac OS 9 cuts out Nanosaur's leaves and Unreal's masked
 	// textures (1555, with blending and the alpha test off for Nanosaur) by
-	// setting TEX_CNTL_C bit 13.  Like the chroma key it tests the nearest
-	// texel of the first unit.  The filter then takes the nearest texel in place of
-	// texels with alpha 0, so edges are hard and nothing of the masked colour shows
-	// (pcipoke, rage128_scenes.py with a scene from Unreal).
-	rs.alpha_mask = (texcntl & TEX_AMASK_ENABLE) && rs.tex[0].enabled;
-	rs.chroma_msk = m_regs[TEXTURE_CLR_CMP_MSK_C / 4];
-	rs.chroma_clr = m_regs[TEXTURE_CLR_CMP_CLR_C / 4] & rs.chroma_msk;
-
-	// The 3D colour key, MISC_3D_STATE_CNTL_REG bits 31:30: 0 keys nothing, 1
-	// everything, 2 texels that differ from CLR_CMP_CLR_3D under CLR_CMP_MSK_3D,
-	// 3 texels that match it.  Like the chroma key, it looks at the nearest
-	// texel of the first unit, as ARGB8888.
-	rs.clr_cmp_fn = rs.tex[0].enabled ? BIT(misc, 30, 2) : 0;
-	rs.clr_cmp_msk = m_regs[CLR_CMP_MSK_3D / 4];
-	rs.clr_cmp_clr = m_regs[CLR_CMP_CLR_3D / 4] & rs.clr_cmp_msk;
+	// setting TEX_CNTL_C bit 13.  Like the colour key it tests the nearest
+	// texel of the first unit.  For both, the filter then takes the nearest texel in
+	// place of those that aren't drawn, so edges are hard and nothing of the masked
+	// colour shows (pcipoke, rage128_scenes.py with a scene from Unreal, r128_pipe_keys).
+	rs.key.mask = (texcntl & TEX_AMASK_ENABLE) && rs.tex[0].enabled;
 }
 
 // One texel of a surface in VRAM or GART memory, converted to ARGB8888.
-// pal_fmt selects the 16-bit palette entry format for the indexed formats.
-u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt, bool tiled, const u32 *palette)
+// pal_fmt selects the 16-bit palette entry format for the indexed formats.  stored gets the
+// texel before that; 4:2:2 ones come as AYUV.
+u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt, bool tiled, const u32 *palette, u32 *stored)
 {
 	const int bits = TEXEL_BITS[fmt & 0xf];
 	if (!bits)
@@ -1621,6 +1626,8 @@ u32 renderer::read_texel(u32 base, u32 pitch, int x, int y, int fmt, int pal_fmt
 		}
 	}
 
+	if (stored)
+		*stored = raw;
 	return decode_texel(fmt, pal_fmt, raw, palette ? palette : m_tex_palette);
 }
 
@@ -1676,9 +1683,21 @@ u32 renderer::decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) co
 	}
 }
 
-// Sample one level with normalised coordinates.  When nearest is given it also
-// gets the texel under the sample point, for the chroma key.
-u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, bool mask, u32 *nearest)
+// The colour key's verdict on one texel.  Whether it can reject the border colour isn't known.
+bool renderer::key_rejects(const texel_key &key, const texunit &unit, u32 base, int w, int x, int y, bool tiled)
+{
+	if (key.fn == 1)
+		return true;
+	if ((x | y) < 0)
+		return false;
+	u32 stored = 0;
+	read_texel(base, w, x, y, unit.fmt, unit.pal_fmt, tiled, nullptr, &stored);
+	return ((stored & key.msk) == key.clr) == (key.fn == 3);
+}
+
+// Sample one level with normalised coordinates.  With a key, texels it leaves out
+// are replaced by the one under the sample point, and drawn says if that one is drawn.
+u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, float s, float t, bool linear, const texel_key *key, bool &drawn)
 {
 	const int shift = unit.top - slot;
 	const int w_l2 = std::max(unit.width_l2 - shift, 0);
@@ -1719,26 +1738,38 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 		return read_texel(base, w, x, y, unit.fmt, unit.pal_fmt, tiled, palette);
 	};
 
+	auto left_out = [this, &unit, key, base, w, tiled] (int x, int y, u32 c) {
+		return (key->mask && !(c >> 24)) || (key->fn && key_rejects(*key, unit, base, w, x, y, tiled));
+	};
+
 	u32 point = 0;
-	if (!linear || nearest || mask)
+	if (!linear || key)
 	{
-		point = texel(tex_wrap(int(std::floor(u)), w, unit.s_mode), tex_wrap(int(std::floor(v)), h, unit.t_mode));
-		if (nearest)
-			*nearest = point;
+		const int x = tex_wrap(int(std::floor(u)), w, unit.s_mode), y = tex_wrap(int(std::floor(v)), h, unit.t_mode);
+		point = texel(x, y);
+		if (key)
+			drawn = !left_out(x, y, point);
 		if (!linear)
 			return point;
 	}
-	auto masked = [&texel, mask, point] (int x, int y) -> u32 {
-		const u32 c = texel(x, y);
-		return (mask && !(c >> 24)) ? point : c;
-	};
-
 	// in sixteenths of a texel
 	const int fu = int(std::floor((u - 0.5f) * 16.0f)), fv = int(std::floor((v - 0.5f) * 16.0f));
 	const int x0 = fu >> 4, y0 = fv >> 4;
 	const int xa = tex_wrap(x0, w, unit.s_mode), xb = tex_wrap(x0 + 1, w, unit.s_mode);
 	const int ya = tex_wrap(y0, h, unit.t_mode), yb = tex_wrap(y0 + 1, h, unit.t_mode);
-	return filter_texels(masked(xa, ya), masked(xb, ya), masked(xa, yb), masked(xb, yb), fu & 15, fv & 15);
+	u32 a = texel(xa, ya), b = texel(xb, ya), c = texel(xa, yb), d = texel(xb, yb);
+	if (key)
+	{
+		if (left_out(xa, ya, a))
+			a = point;
+		if (left_out(xb, ya, b))
+			b = point;
+		if (left_out(xa, yb, c))
+			c = point;
+		if (left_out(xb, yb, d))
+			d = point;
+	}
+	return filter_texels(a, b, c, d, fu & 15, fv & 15);
 }
 
 // The level of detail in sixteenths of a level, as a card works it out (pcipoke,
@@ -1759,15 +1790,15 @@ int renderer::texture_lod(const raster_state &rs, float n, float q)
 // MIN_BLEND: 0 nearest, 1 linear, 2 nearest on one level, 3 linear on one level, 4
 // nearest blended between two levels, 5 trilinear.  2 and 3 take the next smaller level
 // as soon as the level of detail has a fraction; drivers set a bias of half a level.
-// mask: texels with alpha 0 don't take part.  Between two levels it's the smaller one whose
-// nearest texel decides whether there's a pixel, and its colour alone if the other's is clear.
-u32 renderer::sample_texture(const texunit &unit, const u32 *palette, float s, float t, int lod, bool mask, u32 *nearest)
+// key: texels it leaves out don't take part.  Between two levels it's the smaller one whose
+// nearest texel decides whether there's a pixel, and its colour alone if the other's is left out.
+u32 renderer::sample_texture(const texunit &unit, const u32 *palette, float s, float t, int lod, const texel_key *key, bool &drawn)
 {
 	const int minf = unit.min_filter;
 	if (unit.mip_disable || (minf < 2) || (lod < 0))
 	{
 		const bool linear = (lod >= 0) ? BIT(minf, 0) : unit.linear_mag;
-		return sample_level(unit, palette, unit.top, s, t, linear, mask, nearest);
+		return sample_level(unit, palette, unit.top, s, t, linear, key, drawn);
 	}
 
 	lod = std::min(lod, unit.top * 16);
@@ -1775,20 +1806,16 @@ u32 renderer::sample_texture(const texunit &unit, const u32 *palette, float s, f
 	if (minf >= 4)
 	{
 		const int l0 = lod >> 4;
-		const u32 c0 = sample_level(unit, palette, unit.top - l0, s, t, linear, mask, nearest);
+		const u32 c0 = sample_level(unit, palette, unit.top - l0, s, t, linear, key, drawn);
 		if (!(lod & 15))
 			return c0;
-		u32 other = ~0U;
-		const u32 c1 = sample_level(unit, palette, unit.top - l0 - 1, s, t, linear, mask, (mask && nearest) ? &other : nullptr);
-		if (mask && nearest)
-		{
-			std::swap(*nearest, other);
-			if (!(other >> 24))
-				return c1;
-		}
+		const bool larger = !key || drawn;
+		const u32 c1 = sample_level(unit, palette, unit.top - l0 - 1, s, t, linear, key, drawn);
+		if (!larger)
+			return c1;
 		return blend_levels(c0, c1, lod & 15);
 	}
-	return sample_level(unit, palette, unit.top - ((lod + 15) >> 4), s, t, linear, mask, nearest);
+	return sample_level(unit, palette, unit.top - ((lod + 15) >> 4), s, t, linear, key, drawn);
 }
 
 // A texture combiner, as a card does it (pcipoke, rage128_3d_pipe.py).  t is the texel, input the
@@ -1866,10 +1893,10 @@ color4 renderer::combine(u32 cntl, bool first, const color4 &t, const color4 &in
 
 // The factor for table fog, 255 for none.  Z in 256ths is the entry, blended with the next one in
 // sixteenths (pcipoke, rage128_3d_pipe.py r128_pipe_table).
-int renderer::table_fog(const raster_state &rs, float z)
+int renderer::table_fog(const raster_state &rs, u32 z)
 {
-	const int e = std::min(int(clamp01(z) * 4096.0f), 4095);
-	return (rs.fog_entries[e >> 4] * (16 - (e & 15)) + rs.fog_entries[(e >> 4) + 1] * (e & 15) + 8) >> 4;
+	const int entry = z >> 24, fraction = BIT(z, 20, 4);
+	return (rs.fog_entries[entry] * (16 - fraction) + rs.fog_entries[entry + 1] * fraction + 8) >> 4;
 }
 
 // Dithering, as a card does it (pcipoke, rage128_3d_pipe.py r128_pipe_dither).  A channel is first
@@ -2031,7 +2058,7 @@ void renderer::unpack_color(int dtype, u32 p, float &r, float &g, float &b, floa
 
 // One pixel through the 3D pipeline.  The arithmetic is a card's, bit for bit (pcipoke,
 // rage128_3d_pipe.py).  lod[n] is texture unit n's level of detail.
-void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, const int *lod, u32 *error, int step)
+void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d &p, u32 z, const int *lod, u32 *error, int step)
 {
 	// 3D scissor (also clamped to the 0-4095 coordinate range)
 	if ((x < rs.sc_left) || (y < rs.sc_top) || (x > rs.sc_right) || (y > rs.sc_bottom))
@@ -2079,10 +2106,9 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 	if (rs.z_test || rs.stencil)
 	{
 		zaddr = (rs.z_base + surface_offset(rs.z_base, u32(x) * rs.z_bytes, u32(y), rs.z_pitch, rs.z_tiled)) & m_vram_mask;
-		// times 2^16 or 2^24, cut (pcipoke, rage128_scenes.py)
-		zval = std::min(u32(double(clamp01(p.z)) * (double(rs.z_max) + 1.0)), rs.z_max);
+		zval = (rs.z_width == 0) ? (z >> 16) : (rs.z_width == 2) ? z : (z >> 8);
 		zword = (rs.z_bytes == 2) ? get_u16le(&m_vram[zaddr & ~1]) : get_u32le(&m_vram[zaddr & ~3]);
-		zstored = (zword >> rs.z_shift) & rs.z_max;
+		zstored = zword & rs.z_max;
 		zpass = !rs.z_test || depth_test(rs.z_func, zval, zstored);
 
 		// Without stencil a failed depth test changes nothing, so reject early.  With
@@ -2107,28 +2133,13 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 			if (!tu.enabled)
 				continue;
 
-			// the chroma key compares the nearest texel before the alpha override
-			u32 nearest = 0;
-			const bool key = (rs.chroma_key || rs.clr_cmp_fn || rs.alpha_mask) && !unit;
-			u32 texel = sample_texture(tu, rs.palette, tu.sec_st ? p.s1 : p.s0, tu.sec_st ? p.t1 : p.t0, lod[unit], rs.alpha_mask && !unit, key ? &nearest : nullptr);
-			if (key)
+			// the keys look at texels before the alpha override
+			bool drawn = true;
+			u32 texel = sample_texture(tu, rs.palette, tu.sec_st ? p.s1 : p.s0, tu.sec_st ? p.t1 : p.t0, lod[unit], (rs.key.on() && !unit) ? &rs.key : nullptr, drawn);
+			if (!drawn)
 			{
-				if (rs.alpha_mask && !(nearest >> 24))
-				{
-					record('k', zval, zstored, nearest, 0);
-					return;
-				}
-				if (rs.chroma_key && ((nearest & rs.chroma_msk) == rs.chroma_clr))
-				{
-					record('k', zval, zstored, nearest, 1);
-					return;
-				}
-				if (rs.clr_cmp_fn)
-				{
-					const bool match = (nearest & rs.clr_cmp_msk) == rs.clr_cmp_clr;
-					if ((rs.clr_cmp_fn == 1) || (match == (rs.clr_cmp_fn == 3)))
-						return;
-				}
+				record('k', zval, zstored, texel, 0);
+				return;
 			}
 			texel |= rs.tex_amask;
 			if (!unit)
@@ -2156,7 +2167,7 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 	// takes it from a table indexed by Z.
 	if (rs.fog)
 	{
-		const int f = rs.fog_table ? table_fog(rs, p.z) : channel(p.sf);
+		const int f = rs.fog_table ? table_fog(rs, z) : channel(p.sf);
 		const color4 fog = unpack_argb(rs.fog_color);
 		for (int i = 1; i < 4; i++)
 			c[i] = mix(c[i], fog[i], f);
@@ -2178,7 +2189,7 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 		const int op = !spass ? rs.sten_fail_op : (zpass ? rs.sten_zpass_op : rs.sten_zfail_op);
 		const u8 result = (stencil_op(op, value, rs.sten_ref) & rs.sten_wmask) | (value & ~rs.sten_wmask);
 		const bool zwrite = spass && zpass && rs.z_write;
-		put_u32le(&m_vram[zaddr & ~3], (u32(result) << 24) | (zwrite ? (zval & 0xff'ffff) : zstored));
+		put_u32le(&m_vram[zaddr & ~3], (u32(result) << 24) | (zwrite ? zval : zstored));
 		if (!spass || !zpass)
 			return;
 	}
@@ -2218,14 +2229,52 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 		if (rs.z_bytes == 2)
 			put_u16le(&m_vram[zaddr & ~1], zval);
 		else if (rs.z_width == 1)
-			put_u32le(&m_vram[zaddr & ~3], (zword & 0xff00'0000) | (zval & 0xff'ffff));
+			put_u32le(&m_vram[zaddr & ~3], (zword & 0xff00'0000) | zval);
 		else
-			put_u32le(&m_vram[zaddr & ~3], (zword & 0x0000'00ff) | (zval << 8));
+			put_u32le(&m_vram[zaddr & ~3], zval);
 	}
 }
 
+// Z the way the setup engine does it, to the bit but for a pixel in 100,000 (pcipoke,
+// rage128_3d_depth.py and rage128_scenes.py).  The vertices' Z is cut to 24 bits.  The sides are
+// divided by the area first, with float's 24 bits, cut.  The slopes are whole multiples of 1/8 of
+// these steps for 16-bit Z, and of far less for the others.  They're cut downwards along the way
+// the triangle is walked: down the edge from the top to the bottom vertex, whose direction is
+// that of the rows too.  That matters: Unreal draws its light maps with Z equal.
+depth_plane renderer::setup_depth(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped)
+{
+	// from the top vertex on; of two, the first is the top one and the last the bottom one
+	const vertex3d *v[3] = { &v0, swapped ? &v2 : &v1, swapped ? &v1 : &v2 };
+	const vertex3d *bottom = v[0];
+	for (const vertex3d *p : v)
+		if (p->y >= bottom->y)
+			bottom = p;
+	std::rotate(&v[0], std::min_element(&v[0], &v[3], [] (const vertex3d *p, const vertex3d *q) { return p->y < q->y; }), &v[3]);
+	const bool leftwards = bottom->x < v[0]->x;
+	const s32 z0 = depth24(v[0]->z);
+	const double dx1 = v[1]->x - v[0]->x, dy1 = v[1]->y - v[0]->y, dz1 = s32(depth24(v[1]->z)) - z0;
+	const double dx2 = v[2]->x - v[0]->x, dy2 = v[2]->y - v[0]->y, dz2 = s32(depth24(v[2]->z)) - z0;
+	const double scale = cut24(1.0 / cut24(cut24(dx1 * dy2) - cut24(dx2 * dy1)));
+
+	// in 1/16 of a pixel, as positions are
+	auto slope = [&rs] (double d) {
+		const int bits = rs.z_width ? (depth_plane::FRACTION - 4) : 3;
+		d = std::floor(std::clamp(d, -1e12, 1e12) * double(1 << bits));
+		return s64(d) * (s64(1) << (depth_plane::FRACTION - 4 - bits));
+	};
+	const double across = dz1 * cut24(dy2 * scale) - dz2 * cut24(dy1 * scale);
+	const s64 dx = leftwards ? -slope(-across) : slope(across);
+	const s64 dy = slope(dz2 * cut24(dx1 * scale) - dz1 * cut24(dx2 * scale));
+	const s64 x0 = s64(v[0]->x * 16.0f), y0 = s64(v[0]->y * 16.0f);
+	depth_plane plane;
+	plane.dx = s64(u64(dx) * 16);
+	plane.dy = s64(u64(dy) * 16);
+	plane.base = s64((u64(z0) << depth_plane::FRACTION) + u64(dx) * u64(8 - x0) + u64(dy) * u64(8 - y0));
+	return plane;
+}
+
 // Only this band's rows are drawn: rows go to the bands in 16-line stripes.
-u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, int band, int bands, const puml::compiled *block)
+u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const vertex3d &p1, const vertex3d &p2, bool swapped, int band, int bands, const puml::compiled *block)
 {
 	// The setup engine cuts positions to its sub-pixel grid before anything else, so
 	// edges and every interpolated value follow the moved vertices.  With quarter pixels
@@ -2276,13 +2325,12 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	// perspective correction the texture coordinates are interpolated
 	// multiplied by RHW (Q), by the setup engine or already by the driver,
 	// and divided again per pixel.
-	enum { P_Z, P_R, P_G, P_B, P_A, P_SR, P_SG, P_SB, P_SF, P_Q, P_S0, P_T0, P_S1, P_T1, P_COUNT };
+	enum { P_R, P_G, P_B, P_A, P_SR, P_SG, P_SB, P_SF, P_Q, P_S0, P_T0, P_S1, P_T1, P_COUNT };
 	const bool persp = rs.textured && rs.perspective;
 	auto load = [&] (const vertex3d &v, float *a) {
 		const vertex3d &c = gouraud ? v : flat;
 		const float q = persp ? v.w : 1.0f;
 		const float m = (persp && rs.premultiply) ? q : 1.0f;
-		a[P_Z] = v.z;
 		a[P_R] = c.r; a[P_G] = c.g; a[P_B] = c.b; a[P_A] = c.a;
 		a[P_SR] = c.sr; a[P_SG] = c.sg; a[P_SB] = c.sb; a[P_SF] = v.sf;
 		a[P_Q] = q;
@@ -2355,7 +2403,8 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	float row[P_COUNT];
 	float val[P_COUNT];
 	vertex3d p;
-	puml_tri tri;       // for the C++ pipeline only the error in it matters
+	puml_tri tri;       // the C++ pipeline only uses z_row and dither_error
+	const depth_plane depth = setup_depth(rs, v0, v1, v2, swapped);
 
 	// one pixel through the C++ pipeline
 	auto shade_cpp = [&] (int x, int y, float px, float py) {
@@ -2364,7 +2413,6 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 
 		p.x = px;
 		p.y = py;
-		p.z = val[P_Z];
 		p.w = val[P_Q];
 		p.r = val[P_R]; p.g = val[P_G]; p.b = val[P_B]; p.a = val[P_A];
 		p.sr = val[P_SR]; p.sg = val[P_SG]; p.sb = val[P_SB]; p.sf = val[P_SF];
@@ -2391,7 +2439,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 			}
 		}
 
-		shade_pixel(rs, x, y, p, lod, tri.dither_error);
+		shade_pixel(rs, x, y, p, depth_plane::at(tri.z_row, depth.dx, x), lod, tri.dither_error);
 	};
 
 	// With a PUML block the covered pixels of each row are handed over a run at
@@ -2401,6 +2449,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	puml::frame pf{};
 	if (block)
 	{
+		tri.z_dx = depth.dx;
 		std::copy_n(dx, P_COUNT, tri.dx);
 		std::copy_n(dy, P_COUNT, tri.dy);
 		for (int unit = 0; unit < 2; unit++)
@@ -2458,6 +2507,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 
 		for (int i = 0; i < P_COUNT; i++)
 			row[i] = base[i] + dy[i] * py;
+		tri.z_row = depth.row(y);
 		if (block)
 		{
 			std::copy_n(row, P_COUNT, tri.row);
@@ -2565,7 +2615,7 @@ void renderer::draw_point(const raster_state &rs, const vertex3d &v, const verte
 	const int x = int(std::floor(p.x));
 	u32 error[2];
 	diffuse_start(rs, x, y, error);
-	shade_pixel(rs, x, y, p, lod, error, 0);
+	shade_pixel(rs, x, y, p, depth24(p.z) << 8, lod, error, 0);
 }
 
 // Lines follow OpenGL's diamond exit rule.  Along the longer axis (X at 45 degrees) a pixel is
@@ -2645,7 +2695,7 @@ void renderer::draw_line3d(const raster_state &rs, const vertex3d &v0, const ver
 		}
 		u32 error[2];
 		diffuse_start(rs, x, y, error);
-		shade_pixel(rs, x, y, v, lod, error, step);
+		shade_pixel(rs, x, y, v, depth24(v.z) << 8, lod, error, step);
 	}
 }
 

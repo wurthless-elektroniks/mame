@@ -69,7 +69,8 @@
         - Tiled scanout (CRTC_OFFSET_CNTL TILE_EN, CRTC2_TILE_EN), and the
           layout textures have with bit 30 of their offset alone
         - CRTC2, LVDS/TMDS panel scaling (registers are kept)
-        - VQ/S3TC textures (datatype 0)
+        - Datatype 0 textures: VQ, which no known driver uses.  The Rage 128 Pro
+          has S3TC there, the GL doesn't (checked on hardware)
         - Direct (non-CCE) setup engine: the GDI GradientFill path in the
           Windows NT driver programs RED_X_INC...ALPHA_START (0x1a40-0x1a6c)
           and a trigger that hasn't been decoded
@@ -5022,9 +5023,9 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 	const size_t n = verts.size();
 	if (prim >= 4)      // lines and points don't show it
 		m_engine_work += float(n) * float(vertex_dwords(vc_format)) * CLOCKS_VERTEX_DWORD;
-	auto draw = [this] (u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2) {
+	auto draw = [this] (u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false) {
 		m_engine_work += m_renderer->prim_clocks(kind, v0, v1, v2);
-		m_renderer->queue_prim(kind, v0, v1, v2);
+		m_renderer->queue_prim(kind, v0, v1, v2, swapped);
 	};
 	switch (prim)
 	{
@@ -5045,9 +5046,9 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 		for (size_t i = 0; i + 2 < n; i += 3)
 			draw(PRIM_TRIANGLE, verts[i], verts[i + 1], verts[i + 2]);
 		break;
-	case 5:     // fan
+	case 5:     // fan: a new vertex takes the place of the older of the last two (pcipoke, rage128_scenes.py)
 		for (size_t i = 1; i + 1 < n; i++)
-			draw(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1]);
+			draw(PRIM_TRIANGLE, verts[0], verts[i], verts[i + 1], !(i & 1));
 		break;
 	case 6:     // strip
 		for (size_t i = 0; i + 2 < n; i++)

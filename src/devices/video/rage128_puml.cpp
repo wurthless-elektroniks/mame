@@ -53,9 +53,9 @@ constexpr bool PUML_TEXTURE = RAGE128_PUML_TEXTURE;
 constexpr u32 PUML_VERIFY_LOG_LIMIT = 32;
 
 // CALL parameter for the texture helper: register numbers ride along
-constexpr u64 tex_param(int unit, bool lod, bool key, int sreg, int treg, int nreg, int qreg, int out, int nearest)
+constexpr u64 tex_param(int unit, bool lod, bool key, int sreg, int treg, int nreg, int qreg, int out, int drawn)
 {
-	return u64(unit) | (u64(lod) << 1) | (u64(key) << 2) | (u64(sreg) << 8) | (u64(treg) << 13) | (u64(nreg) << 18) | (u64(out) << 23) | (u64(nearest) << 28) | (u64(qreg) << 33);
+	return u64(unit) | (u64(lod) << 1) | (u64(key) << 2) | (u64(sreg) << 8) | (u64(treg) << 13) | (u64(nreg) << 18) | (u64(out) << 23) | (u64(drawn) << 28) | (u64(qreg) << 33);
 }
 
 } // anonymous namespace
@@ -93,11 +93,11 @@ std::string renderer::puml_key(const raster_state &rs) const
 	auto put = [&key] (u32 v) { key.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
 	put(u32(rs.textured) | (u32(rs.perspective) << 1) | (u32(rs.z_test) << 3) | (u32(rs.z_write) << 4)
 			| (u32(rs.stencil) << 5) | (u32(rs.z_tiled && tile_pitch_ok(rs.z_pitch)) << 6) | (u32(rs.specular) << 7) | (u32(rs.fog) << 8)
-			| (u32(rs.alpha_test) << 9) | (u32(rs.chroma_key) << 10) | (u32(rs.alpha_mask) << 11) | (u32(rs.blend) << 12)
+			| (u32(rs.alpha_test) << 9) | (u32(rs.key.on()) << 10) | (u32(rs.blend) << 12)
 			| (u32(rs.round_color) << 13) | (u32(rs.dst_tiled && tile_pitch_ok(rs.dst_pitch)) << 14) | (u32(rs.write_mask != ~0U) << 15));
 	put(u32(rs.aux_cntl & 0x3f) | (u32(rs.z_func & 7) << 8) | (u32(rs.z_width & 3) << 11) | (u32(rs.sten_func & 7) << 13)
 			| (u32(rs.sten_fail_op & 7) << 16) | (u32(rs.sten_zpass_op & 7) << 19) | (u32(rs.sten_zfail_op & 7) << 22) | (u32(rs.alpha_func & 7) << 25)
-			| (u32(rs.clr_cmp_fn & 3) << 28) | (u32(rs.dither) << 30));
+			| (u32(rs.dither) << 30));
 	put(u32(rs.dst_type & 15) | (u32(rs.dst_bpp & 7) << 4) | (u32(rs.blend_src & 15) << 8) | (u32(rs.blend_dst & 15) << 12)
 			| (u32(rs.blend_how) << 16) | (u32(rs.light_fn) << 18) | (u32(rs.light_alpha_fn) << 22) | (u32(rs.fog_table) << 25));
 	if (rs.textured)
@@ -113,28 +113,27 @@ std::string renderer::puml_key(const raster_state &rs) const
 	return key;
 }
 
-// texture helper: param from tex_param; reads s, t and what texture_lod() takes, writes the texel and the nearest texel
+// texture helper: param from tex_param; reads s, t and what texture_lod() takes, writes the texel and whether the key lets it through
 void renderer::puml_texture(const puml::ctx &c, puml::frame &f, u64 param)
 {
 	renderer &dev = *reinterpret_cast<renderer *>(c.user);
 	const raster_state &rs = *reinterpret_cast<const raster_state *>(c.base[RGN_STATE]);
 	const int lod = BIT(param, 1) ? texture_lod(rs, f.fs(BIT(param, 18, 5)), f.fs(BIT(param, 33, 5))) : -1;
-	u32 nearest = 0;
-	const u32 texel = dev.sample_texture(rs.tex[BIT(param, 0)], rs.palette, f.fs(BIT(param, 8, 5)), f.fs(BIT(param, 13, 5)), lod, rs.alpha_mask && !BIT(param, 0), BIT(param, 2) ? &nearest : nullptr);
+	bool drawn = true;
+	const u32 texel = dev.sample_texture(rs.tex[BIT(param, 0)], rs.palette, f.fs(BIT(param, 8, 5)), f.fs(BIT(param, 13, 5)), lod, BIT(param, 2) ? &rs.key : nullptr, drawn);
 	f.i[BIT(param, 23, 5)] = texel;
-	f.i[BIT(param, 28, 5)] = nearest;
+	f.i[BIT(param, 28, 5)] = drawn;
 }
 
-// table fog helper: param has the numbers of the F register with Z and the I register for the factor
+// table fog helper: param has the numbers of the I registers with Z and for the factor
 void renderer::puml_table_fog(const puml::ctx &c, puml::frame &f, u64 param)
 {
-	f.i[BIT(param, 8, 5)] = u32(table_fog(*reinterpret_cast<const raster_state *>(c.base[RGN_STATE]), f.fs(BIT(param, 0, 5))));
+	f.i[BIT(param, 8, 5)] = u32(table_fog(*reinterpret_cast<const raster_state *>(c.base[RGN_STATE]), u32(f.i[BIT(param, 0, 5)])));
 }
 
 // sample_texture() for one 16-bit level read straight from VRAM, as
-// sample_level() does it: texel ends up with the filtered (or point) colour,
-// nearest (if not negative) with the point sample for the colour keys.
-void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu, int s, int t, int texel, int nearest, int fzero, int fone)
+// sample_level() does it without a key: texel ends up with the filtered (or point) colour.
+void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu, int s, int t, int texel, int fzero, int fone)
 {
 	using puml::opnd;
 	using puml::op;
@@ -329,7 +328,7 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 		g.release(m2);
 	};
 
-	if (!linear || (nearest >= 0))
+	if (!linear)
 	{
 		const regmark m2 = g.mark();
 		const int fx = g.alloc_f(), fy = g.alloc_f(), ix = g.alloc_i(), iy = g.alloc_i(), c = g.alloc_i();
@@ -345,10 +344,7 @@ void renderer::puml_fetch_texture(puml::builder &g, int unit, const texunit &tu,
 			fetch(c, ix, iy, row, col);
 			g.release(m3);
 		}
-		if (nearest >= 0)
-			g.mov(nearest, c);
-		if (!linear)
-			g.mov(texel, c);
+		g.mov(texel, c);
 		g.release(m2);
 	}
 
@@ -440,7 +436,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	PUML_SYM(tex_amask); PUML_SYM(dst_base); PUML_SYM(dst_pitch); PUML_SYM(write_mask); PUML_SYM(aux);
 	 PUML_SYM(z_base); PUML_SYM(z_pitch); PUML_SYM(sten_ref); PUML_SYM(sten_mask); PUML_SYM(sten_wmask);
 	PUML_SYM(const_color); PUML_SYM(fog_color);
-	PUML_SYM(alpha_ref); PUML_SYM(clr_cmp_clr); PUML_SYM(clr_cmp_msk); PUML_SYM(chroma_clr); PUML_SYM(chroma_msk);
+	PUML_SYM(alpha_ref);
 #undef PUML_SYM
 	g.symbol(RGN_TRI, offsetof(puml_tri, row), sizeof(puml_tri::row), "row");
 	g.symbol(RGN_TRI, offsetof(puml_tri, dx), sizeof(puml_tri::dx), "dx");
@@ -461,7 +457,6 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	auto istate = [&g] (size_t off, puml::msize sz) { const int r = g.alloc_i(); g.ld(r, RGN_STATE, -1, u32(off), sz); return r; };
 	auto ftri = [&g] (size_t off) { const int r = g.alloc_f(); g.fld(r, RGN_TRI, -1, u32(off)); return r; };
 	int fzero = -1, fone = -1;      // loaded in the span prologue
-	auto clamp01 = [&g, &fzero, &fone] (int dst, int src) { g.clamp01(dst, src, fzero, fone); };
 	auto kill_if = [&g] (pred p, int any_i) {
 		if (p.reg >= 0)
 			g.kill(p.reg);
@@ -646,6 +641,22 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		g.release(m);
 	}
 
+	// Z in 32 bits, as depth_plane::at()
+	auto depth = [&g] (int dst) {
+		using puml::type;
+		const regmark m = g.mark();
+		const int t = g.alloc_i();
+		g.ld(t, RGN_TRI, -1, u32(offsetof(puml_tri, z_dx)), puml::SZ_U64);
+		g.input(dst, puml::IN_X);
+		g.alu(op::MUL, dst, dst, opnd::i(t), type::I64);
+		g.ld(t, RGN_TRI, -1, u32(offsetof(puml_tri, z_row)), puml::SZ_U64);
+		g.alu(op::ADD, dst, dst, opnd::i(t), type::I64);
+		g.alui(op::SAR, dst, dst, depth_plane::SHIFT, type::I64);
+		g.alui(op::MAXS, dst, dst, 0, type::I64);
+		g.alui(op::MINS, dst, dst, 0xffff'ffff, type::I64);
+		g.release(m);
+	};
+
 	// depth and stencil buffer
 	int zaddr = -1, zval = -1, zword = -1, zstored = -1;
 	pred zpass = always;
@@ -661,22 +672,14 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		const int zb = istate(offsetof(raster_state, z_base), puml::SZ_U32);
 		g.alu(op::ADD, zaddr, zb, opnd::i(zaddr));
 
-		// zval = std::min(u32(double(clamp01(z)) * (double(z_max) + 1)), z_max)
-		const int z = alloc_f();
-		plane(z, PL_Z);
-		clamp01(z, z);
-		const int zd = alloc_f(), zm = alloc_f();
-		g.fcvt(zd, z, puml::type::F64);
-		g.fldi64(zm, double(rs.z_max) + 1.0);
-		g.fop(op::FMUL, zd, zd, zm, puml::type::F64);
-		g.ftoi(zval, zd, puml::CV_U32, puml::type::F64);
-		g.alui(op::MINS, zval, zval, rs.z_max);
+		depth(zval);
+		if (rs.z_width != 2)
+			g.alui(op::SHR, zval, zval, (rs.z_width == 0) ? 16 : 8);
 
 		const int a = alloc_i();
 		g.alui(op::AND, a, zaddr, (rs.z_bytes == 2) ? ~1U : ~3U);
 		g.ld(zword, RGN_VRAM, a, 0, (rs.z_bytes == 2) ? puml::SZ_U16 : puml::SZ_U32);
-		g.alui(op::SHR, zstored, zword, rs.z_shift);
-		g.alui(op::AND, zstored, zstored, rs.z_max);
+		g.alui(op::AND, zstored, zword, rs.z_max);
 		g.release(m);
 
 		if (rs.z_test)
@@ -916,8 +919,8 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 				continue;
 			g.comment(util::string_format("texture unit %d, combine %08x", unit, tu.combine));
 			const regmark mu = g.mark();
-			const int texel = alloc_i(), nearest = alloc_i();
-			const bool key = !unit && (rs.chroma_key || rs.clr_cmp_fn || rs.alpha_mask);
+			const int texel = alloc_i(), drawn = alloc_i();
+			const bool key = !unit && rs.key.on();
 			const int sp = tu.sec_st ? PL_S1 : PL_S0, tp = tu.sec_st ? PL_T1 : PL_T0;
 			const bool lod = tu.need_lod;
 			{
@@ -978,14 +981,14 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 				puml::call_info regs;
 				regs.read_i = 0;
 				regs.read_f = (1U << s) | (1U << t) | (lod ? ((1U << n) | (1U << q)) : 0);
-				regs.write_i = (1U << texel) | (1U << nearest);
+				regs.write_i = (1U << texel) | (1U << drawn);
 				regs.write_f = 0;
 
 				// One level, read straight from VRAM, as sample_level() does for 16-bit
 				// textures there; other textures, or this one outside VRAM, use the helper.
 				const int fmt = tu.fmt & 15;
-				// The helper also leaves out masked texels, which inline code doesn't.
-				const bool inline_fetch = PUML_TEXTURE && !lod && !(rs.alpha_mask && !unit) && ((fmt == 3) || (fmt == 4) || (fmt == 15));
+				// Keys are left to the helper too.
+				const bool inline_fetch = PUML_TEXTURE && !lod && !key && ((fmt == 3) || (fmt == 4) || (fmt == 15));
 				if (inline_fetch)
 				{
 					const regmark mf = g.mark();
@@ -994,49 +997,25 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 					g.cmp(puml::C_NE, pd, df, opnd::imm(0));
 					g.if_(pd);
 					g.comment(util::string_format("unit %d: fetch and %s inline", unit, tu.linear_mag ? "filter" : "point sample"));
-					puml_fetch_texture(g, unit, tu, s, t, texel, key ? nearest : -1, fzero, fone);
+					puml_fetch_texture(g, unit, tu, s, t, texel, fzero, fone);
 					g.else_();
-					g.call(tex_helper, tex_param(unit, lod, key, s, t, n, q, texel, nearest), regs);
+					g.call(tex_helper, tex_param(unit, lod, key, s, t, n, q, texel, drawn), regs);
 					g.endif();
 					g.release(mf);
 				}
 				else
-					g.call(tex_helper, tex_param(unit, lod, key, s, t, n, q, texel, nearest), regs);
+					g.call(tex_helper, tex_param(unit, lod, key, s, t, n, q, texel, drawn), regs);
 				g.release(m);
 			}
 			const int vt = alloc_v();
 			{
 				if (key)
 				{
-					g.comment("colour keys");
+					g.comment("texel key");
 					const regmark mk = g.mark();
-					const int k = alloc_i(), p = g.alloc_p();
-					if (rs.alpha_mask)
-					{
-						g.alui(op::SHR, k, nearest, 24);
-						g.cmp(puml::C_EQ, p, k, opnd::imm(0));
-						g.kill(p);
-					}
-					if (rs.chroma_key)
-					{
-						const regmark m2 = g.mark();
-						const int msk = istate(offsetof(raster_state, chroma_msk), puml::SZ_U32), clr = istate(offsetof(raster_state, chroma_clr), puml::SZ_U32);
-						g.alu(op::AND, k, nearest, opnd::i(msk));
-						g.cmp(puml::C_EQ, p, k, opnd::i(clr));
-						g.kill(p);
-						g.release(m2);
-					}
-					if (rs.clr_cmp_fn == 1)
-						kill_if(always, ix);
-					else if (rs.clr_cmp_fn)
-					{
-						const regmark m2 = g.mark();
-						const int msk = istate(offsetof(raster_state, clr_cmp_msk), puml::SZ_U32), clr = istate(offsetof(raster_state, clr_cmp_clr), puml::SZ_U32);
-						g.alu(op::AND, k, nearest, opnd::i(msk));
-						g.cmp((rs.clr_cmp_fn == 3) ? puml::C_EQ : puml::C_NE, p, k, opnd::i(clr));
-						g.kill(p);
-						g.release(m2);
-					}
+					const int p = g.alloc_p();
+					g.cmp(puml::C_EQ, p, drawn, opnd::imm(0));
+					g.kill(p);
 					g.release(mk);
 				}
 
@@ -1076,16 +1055,16 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		const int f = alloc_i(), w = alloc_v(), full = alloc_i();
 		{
 			const regmark m2 = g.mark();
-			const int v = alloc_f();
+			const int v = alloc_f(), z = alloc_i();
 			if (rs.fog_table)
 			{
-				plane(v, PL_Z);
+				depth(z);
 				puml::call_info regs;
-				regs.read_i = 0;
-				regs.read_f = 1U << v;
+				regs.read_i = 1U << z;
+				regs.read_f = 0;
 				regs.write_i = 1U << f;
 				regs.write_f = 0;
-				g.call(fog_helper, u64(v) | (u64(f) << 8), regs);
+				g.call(fog_helper, u64(z) | (u64(f) << 8), regs);
 			}
 			else
 			{
@@ -1182,12 +1161,9 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 
 		const int low = alloc_i();
 		if (rs.z_write && (both.reg >= 0))
-		{
-			g.alui(op::AND, a, zval, 0xff'ffff);
-			g.sel(low, both.reg, opnd::i(a), opnd::i(zstored));
-		}
+			g.sel(low, both.reg, opnd::i(zval), opnd::i(zstored));
 		else if (rs.z_write && both.k)
-			g.alui(op::AND, low, zval, 0xff'ffff);
+			g.mov(low, zval);
 		else
 			g.mov(low, zstored);
 		g.alui(op::SHL, res, res, 24);
@@ -1496,7 +1472,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		{
 			g.comment("depth write");
 			const regmark m2 = g.mark();
-			const int a = alloc_i(), v = alloc_i(), u = alloc_i();
+			const int a = alloc_i(), v = alloc_i();
 			if (rs.z_bytes == 2)
 			{
 				g.alui(op::AND, a, zaddr, ~1U);
@@ -1505,17 +1481,12 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 			else
 			{
 				g.alui(op::AND, a, zaddr, ~3U);
+				g.mov(v, zval);
 				if (rs.z_width == 1)
 				{
 					g.alui(op::AND, v, zword, 0xff00'0000);
-					g.alui(op::AND, u, zval, 0xff'ffff);
+					g.alu(op::OR, v, v, opnd::i(zval));
 				}
-				else
-				{
-					g.alui(op::AND, v, zword, 0xff);
-					g.alui(op::SHL, u, zval, 8);
-				}
-				g.alu(op::OR, v, v, opnd::i(u));
 				g.st(RGN_VRAM, a, 0, v, puml::SZ_U32);
 			}
 			g.release(m2);
