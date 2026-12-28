@@ -1523,9 +1523,9 @@ void renderer::setup_texunit(texunit &unit, int which)
 	unit.combine = m_regs[(which ? SEC_TEX_COMBINE_CNTL_C : PRIM_TEXTURE_COMBINE_CNTL_C) / 4];
 	unit.sec_st = which && BIT(cntl, 0);
 	unit.min_filter = BIT(cntl, 1, 3);
-	// MAG_BLEND (bits 6:4): odd values are linear; the secondary unit also takes 2.
-	// Unreal under Mac OS 9 writes 5.  After 86Box.
-	unit.linear_mag = BIT(cntl, 4) || (which && (BIT(cntl, 4, 3) == 2));
+	// MAG_BLEND (bits 6:4): odd values are linear, in both units (pcipoke, rage128_3d_interp.py).
+	// Unreal under Mac OS 9 writes 5.
+	unit.linear_mag = BIT(cntl, 4);
 	unit.mip_disable = BIT(cntl, 7);
 	unit.s_mode = BIT(cntl, 8, 2);
 	unit.t_mode = BIT(cntl, 11, 2);
@@ -1905,7 +1905,8 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 	const bool direct = (TEXEL_BITS[unit.fmt] == 16) && !texel_paired(unit.fmt) && ((vbase + pitch16 * u32(h)) <= AGP_WINDOW_BASE);
 	const bool direct_tiled = tiled && tile_pitch_ok(pitch16);
 	const u32 swap = tile_swap(vbase, pitch16);
-	auto texel = [this, &unit, palette, base, vbase, w, pitch16, tiled, direct, direct_tiled, swap] (int x, int y) -> u32 {
+	const bool paired = linear && texel_paired(unit.fmt);
+	auto texel = [this, &unit, palette, base, vbase, w, pitch16, tiled, direct, direct_tiled, swap, paired] (int x, int y) -> u32 {
 		if ((x | y) < 0)
 			return unit.border;
 		if (direct)
@@ -1925,7 +1926,9 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 				return decode_texel(unit.fmt, unit.pal_fmt, raw, palette);
 			}
 		}
-		return read_texel(base, w, x, y, unit.fmt, unit.pal_fmt, tiled, palette);
+		u32 stored;
+		const u32 color = read_texel(base, w, x, y, unit.fmt, unit.pal_fmt, tiled, palette, &stored);
+		return paired ? (0xff00'0000 | stored) : color;
 	};
 
 	auto left_out = [this, &unit, key, base, w, tiled] (int x, int y, u32 c) {
@@ -1959,7 +1962,12 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 		if (left_out(xb, yb, d))
 			d = point;
 	}
-	return filter_texels(a, b, c, d, fu & 15, fv & 15);
+	const u32 blended = filter_texels(a, b, c, d, fu & 15, fv & 15);
+	if (!paired)
+		return blended;
+	// 4:2:2 is blended as it is, each texel with its own pair's chroma, then converted, as the
+	// 2D scaler does it
+	return (blended & 0xff00'0000) | yuv_to_rgb((blended >> 8) & 0xff, blended & 0xff, (blended >> 16) & 0xff);
 }
 
 // The level of detail in sixteenths of a level, as a card works it out (pcipoke,
@@ -2390,42 +2398,175 @@ void renderer::shade_pixel(const raster_state &rs, int x, int y, const vertex3d 
 	}
 }
 
-// Z the way the setup engine does it, to the bit but for a pixel in 100,000 (pcipoke,
-// rage128_3d_depth.py and rage128_scenes.py).  The vertices' Z is cut to 24 bits.  The sides are
-// divided by the area first, with float's 24 bits, cut.  The slopes are whole multiples of 1/8 of
-// these steps for 16-bit Z, and of far less for the others.  They're cut downwards along the way
-// the triangle is walked: down the edge from the top to the bottom vertex, whose direction is
-// that of the rows too.  That matters: Unreal draws its light maps with Z equal.
-depth_plane renderer::setup_depth(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped)
+// What the setup engine works out from a triangle's corners first.  The sides start at the top
+// vertex and are divided by the area with a float's 24 bits, cut.
+renderer::triangle_setup::triangle_setup(const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped)
+	: v{ &v0, swapped ? &v2 : &v1, swapped ? &v1 : &v2 }
 {
-	// from the top vertex on; of two, the first is the top one and the last the bottom one
-	const vertex3d *v[3] = { &v0, swapped ? &v2 : &v1, swapped ? &v1 : &v2 };
+	// of two equally high, the first is the top one and the last the bottom one
 	const vertex3d *bottom = v[0];
 	for (const vertex3d *p : v)
 		if (p->y >= bottom->y)
 			bottom = p;
 	std::rotate(&v[0], std::min_element(&v[0], &v[3], [] (const vertex3d *p, const vertex3d *q) { return p->y < q->y; }), &v[3]);
-	const bool leftwards = bottom->x < v[0]->x;
-	const s32 z0 = depth24(v[0]->z);
-	const double dx1 = v[1]->x - v[0]->x, dy1 = v[1]->y - v[0]->y, dz1 = s32(depth24(v[1]->z)) - z0;
-	const double dx2 = v[2]->x - v[0]->x, dy2 = v[2]->y - v[0]->y, dz2 = s32(depth24(v[2]->z)) - z0;
-	const double scale = cut24(1.0 / cut24(cut24(dx1 * dy2) - cut24(dx2 * dy1)));
+	const double dx1 = v[1]->x - v[0]->x, dy1 = v[1]->y - v[0]->y;
+	const double dx2 = v[2]->x - v[0]->x, dy2 = v[2]->y - v[0]->y;
+	const double area = cut24(dx1 * dy2 - dx2 * dy1), scale = cut24(1.0 / area);
+	across[0] = cut24(dy2 * scale);
+	across[1] = cut24(dy1 * scale);
+	down[0] = cut24(dx1 * scale);
+	down[1] = cut24(dx2 * scale);
+	x0 = s32(v[0]->x * 16.0f);
+	y0 = s32(v[0]->y * 16.0f);
+	edge_left = bottom->x < v[0]->x;
+	walk_left = (area > 0) != (bottom == v[2]);
+
+	row = (y0 + 7) >> 4;
+	from_y = row * 16 + 8 - y0;
+	// a vertex in the very middle counts as a whole pixel away to the left, unless the edge goes there
+	column = walk_left ? ((x0 - (edge_left ? 8 : 9)) >> 4) : ((x0 + 7) >> 4);
+	from_x = std::abs(column * 16 + 8 - x0);
+}
+
+// The steps of a value that changes by d1 and d2 along the sides.  The two products are cut
+// towards zero to whole units, unit of them to 1, before they're subtracted.
+std::pair<s64, s64> renderer::triangle_setup::steps(double d1, double d2, double unit) const
+{
+	auto cut = [unit] (double v) { return s64(std::clamp(v * unit, -4e18, 4e18)); };
+	return { s64(u64(cut(d1 * across[0])) - u64(cut(d2 * across[1]))), s64(u64(cut(d2 * down[0])) - u64(cut(d1 * down[1]))) };
+}
+
+// Z the way the setup engine does it (pcipoke, rage128_3d_depth.py, rage128_scenes.py and
+// rage128_3d_interp.py).  The vertices' Z is cut to 24 bits.  The steps have 20 bits below that.
+// For 16-bit Z only the three highest of them count, cut downwards, and the step across is
+// negative if the edge from the top to the bottom vertex goes left when that happens.  That
+// matters: Unreal draws its light maps with Z equal.
+depth_plane renderer::setup_depth(const raster_state &rs, const triangle_setup &t)
+{
+	constexpr int BITS = 20;
+	const s32 z0 = depth24(t.v[0]->z);
+	const auto [across, down] = t.steps(s32(depth24(t.v[1]->z)) - z0, s32(depth24(t.v[2]->z)) - z0, double(1 << BITS));
 
 	// in 1/16 of a pixel, as positions are
-	auto slope = [&rs] (double d) {
-		const int bits = rs.z_width ? (depth_plane::FRACTION - 4) : 3;
-		d = std::floor(std::clamp(d, -1e12, 1e12) * double(1 << bits));
-		return s64(d) * (s64(1) << (depth_plane::FRACTION - 4 - bits));
+	auto step = [&rs] (s64 d) {
+		if (!rs.z_width)
+			d &= -(s64(1) << (BITS - 3));
+		return u64(d) << (depth_plane::FRACTION - 4 - BITS);
 	};
-	const double across = dz1 * cut24(dy2 * scale) - dz2 * cut24(dy1 * scale);
-	const s64 dx = leftwards ? -slope(-across) : slope(across);
-	const s64 dy = slope(dz2 * cut24(dx1 * scale) - dz1 * cut24(dx2 * scale));
-	const s64 x0 = s64(v[0]->x * 16.0f), y0 = s64(v[0]->y * 16.0f);
+	const u64 dx = t.edge_left ? (0 - step(-across)) : step(across), dy = step(down);
 	depth_plane plane;
-	plane.dx = s64(u64(dx) * 16);
-	plane.dy = s64(u64(dy) * 16);
-	plane.base = s64((u64(z0) << depth_plane::FRACTION) + u64(dx) * u64(8 - x0) + u64(dy) * u64(8 - y0));
+	plane.dx = s64(dx * 16);
+	plane.dy = s64(dy * 16);
+	plane.base = s64((u64(z0) << depth_plane::FRACTION) + dx * u64(s64(8 - t.x0)) + dy * u64(s64(8 - t.y0)));
 	return plane;
+}
+
+// Colours, specular colours and the fog factor, to the bit (pcipoke, rage128_3d_interp.py reads
+// them from the interpolators, 0x1a40-0x1a9c).  A level has 12 bits of fraction, and everything
+// counts modulo 512 levels.
+level_plane renderer::setup_level(const triangle_setup &t, float c0, float c1, float c2)
+{
+	const auto [across, down] = t.steps(c1 - c0, c2 - c0, 4096.0);
+	const s32 dx = util::sext(u32(across), 25), dy = util::sext(u32(down), 25);
+
+	// From the vertex to the first pixel's middle, n sixteenths of a pixel on.  Quarters and
+	// sixteenths are taken from the step cut to as many bits less.
+	auto along = [] (s32 step, int n) { return u32((step >> 2) * (n >> 2) + (step >> 4) * (n & 3)); };
+	const u32 start = along(t.walk_left ? -dx : dx, t.from_x) + along(dy, t.from_y) - u32(dx) * u32(t.column) - u32(dy) * u32(t.row);
+	level_plane plane;
+	plane.dx = u32(dx) << level_plane::UP;
+	plane.dy = u32(dy) << level_plane::UP;
+	plane.base = ((u32(s32(c0)) + level_plane::BIAS) * 4096 + start) << level_plane::UP;
+	return plane;
+}
+
+// Texture coordinates and Q, to the bit (pcipoke, rage128_3d_interp.py; they're not in readable
+// registers, but large ones show all their bits in which texel is taken).
+coord_plane renderer::setup_coord(const triangle_setup &t, double c0, double c1, double c2)
+{
+	coord_plane plane{ 0, 0, 0, 0 };
+	const double most = std::max({ std::fabs(c0), std::fabs(c1), std::fabs(c2) });
+	if (!(most > 0.0) || !std::isfinite(most) || !std::isfinite(c0 + c1 + c2))
+		return plane;
+	std::frexp(most, &plane.exponent);
+
+	// the vertices get 24 bits, and the steps three more
+	constexpr int MORE = coord_plane::BITS - 24;
+	auto fixed = [&plane] (double c) { return std::trunc(std::ldexp(c, 24 - plane.exponent)); };
+	const double f0 = fixed(c0);
+	const auto [dx, dy] = t.steps(fixed(c1) - f0, fixed(c2) - f0, double(1 << MORE));
+
+	// From the vertex to the first pixel's middle, n sixteenths of a pixel on, bit by bit.  The step
+	// across is kept in the direction of the edge from the top to the bottom vertex.
+	auto along = [] (s64 step, int n) {
+		s64 sum = 0;
+		for (int bit = 16; bit; bit >>= 1)
+			sum += (step * (n & bit)) >> 4;
+		return u32(sum);
+	};
+	const u32 across = along(t.edge_left ? -dx : dx, t.from_x);
+	plane.dx = u32(dx);
+	plane.dy = u32(dy);
+	plane.base = (u32(s32(f0)) << MORE) + ((t.walk_left == t.edge_left) ? across : (0 - across)) + along(dy, t.from_y)
+			- plane.dx * u32(t.column) - plane.dy * u32(t.row);
+	return plane;
+}
+
+// 1 / Q is looked up by the 8 bits of Q below the leading one, and the next 10 are the place on the
+// line to the next entry.  Entries: 1 / Q, and what it falls by along the line.  Read from a card
+// (rage128_3d_interp.py r128_interp_table); they aren't quite the nearest numbers.
+constexpr u32 RECIPROCALS[256][2] = {
+	{ 0x40000, 1020 }, { 0x3fc04, 1013 }, { 0x3f810, 1005 }, { 0x3f423,  997 }, { 0x3f03f,  989 }, { 0x3ec62,  982 }, { 0x3e88d,  975 }, { 0x3e4be,  966 },
+	{ 0x3e0f9,  961 }, { 0x3dd38,  952 }, { 0x3d981,  945 }, { 0x3d5d0,  938 }, { 0x3d226,  931 }, { 0x3ce83,  924 }, { 0x3cae7,  917 }, { 0x3c752,  911 },
+	{ 0x3c3c4,  904 }, { 0x3c03c,  897 }, { 0x3bcbb,  891 }, { 0x3b940,  884 }, { 0x3b5cc,  878 }, { 0x3b25e,  871 }, { 0x3aef7,  866 }, { 0x3ab95,  859 },
+	{ 0x3a83b,  854 }, { 0x3a4e5,  847 }, { 0x3a197,  841 }, { 0x39e4e,  835 }, { 0x39b0b,  829 }, { 0x397ce,  824 }, { 0x39496,  817 }, { 0x39165,  812 },
+	{ 0x38e39,  806 }, { 0x38b13,  801 }, { 0x387f2,  795 }, { 0x384d7,  790 }, { 0x381c1,  785 }, { 0x37eb0,  778 }, { 0x37ba5,  773 }, { 0x378a0,  769 },
+	{ 0x3759f,  763 }, { 0x372a4,  758 }, { 0x36fae,  754 }, { 0x36cbc,  748 }, { 0x369d0,  743 }, { 0x366e9,  738 }, { 0x36407,  734 }, { 0x36129,  728 },
+	{ 0x35e51,  724 }, { 0x35b7d,  719 }, { 0x358ae,  714 }, { 0x355e4,  710 }, { 0x3531e,  705 }, { 0x3505d,  701 }, { 0x34da0,  696 }, { 0x34ae8,  691 },
+	{ 0x34835,  688 }, { 0x34585,  682 }, { 0x342db,  679 }, { 0x34034,  674 }, { 0x33d92,  670 }, { 0x33af4,  666 }, { 0x3385a,  661 }, { 0x335c5,  658 },
+	{ 0x33333,  653 }, { 0x330a6,  649 }, { 0x32e1d,  646 }, { 0x32b97,  641 }, { 0x32916,  637 }, { 0x32699,  633 }, { 0x3241f,  629 }, { 0x321aa,  626 },
+	{ 0x31f38,  622 }, { 0x31cca,  618 }, { 0x31a60,  614 }, { 0x317fa,  611 }, { 0x31597,  607 }, { 0x31338,  603 }, { 0x310dd,  600 }, { 0x30e85,  596 },
+	{ 0x30c31,  593 }, { 0x309e0,  589 }, { 0x30793,  586 }, { 0x30549,  582 }, { 0x30303,  579 }, { 0x300c0,  575 }, { 0x2fe81,  572 }, { 0x2fc45,  569 },
+	{ 0x2fa0c,  566 }, { 0x2f7d6,  562 }, { 0x2f5a4,  559 }, { 0x2f375,  555 }, { 0x2f14a,  553 }, { 0x2ef21,  549 }, { 0x2ecfc,  547 }, { 0x2ead9,  543 },
+	{ 0x2e8ba,  540 }, { 0x2e69e,  537 }, { 0x2e485,  534 }, { 0x2e26f,  531 }, { 0x2e05c,  528 }, { 0x2de4c,  525 }, { 0x2dc3f,  522 }, { 0x2da35,  519 },
+	{ 0x2d82e,  517 }, { 0x2d629,  513 }, { 0x2d427,  510 }, { 0x2d229,  508 }, { 0x2d02d,  505 }, { 0x2ce34,  502 }, { 0x2cc3d,  499 }, { 0x2ca4a,  497 },
+	{ 0x2c859,  494 }, { 0x2c66b,  492 }, { 0x2c47f,  489 }, { 0x2c296,  486 }, { 0x2c0b0,  483 }, { 0x2becd,  482 }, { 0x2bceb,  478 }, { 0x2bb0d,  476 },
+	{ 0x2b931,  473 }, { 0x2b758,  471 }, { 0x2b580,  468 }, { 0x2b3ac,  466 }, { 0x2b1da,  463 }, { 0x2b00b,  461 }, { 0x2ae3d,  458 }, { 0x2ac73,  456 },
+	{ 0x2aaaa,  453 }, { 0x2a8e5,  452 }, { 0x2a721,  449 }, { 0x2a560,  447 }, { 0x2a3a0,  444 }, { 0x2a1e4,  442 }, { 0x2a02a,  440 }, { 0x29e72,  438 },
+	{ 0x29cbc,  436 }, { 0x29b08,  433 }, { 0x29957,  431 }, { 0x297a8,  429 }, { 0x295fa,  426 }, { 0x29450,  425 }, { 0x292a7,  422 }, { 0x29101,  421 },
+	{ 0x28f5c,  418 }, { 0x28dba,  417 }, { 0x28c19,  414 }, { 0x28a7b,  412 }, { 0x288df,  410 }, { 0x28745,  408 }, { 0x285ac,  405 }, { 0x28417,  405 },
+	{ 0x28282,  402 }, { 0x280f0,  400 }, { 0x27f60,  398 }, { 0x27dd2,  397 }, { 0x27c45,  394 }, { 0x27abb,  392 }, { 0x27932,  390 }, { 0x277ac,  389 },
+	{ 0x27627,  386 }, { 0x274a5,  386 }, { 0x27323,  383 }, { 0x271a4,  381 }, { 0x27027,  380 }, { 0x26eab,  377 }, { 0x26d31,  375 }, { 0x26bba,  375 },
+	{ 0x26a43,  372 }, { 0x268cf,  371 }, { 0x2675c,  368 }, { 0x265ec,  368 }, { 0x2647c,  365 }, { 0x2630f,  364 }, { 0x261a3,  362 }, { 0x26039,  361 },
+	{ 0x25ed0,  358 }, { 0x25d6a,  357 }, { 0x25c04,  355 }, { 0x25aa1,  354 }, { 0x2593f,  352 }, { 0x257df,  351 }, { 0x25680,  348 }, { 0x25524,  348 },
+	{ 0x253c8,  346 }, { 0x2526e,  344 }, { 0x25116,  343 }, { 0x24fbf,  341 }, { 0x24e6a,  340 }, { 0x24d16,  338 }, { 0x24bc4,  336 }, { 0x24a74,  336 },
+	{ 0x24924,  333 }, { 0x247d7,  332 }, { 0x2468a,  330 }, { 0x24540,  329 }, { 0x243f6,  327 }, { 0x242af,  326 }, { 0x24168,  324 }, { 0x24024,  324 },
+	{ 0x23ee0,  321 }, { 0x23d9f,  321 }, { 0x23c5d,  318 }, { 0x23b1f,  318 }, { 0x239e0,  316 }, { 0x238a4,  315 }, { 0x23769,  313 }, { 0x23630,  313 },
+	{ 0x234f7,  311 }, { 0x233c0,  310 }, { 0x2328a,  308 }, { 0x23156,  307 }, { 0x23023,  306 }, { 0x22ef1,  304 }, { 0x22dc0,  302 }, { 0x22c92,  302 },
+	{ 0x22b63,  300 }, { 0x22a37,  299 }, { 0x2290b,  297 }, { 0x227e2,  297 }, { 0x226b9,  296 }, { 0x22591,  294 }, { 0x2246b,  293 }, { 0x22346,  292 },
+	{ 0x22222,  291 }, { 0x220ff,  289 }, { 0x21fde,  288 }, { 0x21ebe,  288 }, { 0x21d9e,  285 }, { 0x21c81,  285 }, { 0x21b64,  283 }, { 0x21a49,  283 },
+	{ 0x2192e,  281 }, { 0x21815,  280 }, { 0x216fc,  278 }, { 0x215e6,  278 }, { 0x214d0,  277 }, { 0x213bb,  275 }, { 0x212a7,  274 }, { 0x21195,  273 },
+	{ 0x21084,  272 }, { 0x20f74,  271 }, { 0x20e64,  269 }, { 0x20d57,  270 }, { 0x20c49,  267 }, { 0x20b3e,  267 }, { 0x20a33,  266 }, { 0x20929,  265 },
+	{ 0x20820,  263 }, { 0x20719,  263 }, { 0x20612,  261 }, { 0x2050d,  261 }, { 0x20408,  259 }, { 0x20305,  259 }, { 0x20202,  257 }, { 0x20101,  257 },
+};
+
+// The same as reciprocal() wants them: with the rounding, and with bit 0 of the second set for even
+// entries, whose lines start one place on
+constexpr auto RECIPROCAL_LINES = [] {
+	std::array<std::array<u32, 2>, 256> lines{ };
+	for (u32 i = 0; i < 256; i++)
+		lines[i] = { (RECIPROCALS[i][0] << 10) + 512 - (i & 1), (RECIPROCALS[i][1] << 1) | (~i & 1) };
+	return lines;
+}();
+
+// What a card does with a Q of 0 or less isn't known; triangles don't get here with that.
+u32 coord_plane::reciprocal(s32 q, float &power)
+{
+	const int zeros = std::countl_zero(u32(q)) & 31;
+	const u32 mantissa = u32(q) << zeros;
+	power = std::bit_cast<float>(u32(127 + zeros - (32 - BITS)) << 23);
+	const auto &line = RECIPROCAL_LINES[BIT(mantissa, 23, 8)];
+	return (line[0] - (line[1] >> 1) * std::max<u32>(BIT(mantissa, 13, 10), line[1] & 1)) >> 10;
 }
 
 // Only this band's rows are drawn: rows go to the bands in 16-line stripes.
@@ -2477,18 +2618,29 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 		apply_solid_color(rs, flat);
 	const bool gouraud = rs.shade == SHADE_GOURAUD;
 
-	// Every parameter is a plane a(x, y) = base + dx * x + dy * y.  With
-	// perspective correction the texture coordinates are interpolated
-	// multiplied by RHW (Q), by the setup engine or already by the driver,
-	// and divided again per pixel.
-	enum { P_R, P_G, P_B, P_A, P_SR, P_SG, P_SB, P_SF, P_Q, P_S0, P_T0, P_S1, P_T1, P_COUNT };
+	const triangle_setup setup(v0, v1, v2, swapped);
+	const depth_plane depth = setup_depth(rs, setup);
+
+	// the colours' planes, in the order of PL_R and so on
+	level_plane levels[LEVELS];
+	{
+		const vertex3d *const c[3] = { gouraud ? setup.v[0] : &flat, gouraud ? setup.v[1] : &flat, gouraud ? setup.v[2] : &flat };
+		static constexpr float vertex3d::*MEMBERS[] = { &vertex3d::r, &vertex3d::g, &vertex3d::b, &vertex3d::a, &vertex3d::sr, &vertex3d::sg, &vertex3d::sb };
+		static_assert((std::size(MEMBERS) == PL_SF) && (LEVELS == PL_SF + 1));
+		for (int i = 0; i < PL_SF; i++)
+			levels[i] = setup_level(setup, c[0]->*MEMBERS[i], c[1]->*MEMBERS[i], c[2]->*MEMBERS[i]);
+		levels[PL_SF] = setup_level(setup, setup.v[0]->sf, setup.v[1]->sf, setup.v[2]->sf);
+	}
+
+	// With perspective correction the texture coordinates are interpolated
+	// multiplied by RHW (Q), by the setup engine or already by the driver, and
+	// divided again per pixel.  The level of detail makes do with the planes
+	// a(x, y) = base + dx * x + dy * y in floats.
+	enum { P_Q, P_S0, P_T0, P_S1, P_T1, P_COUNT };
 	const bool persp = rs.textured && rs.perspective;
 	auto load = [&] (const vertex3d &v, float *a) {
-		const vertex3d &c = gouraud ? v : flat;
 		const float q = persp ? v.w : 1.0f;
 		const float m = (persp && rs.premultiply) ? q : 1.0f;
-		a[P_R] = c.r; a[P_G] = c.g; a[P_B] = c.b; a[P_A] = c.a;
-		a[P_SR] = c.sr; a[P_SG] = c.sg; a[P_SB] = c.sb; a[P_SF] = v.sf;
 		a[P_Q] = q;
 		a[P_S0] = v.s0 * m; a[P_T0] = v.t0 * m;
 		a[P_S1] = v.s1 * m; a[P_T1] = v.t1 * m;
@@ -2497,6 +2649,22 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	load(v0, a0);
 	load(v1, a1);
 	load(v2, a2);
+
+	coord_plane coords[P_COUNT] = { };
+	float coord_scale[P_COUNT] = { };
+	if (rs.textured)
+	{
+		auto coord = [&setup, persp, multiply = persp && rs.premultiply] (float vertex3d::*c) {
+			auto value = [c, persp, multiply] (const vertex3d &v) { return !c ? (persp ? double(v.w) : 1.0) : multiply ? (double(v.*c) * v.w) : double(v.*c); };
+			return setup_coord(setup, value(*setup.v[0]), value(*setup.v[1]), value(*setup.v[2]));
+		};
+		static constexpr float vertex3d::*MEMBERS[P_COUNT] = { nullptr, &vertex3d::s0, &vertex3d::t0, &vertex3d::s1, &vertex3d::t1 };
+		for (int i = 0; i < (rs.tex[1].sec_st ? int(P_COUNT) : int(P_S1)); i++)
+		{
+			coords[i] = coord(MEMBERS[i]);
+			coord_scale[i] = std::ldexp(1.0f, std::clamp(persp ? (coords[i].exponent - coords[P_Q].exponent + 1 - 18) : (coords[i].exponent - 18), -126, 127));
+		}
+	}
 
 	const float inv_area = 1.0f / area;
 	float base[P_COUNT], dx[P_COUNT], dy[P_COUNT];
@@ -2559,8 +2727,7 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 	float row[P_COUNT];
 	float val[P_COUNT];
 	vertex3d p;
-	puml_tri tri;       // the C++ pipeline only uses z_row and dither_error
-	const depth_plane depth = setup_depth(rs, v0, v1, v2, swapped);
+	puml_tri tri;       // the C++ pipeline only uses the integer planes' rows and dither_error
 
 	// one pixel through the C++ pipeline
 	auto shade_cpp = [&] (int x, int y, float px, float py) {
@@ -2570,15 +2737,21 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 		p.x = px;
 		p.y = py;
 		p.w = val[P_Q];
-		p.r = val[P_R]; p.g = val[P_G]; p.b = val[P_B]; p.a = val[P_A];
-		p.sr = val[P_SR]; p.sg = val[P_SG]; p.sb = val[P_SB]; p.sf = val[P_SF];
+		auto level = [&] (int i) { return float(level_plane::at(tri.level_row[i], levels[i].dx, x)); };
+		p.r = level(PL_R); p.g = level(PL_G); p.b = level(PL_B); p.a = level(PL_A);
+		p.sr = level(PL_SR); p.sg = level(PL_SG); p.sb = level(PL_SB); p.sf = level(PL_SF);
 
 		int lod[2] = { -1, -1 };
 		if (rs.textured)
 		{
-			const float iq = persp ? ((val[P_Q] != 0.0f) ? (RECIPROCAL_ONE / val[P_Q]) : 0.0f) : 1.0f;
-			p.s0 = val[P_S0] * iq; p.t0 = val[P_T0] * iq;
-			p.s1 = val[P_S1] * iq; p.t1 = val[P_T1] * iq;
+			float power = 1.0f;
+			const u32 iq = persp ? coord_plane::reciprocal(coord_plane::at(tri.coord_row[P_Q], coords[P_Q].dx, x), power) : (1U << 18);
+			auto divided = [&] (int i) { return coord_plane::divided(coord_plane::at(tri.coord_row[i], coords[i].dx, x), iq, power, coord_scale[i]); };
+			p.s0 = divided(P_S0); p.t0 = divided(P_T0);
+			if (rs.tex[1].sec_st)
+			{
+				p.s1 = divided(P_S1); p.t1 = divided(P_T1);
+			}
 
 			for (int unit = 0; unit < 2; unit++)
 			{
@@ -2600,12 +2773,17 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 
 	// With a PUML block the covered pixels of each row are handed over a run at
 	// a time; the block repeats the per-pixel work above.
-	static_assert((puml_tri::PLANES == int(P_COUNT)) && (int(PL_COUNT) == int(P_COUNT)) && (int(PL_Q) == int(P_Q)) && (int(PL_T1) == int(P_T1)));
+	static_assert((puml_tri::PLANES == int(P_COUNT)) && (int(PL_Q) == int(P_Q)) && (int(PL_T1) == int(P_T1)));
 	puml::ctx pc{};
 	puml::frame pf{};
 	if (block)
 	{
 		tri.z_dx = depth.dx;
+		for (int i = 0; i < LEVELS; i++)
+			tri.level_dx[i] = levels[i].dx;
+		for (int i = 0; i < P_COUNT; i++)
+			tri.coord_dx[i] = coords[i].dx;
+		std::copy_n(coord_scale, P_COUNT, tri.coord_scale);
 		std::copy_n(dx, P_COUNT, tri.dx);
 		std::copy_n(dy, P_COUNT, tri.dy);
 		for (int unit = 0; unit < 2; unit++)
@@ -2628,6 +2806,8 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 		pc.mask[RGN_VRAM] = m_vram_mask;
 		pc.base[RGN_STATE] = const_cast<u8 *>(reinterpret_cast<const u8 *>(&rs));
 		pc.base[RGN_TRI] = reinterpret_cast<u8 *>(&tri);
+		pc.base[RGN_RECIPROCAL] = const_cast<u8 *>(reinterpret_cast<const u8 *>(RECIPROCAL_LINES.data()));
+		pc.mask[RGN_RECIPROCAL] = sizeof(RECIPROCAL_LINES) - 1;
 		pc.user = this;
 		pc.thread = u32(band);
 	}
@@ -2664,6 +2844,10 @@ u32 renderer::draw_triangle(const raster_state &rs, const vertex3d &p0, const ve
 		for (int i = 0; i < P_COUNT; i++)
 			row[i] = base[i] + dy[i] * py;
 		tri.z_row = depth.row(y);
+		for (int i = 0; i < LEVELS; i++)
+			tri.level_row[i] = levels[i].row(y);
+		for (int i = 0; rs.textured && (i < P_COUNT); i++)
+			tri.coord_row[i] = coords[i].row(y);
 		if (block)
 		{
 			std::copy_n(row, P_COUNT, tri.row);

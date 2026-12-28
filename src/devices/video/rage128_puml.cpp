@@ -432,12 +432,18 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	g.region(RGN_VRAM, "VRAM", m_vram_mask + 1, true);
 	g.region(RGN_STATE, "STATE", sizeof(raster_state), false);
 	g.region(RGN_TRI, "TRI", sizeof(puml_tri), false);
+	g.region(RGN_RECIPROCAL, "RECIPROCAL", 256 * 2 * sizeof(u32), true);
 #define PUML_SYM(f) g.symbol(RGN_STATE, offsetof(raster_state, f), sizeof(rs.f), #f)
 	PUML_SYM(tex_amask); PUML_SYM(dst_base); PUML_SYM(dst_pitch); PUML_SYM(write_mask); PUML_SYM(aux);
 	 PUML_SYM(z_base); PUML_SYM(z_pitch); PUML_SYM(sten_ref); PUML_SYM(sten_mask); PUML_SYM(sten_wmask);
 	PUML_SYM(const_color); PUML_SYM(fog_color);
 	PUML_SYM(alpha_ref);
 #undef PUML_SYM
+	g.symbol(RGN_TRI, offsetof(puml_tri, level_row), sizeof(puml_tri::level_row), "level_row");
+	g.symbol(RGN_TRI, offsetof(puml_tri, level_dx), sizeof(puml_tri::level_dx), "level_dx");
+	g.symbol(RGN_TRI, offsetof(puml_tri, coord_row), sizeof(puml_tri::coord_row), "coord_row");
+	g.symbol(RGN_TRI, offsetof(puml_tri, coord_dx), sizeof(puml_tri::coord_dx), "coord_dx");
+	g.symbol(RGN_TRI, offsetof(puml_tri, coord_scale), sizeof(puml_tri::coord_scale), "coord_scale");
 	g.symbol(RGN_TRI, offsetof(puml_tri, row), sizeof(puml_tri::row), "row");
 	g.symbol(RGN_TRI, offsetof(puml_tri, dx), sizeof(puml_tri::dx), "dx");
 	g.symbol(RGN_TRI, offsetof(puml_tri, dy), sizeof(puml_tri::dy), "dy");
@@ -536,19 +542,19 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		const int planes[4] = { p0, p1, p1 + 1, p1 + 2 };
 		if (p0 < 0)
 		{
-			g.vfldi(vrow, 0.0f);
-			g.vfldi(vdx, 0.0f);
+			g.vldi(vrow, 0, 0, 0, 0);
+			g.vldi(vdx, 0, 0, 0, 0);
 		}
 		const regmark m = g.mark();
-		const int t = alloc_f();
+		const int t = alloc_i();
 		for (int lane = 0; lane < 4; lane++)
 		{
 			if (planes[lane] < 0)
 				continue;
-			g.fld(t, RGN_TRI, -1, u32(offsetof(puml_tri, row) + 4 * planes[lane]));
-			g.vfinsert(vrow, lane, t);
-			g.fld(t, RGN_TRI, -1, u32(offsetof(puml_tri, dx) + 4 * planes[lane]));
-			g.vfinsert(vdx, lane, t);
+			g.ld(t, RGN_TRI, -1, u32(offsetof(puml_tri, level_row) + 4 * planes[lane]), puml::SZ_U32);
+			g.vinsert(vrow, lane, t);
+			g.ld(t, RGN_TRI, -1, u32(offsetof(puml_tri, level_dx) + 4 * planes[lane]), puml::SZ_U32);
+			g.vinsert(vdx, lane, t);
 		}
 		g.release(m);
 	};
@@ -691,13 +697,14 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	// colour
 	g.comment("colour");
 	int vpx;
-	// channel() of four planes at this pixel
+	// level_plane::at() of four planes
 	auto channels = [&] (int dst, int vrow, int vdx) {
 		const regmark m = g.mark();
 		const int t = alloc_v();
-		g.vop(op::FMUL, t, vdx, opnd::v(vpx), puml::type::F4);
-		g.vop(op::FADD, t, vrow, opnd::v(t), puml::type::F4);
-		g.vftoi(dst, t, puml::CV_S32);
+		g.vop(op::MUL, t, vdx, opnd::v(vpx));
+		g.vop(op::ADD, t, vrow, opnd::v(t));
+		g.vop(op::SHR, t, t, opnd::imm(level_plane::SHIFT));
+		g.vop(op::SUB, dst, t, opnd::imm(level_plane::BIAS));
 		g.vop(op::MAXS, dst, dst, opnd::imm(0));
 		g.vop(op::MINS, dst, dst, opnd::imm(255));
 		g.release(m);
@@ -706,7 +713,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 	{
 		const regmark m = g.mark();
 		vpx = alloc_v();
-		g.vfsplat(vpx, px);
+		g.vsplat(vpx, ix);
 		channels(col, crow, cdx);
 		g.release(m);
 	}
@@ -925,23 +932,73 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 			const bool lod = tu.need_lod;
 			{
 				const regmark m = g.mark();
-				const int iq = alloc_f(), q = alloc_f();
-				if (persp || lod)
-					plane(q, PL_Q);
-				if (persp)
+				const int s = alloc_f(), t = alloc_f(), q = alloc_f(), n = alloc_f();
 				{
-					// iq = (Q != 0) ? RECIPROCAL_ONE / Q : 0
+					// coord_plane::at()
+					auto coord = [&] (int dst, int pl) {
+						const regmark mc = g.mark();
+						const int d = alloc_i();
+						g.ld(d, RGN_TRI, -1, u32(offsetof(puml_tri, coord_dx) + 4 * pl), puml::SZ_U32);
+						g.alu(op::MUL, d, d, opnd::i(ix));
+						g.ld(dst, RGN_TRI, -1, u32(offsetof(puml_tri, coord_row) + 4 * pl), puml::SZ_U32);
+						g.alu(op::ADD, dst, dst, opnd::i(d));
+						g.release(mc);
+					};
 					const regmark mq = g.mark();
-					const int r = alloc_f(), one = fconst(RECIPROCAL_ONE);
-					const int p = g.alloc_p();
-					g.fcmp(puml::C_NE, p, q, fzero);
-					g.fop(op::FDIV, r, one, q);
-					g.fsel(iq, p, r, fzero);
+					const int iq = alloc_i(), power = alloc_f();
+					if (persp)
+					{
+						// coord_plane::reciprocal()
+						const regmark mr = g.mark();
+						const int qi = alloc_i(), e = alloc_i(), place = alloc_i(), fall = alloc_i(), even = alloc_i();
+						coord(qi, PL_Q);
+						g.emit(op::CLZ, puml::type::I32, opnd::i(e), opnd::i(qi));
+						g.alu(op::SHL, qi, qi, opnd::i(e));
+						g.alui(op::ADD, e, e, 127 - (32 - coord_plane::BITS));
+						g.alui(op::SHL, e, e, 23);
+						g.emit(op::BITCAST, puml::type::F32, opnd::f(power), opnd::i(e));
+						g.alui(op::SHR, e, qi, 23);
+						g.alui(op::SHL, e, e, 3);           // the region's mask drops the leading one
+						g.alui(op::SHR, place, qi, 13);
+						g.alui(op::AND, place, place, 0x3ff);
+						g.ld(iq, RGN_RECIPROCAL, e, 0, puml::SZ_U32);
+						g.ld(fall, RGN_RECIPROCAL, e, 4, puml::SZ_U32);
+						g.alui(op::AND, even, fall, 1);
+						g.alu(op::MAXU, place, place, opnd::i(even));
+						g.alui(op::SHR, fall, fall, 1);
+						g.alu(op::MUL, fall, fall, opnd::i(place));
+						g.alu(op::SUB, iq, iq, opnd::i(fall));
+						g.alui(op::SHR, iq, iq, 10);
+						g.release(mr);
+					}
+					else
+					{
+						g.ldi(iq, 1 << 18);
+						g.fldi(power, 1.0f);
+					}
+					// coord_plane::divided()
+					auto divided = [&] (int dst, int pl) {
+						const regmark mc = g.mark();
+						const int v = alloc_i(), sign = alloc_i(), scale = alloc_f();
+						coord(v, pl);
+						g.alui(op::SAR, sign, v, 31);
+						g.alui(op::SAR, v, v, coord_plane::SPARE);
+						g.alu(op::XOR, v, v, opnd::i(sign));
+						g.alu(op::MUL, v, v, opnd::i(iq), puml::type::I64);
+						g.alui(op::SHR, v, v, 18, puml::type::I64);
+						g.alu(op::XOR, v, v, opnd::i(sign));
+						g.itof(dst, v, puml::CV_S32);
+						g.fld(scale, RGN_TRI, -1, u32(offsetof(puml_tri, coord_scale) + 4 * pl));
+						g.fop(op::FMUL, dst, dst, scale);
+						g.fop(op::FMUL, dst, dst, power);
+						g.release(mc);
+					};
+					divided(s, sp);
+					divided(t, tp);
 					g.release(mq);
 				}
-				else
-					g.fldi(iq, 1.0f);
-				const int n = alloc_f();
+				if (lod)
+					plane(q, PL_Q);
 				if (lod)
 				{
 					// for texture_lod(): the largest |dS Q - S dQ|, across and down, in texels, or the same of T
@@ -973,11 +1030,6 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 					g.fop(op::FMAX, n, n, d);
 					g.release(m2);
 				}
-				const int s = alloc_f(), t = alloc_f();
-				plane(s, sp);
-				g.fop(op::FMUL, s, s, iq);
-				plane(t, tp);
-				g.fop(op::FMUL, t, t, iq);
 				puml::call_info regs;
 				regs.read_i = 0;
 				regs.read_f = (1U << s) | (1U << t) | (lod ? ((1U << n) | (1U << q)) : 0);
@@ -1042,7 +1094,7 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		const regmark m = g.mark();
 		const int s = alloc_v();
 		vpx = alloc_v();
-		g.vfsplat(vpx, px);
+		g.vsplat(vpx, ix);
 		channels(s, srow, sdx);
 		g.vop(op::ADD, col, col, opnd::v(s));
 		g.release(m);
@@ -1055,9 +1107,9 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 		const int f = alloc_i(), w = alloc_v(), full = alloc_i();
 		{
 			const regmark m2 = g.mark();
-			const int v = alloc_f(), z = alloc_i();
 			if (rs.fog_table)
 			{
+				const int z = alloc_i();
 				depth(z);
 				puml::call_info regs;
 				regs.read_i = 1U << z;
@@ -1068,8 +1120,14 @@ bool renderer::puml_generate(const raster_state &rs, puml::block &b) const
 			}
 			else
 			{
-				plane(v, PL_SF);
-				g.ftoi(f, v, puml::CV_S32);
+				// level_plane::at()
+				const int d = alloc_i();
+				g.ld(d, RGN_TRI, -1, u32(offsetof(puml_tri, level_dx) + 4 * PL_SF), puml::SZ_U32);
+				g.alu(op::MUL, d, d, opnd::i(ix));
+				g.ld(f, RGN_TRI, -1, u32(offsetof(puml_tri, level_row) + 4 * PL_SF), puml::SZ_U32);
+				g.alu(op::ADD, f, f, opnd::i(d));
+				g.alui(op::SHR, f, f, level_plane::SHIFT);
+				g.alui(op::SUB, f, f, level_plane::BIAS);
 				g.alui(op::MAXS, f, f, 0);
 				g.alui(op::MINS, f, f, 255);
 			}

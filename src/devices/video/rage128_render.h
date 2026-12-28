@@ -67,15 +67,16 @@ inline constexpr bool PUML_ENABLE = RAGE128_PUML;
 inline constexpr bool PUML_VERIFY = RAGE128_PUML_VERIFY;
 
 // The regions a PUML block sees: VRAM, the raster_state and the triangle's planes
-enum : int { RGN_VRAM = 0, RGN_STATE, RGN_TRI };
+enum : int { RGN_VRAM = 0, RGN_STATE, RGN_TRI, RGN_RECIPROCAL };
 
-// plane order, as in draw_triangle
-enum : int { PL_R, PL_G, PL_B, PL_A, PL_SR, PL_SG, PL_SB, PL_SF, PL_Q, PL_S0, PL_T0, PL_S1, PL_T1, PL_COUNT };
+// what a triangle interpolates: colours, specular colours and fog in level_planes, ...
+enum : int { PL_R, PL_G, PL_B, PL_A, PL_SR, PL_SG, PL_SB, PL_SF, LEVELS };
+// ... and texture coordinates in coord_planes, as in draw_triangle
+enum : int { PL_Q, PL_S0, PL_T0, PL_S1, PL_T1, PL_COUNT };
 
-// A card's 1 / Q comes out a little low, by 2^-17 for a Q of 1 and by about half of that on
-// average.  So a coordinate that's exactly on a sixteenth of a texel gets the filter weights of
-// the one before, and a picture drawn 1:1 with bilinear filtering is blurred by a sixteenth
-// (pcipoke, rage128_3d_tex.py).
+// The largest texture coordinate below 1, as a card's 1 / Q for a Q of 1 is this and not 1 (see
+// reciprocal()).  So a coordinate that's exactly on a sixteenth of a texel gets the filter weights
+// of the one before, and a picture drawn 1:1 with bilinear filtering is blurred by a sixteenth.
 inline constexpr float RECIPROCAL_ONE = 1.0f - 0x1p-18f;
 
 inline u8 clamp8(float v)
@@ -213,9 +214,12 @@ struct raster_state
 // with row holding this row's values at x = 0
 struct puml_tri
 {
-	static constexpr int PLANES = 13;
+	static constexpr int PLANES = PL_COUNT;
 	s64 z_row, z_dx;                // see depth_plane; the row's value where x is 0
-	float row[PLANES];
+	u32 level_row[LEVELS], level_dx[LEVELS];    // see level_plane; the same
+	u32 coord_row[PLANES], coord_dx[PLANES];    // see coord_plane; the same
+	float coord_scale[PLANES];      // of S and T, see coord_plane::divided()
+	float row[PLANES];              // floats are enough for the level of detail
 	float dx[PLANES], dy[PLANES];
 	float tex_w[2], tex_h[2];       // largest level, for the level of detail
 	// the largest level as sample_level() addresses it, for blocks that fetch texels themselves
@@ -237,6 +241,40 @@ struct depth_plane
 
 	s64 row(int y) const { return s64(u64(base) + u64(dy) * u64(s64(y))); }
 	static u32 at(s64 row, s64 dx, int x) { return u32(std::clamp<s64>(s64(u64(row) + u64(dx) * u64(s64(x))) >> SHIFT, 0, 0xffff'ffff)); }
+};
+
+// A colour channel over a triangle, for the centre of pixel (x, y).  The setup engine counts levels
+// with 12 bits of fraction and modulo 512: 0-255 are as they are, 256-383 give 255 and the rest 0.
+// Here they're moved up to the top of 32 bits, which does the modulo, and by 128 levels, so that
+// the ones below 0 aren't the highest.
+struct level_plane
+{
+	static constexpr int UP = 7, SHIFT = UP + 12, BIAS = 128;
+	u32 base, dx, dy;
+
+	u32 row(int y) const { return base + dy * u32(y); }
+	static int at(u32 row, u32 dx, int x) { return std::clamp(int((row + dx * u32(x)) >> SHIFT) - BIAS, 0, 255); }
+};
+
+// S, T or Q over a triangle, for the centre of pixel (x, y).  The setup engine counts in 2^-27 of
+// the power of two above the largest of the three vertices'.
+struct coord_plane
+{
+	static constexpr int BITS = 27, SPARE = 9;      // SPARE of them don't get into the division
+	u32 base, dx, dy;
+	int exponent;
+
+	u32 row(int y) const { return base + dy * u32(y); }
+	static s32 at(u32 row, u32 dx, int x) { return s32(row + dx * u32(x)); }
+
+	// 1 / Q as 18 bits, and the power of two to go with it: 1 for Q from 2^(exponent - 1) on, 2 below ...
+	static u32 reciprocal(s32 q, float &power);
+	// ... S / Q by these, times scale: 2^(S's exponent - Q's - 17)
+	static float divided(s32 s, u32 reciprocal, float power, float scale)
+	{
+		const s32 sign = s >> 31;
+		return float(s32((u64(u32((s >> SPARE) ^ sign)) * reciprocal) >> 18) ^ sign) * scale * power;
+	}
 };
 
 // 3D primitives waiting for the render threads, each with its state
@@ -619,7 +657,22 @@ private:
 	u32 decode_texel(int fmt, int pal_fmt, u32 raw, const u32 *palette) const;
 	static color4 combine(u32 cntl, bool first, const color4 &t, const color4 &input, const color4 &c, const color4 &k);
 	static int table_fog(const raster_state &rs, u32 z);
-	static depth_plane setup_depth(const raster_state &rs, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped);
+	struct triangle_setup
+	{
+		triangle_setup(const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped);
+		std::pair<s64, s64> steps(double d1, double d2, double unit) const;
+
+		const vertex3d *v[3];       // the top one first
+		double across[2], down[2];  // sides divided by the area
+		s32 x0, y0;                 // the top vertex in sixteenths of a pixel
+		s32 column, row;            // the first pixel whose centre is beside and below it ...
+		int from_x, from_y;         // ... and how far away that is, in sixteenths
+		bool edge_left;             // the edge from the top to the bottom vertex goes left ...
+		bool walk_left;             // ... and rows are drawn from it to the left
+	};
+	static depth_plane setup_depth(const raster_state &rs, const triangle_setup &t);
+	static level_plane setup_level(const triangle_setup &t, float c0, float c1, float c2);
+	static coord_plane setup_coord(const triangle_setup &t, double c0, double c1, double c2);
 	static void diffuse_start(const raster_state &rs, int x, int y, u32 *error);
 	static u32 dither_row(int y);
 	static u32 pack_pixel(const raster_state &rs, const color4 &c, int x, int y, u32 *error);

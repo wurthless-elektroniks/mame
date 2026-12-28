@@ -130,8 +130,7 @@
         - the PCI GART, indirect buffers, the ring and GUI DMA (pcipoke,
           rage128_bm.py).  A real card keeps one page's translation until the CCE
           fetches from another, even if the table changes; here it's looked up anew for
-          each buffer.  2D and vertices don't get to the GART there with all three
-          force-to-PCI bits set, but do here
+          each buffer.  2D and vertices don't get to the GART there, but do here
         - when CRTC_OFFSET flips take effect, with OFFSET_FLIP_CNTL and
           OFFSET_LOCK; WAIT_UNTIL and the CRTC_GUI_TRIG_VLINE window (pcipoke,
           rage128_wait_until.py)
