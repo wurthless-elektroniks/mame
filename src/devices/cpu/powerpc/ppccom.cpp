@@ -661,6 +661,7 @@ void ppc_device::device_start()
 	std::fill(std::begin(m_exception_norecover), std::end(m_exception_norecover), nullptr);
 	m_fpscr_finish = nullptr;
 	m_fp_add = m_fp_sub = m_fp_mul = m_fp_madd = nullptr;
+	m_fp_madd_single = nullptr;
 	m_code_write_reset = nullptr;
 
 	/* initialize the implementation state tables */
@@ -1088,6 +1089,7 @@ void ppc_device::device_start()
 		// add the shared floating-point status-flag finalizer
 		static_generate_fpscr_finish();
 		static_generate_fp_arithmetic();
+		static_generate_fp_madd_single();
 	}
 	catch (drcuml_block::abort_compilation &)
 	{
@@ -3286,6 +3288,8 @@ void ppc_device::ppccom_fcmp_vx()
 	{
 		fpscr &= ~FPSCR_FEX;
 	}
+
+	m_core->fpscr = fpscr;
 }
 
 

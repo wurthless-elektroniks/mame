@@ -2698,6 +2698,27 @@ static void generate_d_is_snan(drcuml_block &block, const uml::parameter &dst, c
 }
 
 /*-------------------------------------------------
+    generate_fp_trap - take a program exception if
+    an enabled exception is set in FPSCR and
+    MSR[FE0] or MSR[FE1] lets it through.  This is
+    always precise, which the other modes allow.
+
+    TODO: writes to FPSCR and MSR can also do this
+-------------------------------------------------*/
+
+void ppc_device::generate_fp_trap(drcuml_block &block)
+{
+	if (m_cap & PPCCAP_OEA)
+	{
+		UML_AND(block, I0, MSR32, MSROEA_FE0 | MSROEA_FE1);                        // and     i0,msr,FE0 | FE1
+		UML_TEST(block, FPSCR32, FPSCR_FEX);                                       // test    [fpscr],FEX
+		UML_MOVc(block, COND_Z, I0, 0);                                            // mov     i0,0,z
+		UML_TEST(block, I0, MSROEA_FE0 | MSROEA_FE1);                              // test    i0,FE0 | FE1
+		UML_EXHc(block, COND_NZ, *m_exception[EXCEPTION_PROGRAM], 0x100000);       // exh     program,0x100000,nz
+	}
+}
+
+/*-------------------------------------------------
     static_generate_fpscr_finish - finally applies
     the FPSCR bits
 
@@ -2790,6 +2811,7 @@ void ppc_device::static_generate_fpscr_finish()
 	UML_OR(block, I2, I2, I4);                                                    // I2 |= I4 (merge FPRF value into FPSCR)
 
 	UML_MOV(block, FPSCR32, I2);                                                  // MOV FPSCR32, I2
+	generate_fp_trap(block);
 	UML_RET(block);
 
 	block.end();
@@ -3030,6 +3052,66 @@ void ppc_device::static_generate_fp_arithmetic()
 }
 
 
+/*-------------------------------------------------
+    Single-precision multiply-adds round once, but
+    UML can only round to double and then to single.
+    That goes wrong when the double is halfway
+    between two singles and wasn't exact.
+
+    On entry:
+    F0 = I1: the double, before rounding to single
+    I2/I3/I4: operands A/B/C
+    I0: 1 to add B, 0 to subtract it
+
+    On exit, F0 rounds to the right single.
+-------------------------------------------------*/
+
+void ppc_device::static_generate_fp_madd_single()
+{
+	auto const madd = +[] (internal_ppc_state &state)
+	{
+		// the other modes round the same way twice, which is harmless
+		if (state.fpscr & 3)
+			return;
+
+		double const a = state.madd_op[0];
+		double const b = state.param0 ? state.madd_op[1] : -state.madd_op[1];
+		double const c = state.madd_op[2];
+		double const sum = std::fma(a, c, b);
+		if (!std::isfinite(sum))
+			return;
+
+		// what is left after rounding to double; only the sign matters
+		double const product = a * c;
+		double const low = std::fma(a, c, -product);
+		double const high = product + b;
+		double const part = high - product;
+		double const error = (high - sum) + (((product - (high - part)) + (b - part)) + low);
+
+		// if there is anything, make the last bit odd, towards the true value
+		u64 bits = std::bit_cast<u64>(sum);
+		if ((sum != 0.0) && (error != 0.0) && !BIT(bits, 0))
+			bits += ((error > 0.0) == (sum > 0.0)) ? 1 : -1;
+		state.madd_op[3] = std::bit_cast<double>(bits);
+	};
+
+	drcuml_block &block(m_drcuml.begin_invariant_block(20));
+	alloc_handle(&m_fp_madd_single, "fp_madd_single");
+	UML_HANDLE(block, *m_fp_madd_single);                                       // handle  fp_madd_single
+	UML_DTEST(block, I1, 0x7fffffffffffffffULL);                                // dtest   i1,0x7fffffffffffffff
+	UML_RETc(block, COND_Z);                                                    // ret     z
+	UML_DMOV(block, mem(&m_core->madd_op[0]), I2);                              // dmov    [madd_op0],i2
+	UML_DMOV(block, mem(&m_core->madd_op[1]), I3);                              // dmov    [madd_op1],i3
+	UML_DMOV(block, mem(&m_core->madd_op[2]), I4);                              // dmov    [madd_op2],i4
+	UML_DMOV(block, mem(&m_core->madd_op[3]), I1);                              // dmov    [madd_op3],i1
+	UML_MOV(block, mem(&m_core->param0), I0);                                   // mov     [param0],i0
+	UML_CALLC(block, madd, m_core);                                             // callc   madd,core
+	UML_FDMOV(block, F0, mem(&m_core->madd_op[3]));                             // fdmov   f0,[madd_op3]
+	UML_RET(block);                                                             // ret
+	block.end();
+}
+
+
 bool ppc_device::generate_fp_arithmetic(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc)
 {
 	using namespace uml;
@@ -3073,7 +3155,29 @@ bool ppc_device::generate_fp_arithmetic(drcuml_block &block, compiler_state *com
 	}
 
 	if ((op >> 26) == 0x3b && (m_drcoptions & PPCDRC_ACCURATE_SINGLES))
+	{
+		if (func >= 0x1c)
+		{
+			// halfway between two singles, or too small for a normal single
+			uml::code_label const careful = compiler->labelnum++;
+			uml::code_label const rounded = compiler->labelnum++;
+			UML_ICOPYFD(block, I1, F0);                                         // icopyfd i1,f0
+			UML_DSHL(block, I2, I1, 1);                                         // dshl    i2,i1,1
+			UML_DCMP(block, I2, 0x7020000000000000ULL);                         // dcmp    i2,2^-126 << 1
+			UML_JMPc(block, COND_B, careful);                                   // jmp     careful,b
+			UML_AND(block, I2, I1, 0x1fffffff);                                 // and     i2,i1,0x1fffffff
+			UML_CMP(block, I2, 0x10000000);                                     // cmp     i2,0x10000000
+			UML_JMPc(block, COND_NE, rounded);                                  // jmp     rounded,ne
+			UML_LABEL(block, careful);                                          // careful:
+			UML_ICOPYFD(block, I2, F64(G_RA(op)));                              // icopyfd i2,ra
+			UML_ICOPYFD(block, I3, F64(G_RB(op)));                              // icopyfd i3,rb
+			UML_ICOPYFD(block, I4, F64(G_REGC(op)));                            // icopyfd i4,rc
+			UML_MOV(block, I0, func & 1);                                       // mov     i0,add
+			UML_CALLH(block, *m_fp_madd_single);                                // callh   fp_madd_single
+			UML_LABEL(block, rounded);                                          // rounded:
+		}
 		UML_FDRNDS(block, F0, F0);                                              // fdrnds  f0,f0
+	}
 
 	// FNMSUB and FNMADD negate the rounded result of FMSUB and FMADD,
 	// so terms that cancel give -0.
@@ -3706,6 +3810,7 @@ void ppc_device::generate_fp_compare(drcuml_block &block, compiler_state *compil
 	UML_FDMOV(block, mem(&m_core->fpscr_op[1]), b);                     // fdmov   [fpscr_op1],b
 	UML_MOV(block, mem(&m_core->param0), op);                           // mov     [param0],opcode
 	UML_CALLC(block, cfunc_ppccom_fcmp_vx, this);                       // callc   fcmp_vx,ppc
+	generate_fp_trap(block);
 	UML_LABEL(block, compiler->labelnum++);                             // skip:
 }
 
@@ -5451,6 +5556,7 @@ void ppc_device::generate_7400_estimate(drcuml_block &block, uint32_t op)
 	UML_MOV(block, mem(&m_core->param0), ((op >> 26) == 0x3f) ? 1 : 0);             // mov     [param0],is_frsqrte
 	UML_CALLC(block, estimate, m_core);                                             // callc   estimate,core
 	UML_FDMOV(block, F64(G_RD(op)), mem(&m_core->fpscr_op[1]));                     // fdmov   rd,[fpscr_op1]
+	generate_fp_trap(block);
 	if (op & M_RC)
 		UML_ROLAND(block, CR32(1), FPSCR32, 4, 0x0f);                               // roland  cr(1),[fpscr],4,0x0f
 }

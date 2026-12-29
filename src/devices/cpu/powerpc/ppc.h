@@ -423,6 +423,7 @@ protected:
 
 		// FP save values
 		double fpscr_op[2];
+		double madd_op[4];                          // A, B, C and the result of a single multiply-add
 
 		uint32_t m_codepage_any;                    // nonzero if any page bit is set (UML-readable)
 		uint32_t m_translation_generation;          // bumped whenever the MMU mapping may have changed (UML-readable)
@@ -788,6 +789,7 @@ protected:
 	uml::code_handle *   m_exception_norecover[EXCEPTION_COUNT];   // array of exception handlers
 	uml::code_handle *   m_fpscr_finish;
 	uml::code_handle *   m_fp_add, *m_fp_sub, *m_fp_mul, *m_fp_madd;
+	uml::code_handle *   m_fp_madd_single;
 	uml::code_handle *   m_code_write_reset;           // 601: recompile after a write to compiled code
 
 	// fast RAM
@@ -893,6 +895,8 @@ protected:
 	void static_generate_stsw_entries(int mode);
 	void static_generate_fpscr_finish();
 	void static_generate_fp_arithmetic();
+	void static_generate_fp_madd_single();
+	void generate_fp_trap(drcuml_block &block);
 	void generate_set_fmod(drcuml_block &block);
 	void generate_update_mode(drcuml_block &block);
 	void generate_update_cycles(drcuml_block &block, compiler_state *compiler, uml::parameter param, bool allow_exception);
