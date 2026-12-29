@@ -66,6 +66,13 @@ static constexpr uint32_t SPR7XX_THRM_V             = 0x0000'0001;
 static constexpr uint32_t SPR7XX_THRM3_SITV         = 0x0000'3ffe;
 static constexpr uint32_t SPR7XX_THRM3_E            = 0x0000'0001;
 
+// 74xx cache and memory subsystem control bits
+static constexpr uint32_t SPR74XX_MSSCR0_DL1HWF     = 0x0080'0000;  // L1 data cache hardware flush
+static constexpr uint32_t SPR74XX_MSSCR0_EMODE      = 0x0020'0000;  // MPX bus mode
+static constexpr uint32_t SPR74XX_MSSCR0_ABD        = 0x0010'0000;  // address bus driven
+static constexpr uint32_t SPR74XX_L2CR_L2HWF        = 0x0000'0800;  // L2 cache hardware flush
+static constexpr uint32_t SPR7XX_L2CR_L2IP          = 0x0000'0001;  // L2 cache global invalidate in progress
+
 /***************************************************************************
     PRIVATE GLOBAL VARIABLES
 ***************************************************************************/
@@ -241,6 +248,7 @@ DEFINE_DEVICE_TYPE(PPC405GP,  ppc405gp_device,  "ppc405gp",   "IBM PowerPC 405GP
 DEFINE_DEVICE_TYPE(PPC740,    ppc740_device,    "ppc740",     "IBM PowerPC 740")
 DEFINE_DEVICE_TYPE(PPC750,    ppc750_device,    "ppc750",     "IBM PowerPC 750")
 DEFINE_DEVICE_TYPE(PPCGEKKO,  ppcgekko_device,  "ppcgekko",   "IBM PowerPC Gekko")
+DEFINE_DEVICE_TYPE(PPC7400,   ppc7400_device,   "ppc7400",    "Motorola PowerPC 7400")
 
 
 ppc_device::ppc_device(
@@ -272,7 +280,7 @@ ppc_device::ppc_device(
 	, m_drcoptions(0)
 	, m_track_physical_code(false)
 	, m_reservation_mask(~uint32_t(reservation_size - 1))
-	, m_dasm((cap & PPCCAP_PAIRED_SINGLES) ? powerpc_disassembler::I_GEKKO : powerpc_disassembler::I_POWERPC)
+	, m_dasm((cap & PPCCAP_PAIRED_SINGLES) ? powerpc_disassembler::I_GEKKO : (cap & PPCCAP_ALTIVEC) ? powerpc_disassembler::I_74XX : powerpc_disassembler::I_POWERPC)
 {
 	assert(std::has_single_bit(reservation_size));
 
@@ -342,6 +350,11 @@ ppc750_device::ppc750_device(const machine_config &mconfig, const char *tag, dev
 
 ppcgekko_device::ppcgekko_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: ppc_device(mconfig, PPCGEKKO, tag, owner, clock, 32, 64, PPC_MODEL_GEKKO, PPCCAP_OEA | PPCCAP_VEA | PPCCAP_FPU | PPCCAP_MISALIGNED | PPCCAP_604_MMU | PPCCAP_750_TLB | PPCCAP_PAIRED_SINGLES, 4, address_map_constructor(), 32)
+{
+}
+
+ppc7400_device::ppc7400_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: ppc_device(mconfig, PPC7400, tag, owner, clock, 32, 64, PPC_MODEL_7400, PPCCAP_OEA | PPCCAP_VEA | PPCCAP_FPU | PPCCAP_MISALIGNED | PPCCAP_604_MMU | PPCCAP_750_TLB | PPCCAP_ALTIVEC, 4, address_map_constructor(), 32)
 {
 }
 
@@ -836,6 +849,12 @@ void ppc_device::device_start()
 	{
 		save_item(NAME(m_core->ps1));
 	}
+	if (m_cap & PPCCAP_ALTIVEC)
+	{
+		for (int regnum = 0; regnum < 32; regnum++)
+			save_item(NAME(m_core->vr[regnum].d), regnum);
+		save_item(NAME(m_core->vscr));
+	}
 	save_item(NAME(m_core->cr));
 	save_item(NAME(m_core->xerso));
 	save_item(NAME(m_core->fpscr));
@@ -924,6 +943,14 @@ void ppc_device::device_start()
 		state_add(PPC_DMAL, "DMAL", m_core->spr[SPRGEKKO_DMAL]).formatstr("%08X").readonly();
 	}
 
+	if (m_cap & PPCCAP_ALTIVEC)
+	{
+		for (int regnum = 0; regnum < 32; regnum++)
+			state_add(PPC_V0 + regnum, string_format("V%d", regnum), m_core->vr[regnum].d[0]).formatstr("%35s").readonly();
+		state_add(PPC_VSCR, "VSCR", m_core->vscr).formatstr("%08X");
+		state_add(PPC_VRSAVE, "VRSAVE", m_core->spr[SPR_VRSAVE]).formatstr("%08X");
+	}
+
 	state_add(STATE_GENPC, "GENPC", m_core->pc).noshow();
 	state_add(STATE_GENPCBASE, "CURPC", m_core->pc).noshow();
 	state_add(STATE_GENFLAGS, "GENFLAGS", m_debugger_temp).noshow().formatstr("%1s");
@@ -974,6 +1001,15 @@ void ppc_device::device_start()
 	m_drcuml.symbol_add(&m_fcmp_cr_table, sizeof(m_fcmp_cr_table), "fcmp_cr_table");
 	m_drcuml.symbol_add(&m_core->reserve, sizeof(m_core->reserve), "reserve");
 	m_drcuml.symbol_add(&m_core->reserve_address, sizeof(m_core->reserve_address), "reserve_address");
+
+	// instruction sets that are implemented outside of the main code generator
+	if (m_cap & PPCCAP_ALTIVEC)
+	{
+		m_extension = make_altivec_extension();
+		for (int regnum = 0; regnum < 32; regnum++)
+			m_drcuml.symbol_add(&m_core->vr[regnum], sizeof(m_core->vr[regnum]), string_format("v%d", regnum).c_str());
+		m_drcuml.symbol_add(&m_core->vscr, sizeof(m_core->vscr), "vscr");
+	}
 
 	/* initialize the front-end helper */
 	m_drcfe = std::make_unique<frontend>(*this, COMPILE_BACKWARDS_BYTES, COMPILE_FORWARDS_BYTES, SINGLE_INSTRUCTION_MODE ? 1 : COMPILE_MAX_SEQUENCE);
@@ -1042,6 +1078,11 @@ void ppc_device::device_start()
 			static_generate_exception(EXCEPTION_ITLBMISS,  true,  "exception_itlb_miss");
 			static_generate_exception(EXCEPTION_DTLBMISSL, true,  "exception_dtlb_miss_load");
 			static_generate_exception(EXCEPTION_DTLBMISSS, true,  "exception_dtlb_miss_store");
+		}
+		if (m_cap & PPCCAP_ALTIVEC)
+		{
+			static_generate_exception(EXCEPTION_NOVEC,     true,  "exception_altivec_unavailable");
+			static_generate_exception(EXCEPTION_VECASSIST, true,  "exception_altivec_assist");
 		}
 
 		// add the shared floating-point status-flag finalizer
@@ -1175,6 +1216,12 @@ void ppc_device::state_string_export(const device_state_entry &entry, std::strin
 	if (entry.index() >= PPC_PS1_0 && entry.index() <= PPC_PS1_31)
 	{
 		str = string_format("%12f", m_core->ps1[entry.index() - PPC_PS1_0]);
+		return;
+	}
+	if (entry.index() >= PPC_V0 && entry.index() <= PPC_V31)
+	{
+		uint64_t const (&d)[2] = m_core->vr[entry.index() - PPC_V0].d;
+		str = string_format("%08X %08X %08X %08X", uint32_t(d[0] >> 32), uint32_t(d[0]), uint32_t(d[1] >> 32), uint32_t(d[1]));
 		return;
 	}
 
@@ -1392,6 +1439,14 @@ void ppc_device::device_reset()
 			m_core->spr[SPRGEKKO_DMAU] = 0;
 			m_core->spr[SPRGEKKO_DMAL] = 0;
 		}
+		if (m_cap & PPCCAP_ALTIVEC)
+		{
+			// the vector registers are undefined
+			m_core->vscr = VSCR_NJ;
+			m_core->spr[SPR_VRSAVE] = 0;
+			m_core->spr[SPR74XX_MSSCR0] = 0;
+			m_core->spr[SPR7XX_L2CR] = 0;
+		}
 		if (has_thermal_assist())
 		{
 			m_core->spr[SPR7XX_THRM1] = 0;
@@ -1473,7 +1528,7 @@ void ppc_device::device_reset()
 
 std::unique_ptr<util::disasm_interface> ppc_device::create_disassembler()
 {
-	return std::make_unique<powerpc_disassembler>((m_cap & PPCCAP_PAIRED_SINGLES) ? powerpc_disassembler::I_GEKKO : powerpc_disassembler::I_POWERPC);
+	return std::make_unique<powerpc_disassembler>((m_cap & PPCCAP_PAIRED_SINGLES) ? powerpc_disassembler::I_GEKKO : (m_cap & PPCCAP_ALTIVEC) ? powerpc_disassembler::I_74XX : powerpc_disassembler::I_POWERPC);
 }
 
 
@@ -2901,6 +2956,24 @@ void ppc_device::ppccom_execute_mtspr()
 		return;
 	}
 
+	/* handle the 74xx cache control registers */
+	if (m_cap & PPCCAP_ALTIVEC)
+	{
+		switch (m_core->param0)
+		{
+			// The bits that start a hardware flush clear themselves once it is done, and
+			// software waits for that.  There is nothing to flush.  The bus mode bits and
+			// the "invalidate in progress" bit are read-only.
+			case SPR74XX_MSSCR0:
+				m_core->spr[SPR74XX_MSSCR0] = m_core->param1 & ~(SPR74XX_MSSCR0_DL1HWF | SPR74XX_MSSCR0_EMODE | SPR74XX_MSSCR0_ABD);
+				return;
+
+			case SPR7XX_L2CR:
+				m_core->spr[SPR7XX_L2CR] = m_core->param1 & ~(SPR74XX_L2CR_L2HWF | SPR7XX_L2CR_L2IP);
+				return;
+		}
+	}
+
 	/* handle the thermal assist unit */
 	if (has_thermal_assist())
 	{
@@ -2949,7 +3022,9 @@ bool ppc_device::has_thermal_assist() const
 
 /*-------------------------------------------------
     is_750_class - whether this model belongs to
-    the 740/750 family, which includes Gekko
+    the 740/750 family, which includes Gekko, or
+    is a 7400/7410, which has the same HID0, HID1,
+    timebase and performance monitor
 -------------------------------------------------*/
 
 bool ppc_device::is_750_class() const
@@ -2960,6 +3035,8 @@ bool ppc_device::is_750_class() const
 		case PPC_MODEL_740P:
 		case PPC_MODEL_755:
 		case PPC_MODEL_GEKKO:
+		case PPC_MODEL_7400:
+		case PPC_MODEL_7410:
 			return true;
 
 		default:

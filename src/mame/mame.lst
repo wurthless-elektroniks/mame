@@ -1444,6 +1444,8 @@ pwrmacg3bw
 pwrmacg3bw350
 pwrmacg3bw400
 pwrmacg3bw450
+pwrmacg4pci
+pwrmacg4pci350
 
 @source:apple/newton.cpp
 emate

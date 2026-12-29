@@ -9,7 +9,8 @@
     A "New World" Gossamer-family machine.  The Power Mac G4 (PCI Graphics),
     "Yikes!", uses the same board with a G4 CPU.
 
-    CPU: PowerPC 750 "G3" @ 300, 350, 400 or 450 MHz, 100 MHz system bus
+    CPU: PowerPC 750 "G3" @ 300, 350, 400 or 450 MHz, or PowerPC 7400 "G4"
+         @ 350 or 400 MHz, 100 MHz system bus
     Memory controller/PCI host bridge: Motorola MPC106 "Grackle"
     PCI-PCI bridge: DEC 21154, secondary bus 1
     I/O: Paddington PCI I/O ASIC (see heathrow.cpp), behind the 21154
@@ -36,9 +37,9 @@
 
     TODO:
     - Boot ROM: only the Yikes! ROM (1.2f2, built 08/19/99) is dumped.  It
-      reports the machine as PowerMac1,2, so Mac OS will think this is a
-      Yikes!.  Add a genuine PowerMac1,1 ROM when one is dumped, and watch for
-      G4-only SPR accesses from the Yikes! ROM on the 750.
+      reports the machine as PowerMac1,2, so Mac OS will think that the G3s
+      are a Yikes!.  Add a genuine PowerMac1,1 ROM when one is dumped, and
+      watch for G4-only SPR accesses from the Yikes! ROM on the 750.
     - The Rage 128 card ROM has only been checked structurally; Open Firmware
       hasn't been seen probing it under MAME yet.
     - TI PCILynx FireWire (pci:0d.0:00.0, IRQ 21) is a skeleton that reports
@@ -89,6 +90,8 @@ public:
 	void pwrmacg3bw350(machine_config &config) ATTR_COLD;
 	void pwrmacg3bw400(machine_config &config) ATTR_COLD;
 	void pwrmacg3bw450(machine_config &config) ATTR_COLD;
+	void pwrmacg4pci(machine_config &config) ATTR_COLD;
+	void pwrmacg4pci350(machine_config &config) ATTR_COLD;
 
 private:
 	static constexpr u32 BUS_CLOCK = 100'000'000;
@@ -107,6 +110,7 @@ private:
 
 	void yosemite_map(address_map &map) ATTR_COLD;
 
+	void configure_cpu(u32 clock) ATTR_COLD;
 	void set_cpu_clock(u32 clock) ATTR_COLD;
 
 	void cuda_reset_w(int state);
@@ -281,14 +285,19 @@ static void yosemite_pci_cards(device_slot_interface &device)
 	// once they're shown to pass validation on a non-x86 machine
 }
 
-void yosemite_state::pwrmacg3bw(machine_config &config)
+void yosemite_state::configure_cpu(u32 clock)
 {
-	PPC750(config, m_maincpu, 300'000'000);
 	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_MACOS_CACHE_HACK | PPCDRC_DEFER_CYCLE_EXITS);
 	m_maincpu->set_bus_frequency(BUS_CLOCK);
 	m_maincpu->set_tb_divisor(4); // the timebase counts bus clocks divided by 4
 	m_maincpu->set_addrmap(AS_PROGRAM, &yosemite_state::yosemite_map);
-	set_cpu_clock(300'000'000);
+	set_cpu_clock(clock);
+}
+
+void yosemite_state::pwrmacg3bw(machine_config &config)
+{
+	PPC750(config, m_maincpu, 300'000'000);
+	configure_cpu(300'000'000);
 
 	PCI_ROOT(config, m_pci_root, 0);
 	m_pci_root->set_pin_mapper(pci_pin_mapper(*this, FUNC(yosemite_state::map_pci_pin)));
@@ -408,6 +417,19 @@ void yosemite_state::pwrmacg3bw450(machine_config &config)
 	set_cpu_clock(450'000'000);
 }
 
+void yosemite_state::pwrmacg4pci(machine_config &config)
+{
+	pwrmacg3bw(config);
+	PPC7400(config.replace(), m_maincpu, 400'000'000);
+	configure_cpu(400'000'000);
+}
+
+void yosemite_state::pwrmacg4pci350(machine_config &config)
+{
+	pwrmacg4pci(config);
+	set_cpu_clock(350'000'000);
+}
+
 // Power Mac G4 (PCI Graphics) "Yikes!" ROM, which reports PowerMac1,2.  Same board.
 #define YOSEMITE_BOOTROM \
 	ROM_REGION(0x100000, "bootrom", ROMREGION_64BIT | ROMREGION_BE) \
@@ -429,6 +451,14 @@ ROM_START(pwrmacg3bw450)
 	YOSEMITE_BOOTROM
 ROM_END
 
+ROM_START(pwrmacg4pci)
+	YOSEMITE_BOOTROM
+ROM_END
+
+ROM_START(pwrmacg4pci350)
+	YOSEMITE_BOOTROM
+ROM_END
+
 static INPUT_PORTS_START(pwrmacg3bw)
 INPUT_PORTS_END
 
@@ -440,3 +470,5 @@ COMP( 1999, pwrmacg3bw,    0,          0,      pwrmacg3bw,    pwrmacg3bw, yosemi
 COMP( 1999, pwrmacg3bw350, pwrmacg3bw, 0,      pwrmacg3bw350, pwrmacg3bw, yosemite_state, empty_init, "Apple Computer", "Power Macintosh G3 (Blue & White, 350 MHz)", MACHINE_NOT_WORKING )
 COMP( 1999, pwrmacg3bw400, pwrmacg3bw, 0,      pwrmacg3bw400, pwrmacg3bw, yosemite_state, empty_init, "Apple Computer", "Power Macintosh G3 (Blue & White, 400 MHz)", MACHINE_NOT_WORKING )
 COMP( 1999, pwrmacg3bw450, pwrmacg3bw, 0,      pwrmacg3bw450, pwrmacg3bw, yosemite_state, empty_init, "Apple Computer", "Power Macintosh G3 (Blue & White, 450 MHz)", MACHINE_NOT_WORKING )
+COMP( 1999, pwrmacg4pci,    pwrmacg3bw, 0,     pwrmacg4pci,    pwrmacg3bw, yosemite_state, empty_init, "Apple Computer", "Power Mac G4 (PCI Graphics, 400 MHz)", MACHINE_NOT_WORKING )
+COMP( 1999, pwrmacg4pci350, pwrmacg3bw, 0,     pwrmacg4pci350, pwrmacg3bw, yosemite_state, empty_init, "Apple Computer", "Power Mac G4 (PCI Graphics, 350 MHz)", MACHINE_NOT_WORKING )

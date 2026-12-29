@@ -56,6 +56,13 @@
 #define PPC603_FIXED_TLB_ENTRIES    128
 
 
+// mode bits
+#define MODE_LITTLE_ENDIAN              0x01
+#define MODE_DATA_TRANSLATION           0x02        // OEA
+#define MODE_PROTECTION                 0x02        // 4XX
+#define MODE_USER                       0x04
+
+
 // internal capabilities flags
 #define PPCCAP_OEA                  0x01        // TRUE if we conform to the OEA
 #define PPCCAP_VEA                  0x02        // TRUE if we conform to the VEA
@@ -69,6 +76,7 @@
 #define PPCCAP_750_TLB              0x200       // TRUE if we have the extended 740/750 series TLB
 #define PPCCAP_LEGACY_POWER         0x400       // TRUE if we support the legacy POWER instructions
 #define PPCCAP_PAIRED_SINGLES       0x800       // TRUE if we have the Gekko paired singles, quantized loads/stores, write pipe and locked cache DMA
+#define PPCCAP_ALTIVEC              0x1000      // TRUE if we have AltiVec
 
 // exception types
 enum
@@ -86,9 +94,11 @@ enum
 	EXCEPTION_SYSCALL       = 12,
 	EXCEPTION_TRACE         = 13,
 	EXCEPTION_FPASSIST      = 14,
+	EXCEPTION_NOVEC         = 15,       // PPCCAP_ALTIVEC, vector 0xf20
 	EXCEPTION_ITLBMISS      = 16,       // PPCCAP_603_MMU
 	EXCEPTION_DTLBMISSL     = 17,       // PPCCAP_603_MMU
 	EXCEPTION_DTLBMISSS     = 18,       // PPCCAP_603_MMU
+	EXCEPTION_VECASSIST     = 22,       // PPCCAP_ALTIVEC
 	EXCEPTION_COUNT
 };
 
@@ -100,6 +110,8 @@ enum
 	SPR_XER             = 0x001,    // R/W  Fixed Point Exception Register
 	SPR_LR              = 0x008,    // R/W  Link Register
 	SPR_CTR             = 0x009,    // R/W  Count Register
+
+	SPR_VRSAVE          = 0x100,    // R/W  AltiVec registers in use, maintained by software
 
 	// VEA SPR register indexes
 	SPRVEA_TBL_R        = 0x10c,    // R    Time Base Low
@@ -220,6 +232,10 @@ enum
 	SPR7XX_MMCR0        = 0x3b8,
 	SPR7XX_PMC1         = 0x3b9,
 
+	// PowerPC 740/750/755/7400/7410 cache and memory subsystem control
+	SPR74XX_MSSCR0      = 0x3f6,    // R/W 74xx Memory Subsystem Control Register
+	SPR7XX_L2CR         = 0x3f9,    // R/W 7xx L2 Cache Control Register
+
 	// PowerPC 740/750/755/7400/7410 thermal assist unit
 	SPR7XX_THRM1        = 0x3fc,    // R/W 7xx Thermal Management Register 1
 	SPR7XX_THRM2        = 0x3fd,    // R/W 7xx Thermal Management Register 2
@@ -278,6 +294,10 @@ enum
 	SPU4XX_TX_COMMAND       = 0x08,
 	SPU4XX_BUFFER           = 0x09
 };
+
+// VSCR register bits
+#define VSCR_NJ             0x00010000  // non-Java mode: denormals are zeros
+#define VSCR_SAT            0x00000001  // sticky: an instruction saturated
 
 // FPSCR register bits
 #define FPSCR_FX            0x80000000  // at least one exception bit is set
@@ -342,6 +362,7 @@ enum
 #define MSR_LE              0x00000001  /* Little Endian */
 
 // Machine State Register bits - OEA
+#define MSROEA_VEC          0x02000000  /* AltiVec Available */
 #define MSROEA_POW          0x00040000  /* Power Management Enable */
 #define MSROEA_FP           0x00002000  /* Floating Point Available */
 #define MSROEA_FE0          0x00000800  /* FP Exception Mode 0 */

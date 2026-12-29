@@ -18,6 +18,7 @@
 #include "ppc.h"
 
 #include "ppccom.h"
+#include "ppcest.h"
 #include "ppcfe.h"
 
 #include "cpu/drcuml.h"
@@ -41,12 +42,6 @@
 #define MAPVAR_PC                       M0
 #define MAPVAR_CYCLES                   M1
 #define MAPVAR_DSISR                    M2
-
-// mode bits
-#define MODE_LITTLE_ENDIAN              0x01
-#define MODE_DATA_TRANSLATION           0x02        // OEA
-#define MODE_PROTECTION                 0x02        // 4XX
-#define MODE_USER                       0x04
 
 // Mask for the actual part of a vTLB entry that needs to cause a recompile
 #define VTLB_MAPPING_MASK               (~vtlb_entry(POWERPC_MIN_PAGE_MASK) | FLAG_VALID)   // physical page and valid bit only; the 603 tag bits above FLAGS_MASK may change without remapping
@@ -671,6 +666,7 @@ void ppc_device::code_compile_block(uint8_t mode, offs_t pc)
 					UML_LABEL(block, seqhead->pc | 0x80000000);                                     // label   seqhead->pc | 0x80000000
 				}
 				compiler.checked = fp_check::NONE;
+				compiler.checkedvec = false;
 
 				// iterate over instructions in the sequence and compile them
 				for (curdesc = seqhead; curdesc != (unmapped_tail ? seqlast : seqlast->next()); curdesc = curdesc->next())
@@ -817,12 +813,12 @@ void ppc_device::ppc_cfunc_printf_probe()
     need the floating point unit enabled?
 -------------------------------------------------*/
 
-static bool is_floating_point_op(uint32_t op)
+static bool is_floating_point_op(uint32_t op, bool paired_singles)
 {
 	switch (op >> 26)
 	{
 		case 0x04:
-			return G_XO(op) != 0x3f6; // DCBZ_L doesn't require MSR[FP]
+			return paired_singles && (G_XO(op) != 0x3f6); // DCBZ_L doesn't require MSR[FP]
 
 		case 0x38:  case 0x39:  case 0x3c:  case 0x3d:  // Gekko paired singles
 		case 0x30:  case 0x31:  case 0x32:  case 0x33:  // lfs, lfsu, lfd, lfdu
@@ -1216,7 +1212,7 @@ void ppc_device::static_generate_tlb_mismatch()
 void ppc_device::static_generate_exception(uint8_t exception, int recover, const char *name)
 {
 	uml::code_handle *&exception_handle = recover ? m_exception[exception] : m_exception_norecover[exception];
-	uint32_t vector = exception << 8;
+	uint32_t vector = (exception == EXCEPTION_NOVEC) ? 0xf20 : (exception << 8);
 	uml::code_label label = 1;
 
 	// begin generating
@@ -1248,6 +1244,8 @@ void ppc_device::static_generate_exception(uint8_t exception, int recover, const
 	{
 		uint32_t msrandmask = MSROEA_POW | MSR_EE | MSR_PR | MSROEA_FP | MSROEA_FE0 | MSROEA_SE | MSROEA_BE | MSROEA_FE1 | MSROEA_IR | MSROEA_DR | MSROEA_RI | MSR_LE;
 		uint32_t msrormask = 0;
+		if (m_cap & PPCCAP_ALTIVEC)
+			msrandmask |= MSROEA_VEC;
 
 		// check registers to see the real source of our exception (EI exceptions only)
 		UML_MOV(block, I3, vector);                                             // mov     i3,vector
@@ -2505,7 +2503,7 @@ void ppc_device::generate_sequence_instruction(drcuml_block &block, compiler_sta
 		// Consecutive FP instructions cannot change MSR[FP] or Gekko's
 		// HID2. Recheck at each sequence entry, after any other opcode
 		// and whenever the debugger could have modified the registers.
-		if ((m_cap & PPCCAP_OEA) && is_floating_point_op(desc->opptr))
+		if ((m_cap & PPCCAP_OEA) && is_floating_point_op(desc->opptr, m_cap & PPCCAP_PAIRED_SINGLES))
 		{
 			if (compiler->checked == fp_check::NONE)
 			{
@@ -3259,6 +3257,14 @@ bool ppc_device::generate_opcode(drcuml_block &block, compiler_state *compiler, 
 {
 	uint32_t op = desc->opptr;
 	uint32_t opswitch = op >> 26;
+
+	// instruction set extensions generate their own code
+	if (m_extension && m_extension->generate(block, *compiler, *desc))
+	{
+		if (desc->reads_memory() || desc->writes_memory())
+			GENERATE_UPDATE_CYCLES_MEM(block, compiler, desc->pc + 4);                  // <update cycles>
+		return true;
+	}
 
 	switch (opswitch)
 	{
@@ -5105,6 +5111,11 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 			}
 			return true;
 
+		case 0x2f6: // DCBA
+			// the 7400 clears the block, like DCBZ
+			if (!(m_cap & PPCCAP_ALTIVEC))
+				return false;
+			[[fallthrough]];
 		case 0x3f6: // DCBZ
 			{
 				uml::code_label const skip = compiler->labelnum++;
@@ -5184,7 +5195,8 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 		case 0x153:  // MFSPR
 		{
 			uint32_t spr = compute_spr(G_SPR(op));
-			if (spr == SPR_LR || spr == SPR_CTR || (spr >= SPROEA_SPRG0 && spr <= SPROEA_SPRG3))
+			if (spr == SPR_LR || spr == SPR_CTR || (spr >= SPROEA_SPRG0 && spr <= SPROEA_SPRG3)
+					|| (spr == SPR_VRSAVE && (m_cap & PPCCAP_ALTIVEC)))
 				UML_MOV(block, R32(G_RD(op)), SPR32(spr));                         // mov     rd,spr
 			else if (spr == SPR_XER)
 			{
@@ -5248,6 +5260,7 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 				UML_CALLHc(block, COND_NZ, *m_swap_tgpr);                       // callh   swap_tgpr,nz
 			}
 			generate_update_mode(block);                                        // <update mode>
+			compiler->checkedvec = false;                                       // mtmsr can clear MSR[VEC]
 			compiler->checkints = true;                                         // mtmsr can enable MSR[EE] so recheck pending interrupts
 			if (m_cap & PPCCAP_OEA)
 			{
@@ -5270,7 +5283,8 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 		case 0x1d3:  // MTSPR
 		{
 			uint32_t spr = compute_spr(G_SPR(op));
-			if (spr == SPR_LR || spr == SPR_CTR || (spr >= SPROEA_SPRG0 && spr <= SPROEA_SPRG3))
+			if (spr == SPR_LR || spr == SPR_CTR || (spr >= SPROEA_SPRG0 && spr <= SPROEA_SPRG3)
+					|| (spr == SPR_VRSAVE && (m_cap & PPCCAP_ALTIVEC)))
 				UML_MOV(block, SPR32(spr), R32(G_RS(op)));                      // mov     spr,rs
 			else if (spr == SPR_XER)
 			{
@@ -5414,6 +5428,35 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 
 
 /*-------------------------------------------------
+    generate_7400_estimate - FRES and FRSQRTE as on
+    the 7400, including everything they do to FPSCR
+-------------------------------------------------*/
+
+void ppc_device::generate_7400_estimate(drcuml_block &block, uint32_t op)
+{
+	// a suppressed result leaves the old value in rd
+	auto const estimate = +[] (internal_ppc_state &state)
+	{
+		u64 result = std::bit_cast<u64>(state.fpscr_op[1]);
+		u64 const operand = std::bit_cast<u64>(state.fpscr_op[0]);
+		if (state.param0)
+			ppc7400_estimate::frsqrte(result, operand, state.fpscr);
+		else
+			ppc7400_estimate::fres(result, operand, state.fpscr);
+		state.fpscr_op[1] = std::bit_cast<double>(result);
+	};
+
+	UML_FDMOV(block, mem(&m_core->fpscr_op[0]), F64(G_RB(op)));                     // fdmov   [fpscr_op0],rb
+	UML_FDMOV(block, mem(&m_core->fpscr_op[1]), F64(G_RD(op)));                     // fdmov   [fpscr_op1],rd
+	UML_MOV(block, mem(&m_core->param0), ((op >> 26) == 0x3f) ? 1 : 0);             // mov     [param0],is_frsqrte
+	UML_CALLC(block, estimate, m_core);                                             // callc   estimate,core
+	UML_FDMOV(block, F64(G_RD(op)), mem(&m_core->fpscr_op[1]));                     // fdmov   rd,[fpscr_op1]
+	if (op & M_RC)
+		UML_ROLAND(block, CR32(1), FPSCR32, 4, 0x0f);                               // roland  cr(1),[fpscr],4,0x0f
+}
+
+
+/*-------------------------------------------------
     generate_instruction_3b - compile opcodes in
     the 0x3b group
 -------------------------------------------------*/
@@ -5438,6 +5481,11 @@ bool ppc_device::generate_instruction_3b(drcuml_block &block, compiler_state *co
 			if (m_flavor == PPC_MODEL_601)                                          // 601 has no fres
 			{
 				return false;
+			}
+			if (m_flavor == PPC_MODEL_7400)
+			{
+				generate_7400_estimate(block, op);
+				return true;
 			}
 			generate_fp_invalid_res(block, F64(G_RB(op)));
 			UML_FSFRFLT(block, F0, F64(G_RB(op)), SIZE_QWORD);                              // fsfrlt  f0,rb,qword
@@ -5477,6 +5525,11 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 				if (m_flavor == PPC_MODEL_601)                                          // 601 has no frsqrte
 				{
 					return false;
+				}
+				if (m_flavor == PPC_MODEL_7400)
+				{
+					generate_7400_estimate(block, op);
+					return true;
 				}
 				generate_fp_invalid_sqrt(block, F64(G_RB(op)), true);
 				UML_FDRSQRT(block, F64(G_RD(op)), F64(G_RB(op)));                           // fdrsqrt rd,rb

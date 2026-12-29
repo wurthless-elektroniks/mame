@@ -159,12 +159,25 @@ void ppc_device::opcode_desc::log_register_list(std::ostream &stream, const regm
 				}
 			};
 
+	for (int regnum = 0; regnum < 32; regnum++)
+	{
+		if (reglist[REG_BIT_VR0 + regnum])
+		{
+			if (count++)
+				stream << ',';
+			stream << 'v' << regnum;
+			if (regnostarlist && !(*regnostarlist)[REG_BIT_VR0 + regnum])
+				stream << '*';
+		}
+	}
+
 	log_bit(REG_BIT_XER_CA,     "xer_ca");
 	log_bit(REG_BIT_XER_OV,     "xer_ov");
 	log_bit(REG_BIT_XER_SO,     "xer_so");
 	log_bit(REG_BIT_XER_COUNT,  "xer_count");
 	log_bit(REG_BIT_CTR,        "ctr");
 	log_bit(REG_BIT_LR,         "lr");
+	log_bit(REG_BIT_VSCR,       "vscr");
 
 	for (int regnum = 0; regnum < 8; regnum++)
 	{
@@ -241,6 +254,10 @@ bool ppc_device::frontend::describe(opcode_desc &desc, const opcode_desc *prev, 
 	// all instructions are 4 bytes and default to a single cycle each
 	desc.length = 4;
 	desc.cycles = 1;
+
+	// instruction set extensions have their own descriptions
+	if (m_ppc.m_extension && m_ppc.m_extension->describe(desc))
+		return true;
 
 	// parse the instruction
 	const uint32_t opswitch = op >> 26;
@@ -1069,6 +1086,8 @@ bool ppc_device::frontend::describe_1f(uint32_t op, opcode_desc &desc, const opc
 			}
 			desc.set_gpr_used_or_zero(G_RA(op));
 			desc.set_gpr_used(G_RB(op));
+			if ((opswitch == 0x2f6) && (m_ppc.m_cap & PPCCAP_ALTIVEC)) // the 7400 clears the block
+				desc.set_writes_memory();
 			return true;
 
 		case 0x3d6: // ICBI

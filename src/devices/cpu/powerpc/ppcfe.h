@@ -25,7 +25,7 @@
 //  TYPE DEFINITIONS
 //**************************************************************************
 
-class ppc_device::opcode_desc : public opcode_desc_base<opcode_desc, 128>
+class ppc_device::opcode_desc : public opcode_desc_base<opcode_desc, 192>
 {
 public:
 	offs_t          physpc;                 // physical PC of this opcode
@@ -40,6 +40,11 @@ public:
 
 	void set_fpr_used(unsigned n)           { regin.set(REG_BIT_FR0 + n); }
 	void set_fpr_modified(unsigned n)       { regout.set(REG_BIT_FR0 + n); }
+
+	void set_vr_used(unsigned n)            { regin.set(REG_BIT_VR0 + n); }
+	void set_vr_modified(unsigned n)        { regout.set(REG_BIT_VR0 + n); }
+	void set_vscr_used()                    { regin.set(REG_BIT_VSCR); }
+	void set_vscr_modified()                { regout.set(REG_BIT_VSCR); }
 
 	void set_cr_used(unsigned n)            { set_cr_bit_used((n * 4) + 0); set_cr_bit_used((n * 4) + 1); set_cr_bit_used((n * 4) + 2); set_cr_bit_used((n * 4) + 3); }
 	void set_cr_bit_used(unsigned n)        { regin.set(64 + 31 - n); }
@@ -91,7 +96,7 @@ public:
 
 	void reset(offs_t curpc, bool in_delay_slot)
 	{
-		static_assert(REG_BIT_COUNT <= 128);
+		static_assert(REG_BIT_COUNT <= 192);
 
 		opcode_desc_base::reset(curpc, in_delay_slot);
 
@@ -118,7 +123,10 @@ protected:
 		REG_BIT_LR,
 		REG_BIT_FPSCR0,
 
-		REG_BIT_COUNT = REG_BIT_FPSCR0 + 8
+		REG_BIT_VR0         = 128,
+		REG_BIT_VSCR        = 160,
+
+		REG_BIT_COUNT
 	};
 
 	enum
@@ -140,7 +148,7 @@ protected:
 	}
 	static /*constexpr*/ uint8_t reg_cr(const regmask &r, unsigned n)
 	{
-		return uint8_t(((r << ((4 * n) + 32)) >> (128 - 4)).to_ulong());
+		return uint8_t(regmask_field<64, 32>(r) >> (28 - (4 * n))) & 0x0f;
 	}
 
 	static void log_register_list(std::ostream &stream, const regmask &reglist, const regmask *regnostarlist);

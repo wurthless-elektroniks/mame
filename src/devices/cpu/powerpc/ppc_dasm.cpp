@@ -18,6 +18,7 @@
 #include "emu.h"
 #include "ppc_dasm.h"
 
+#include "ppcaltivec_ops.h"
 #include "ppccom.h"
 
 
@@ -438,6 +439,21 @@ std::string powerpc_disassembler::SPR(int spr_field) const
 		}
 	}
 
+	if (m_implementation & I_ALTIVEC)
+	{
+		switch (spr)
+		{
+			case SPR_VRSAVE:     return "vrsave";
+			case SPR7XX_MMCR0:   return "mmcr0";
+			case SPR7XX_PMC1:    return "pmc1";
+			case SPR74XX_MSSCR0: return "msscr0";
+			case SPR7XX_L2CR:    return "l2cr";
+			case SPR7XX_THRM1:   return "thrm1";
+			case SPR7XX_THRM2:   return "thrm2";
+			case SPR7XX_THRM3:   return "thrm3";
+		}
+	}
+
 	/*
 	 * Append the SPR name to the destination string using strcat()
 	 */
@@ -838,6 +854,93 @@ bool powerpc_disassembler::Simplified(uint32_t op, uint32_t vpc, std::string &si
 	return true;
 }
 
+/*
+ * AltiVec():
+ *
+ * Handles the AltiVec instructions. Returns true if one was decoded.
+ */
+
+bool powerpc_disassembler::AltiVec(uint32_t op, std::string &mnem, std::string &oprs)
+{
+	using namespace ppc_altivec_ops;
+
+	opcode const *const info = find(op);
+	if (!info)
+		return false;
+
+	int const d = G_RD(op);
+	int const a = G_RA(op);
+	int const b = G_RB(op);
+	int const c = G_REGC(op);
+
+	mnem = info->name;
+	switch (info->format)
+	{
+	case COMPARE:
+		if (BIT(op, 10))
+			mnem += ".";
+		[[fallthrough]];
+	case VD_VA_VB:
+		oprs = util::string_format("v%d,v%d,v%d", d, a, b);
+		break;
+
+	case VD_VB:
+		oprs = util::string_format("v%d,v%d", d, b);
+		break;
+
+	case VD_VA_VB_VC:
+		oprs = util::string_format("v%d,v%d,v%d,v%d", d, a, b, c);
+		break;
+
+	case VD_VA_VC_VB:
+		oprs = util::string_format("v%d,v%d,v%d,v%d", d, a, c, b);
+		break;
+
+	case VD_VA_VB_SH:
+		oprs = util::string_format("v%d,v%d,v%d,%d", d, a, b, c & 15);
+		break;
+
+	case VD_VB_UIMM:
+		oprs = util::string_format("v%d,v%d,%d", d, b, a);
+		break;
+
+	case VD_SIMM:
+		oprs = util::string_format("v%d,%d", d, util::sext(a, 5));
+		break;
+
+	case VD:
+		oprs = util::string_format("v%d", d);
+		break;
+
+	case VB:
+		oprs = util::string_format("v%d", b);
+		break;
+
+	case VD_RA_RB:
+	case LOAD:
+	case STORE:
+		if (a)
+			oprs = util::string_format("v%d,r%d,r%d", d, a, b);
+		else
+			oprs = util::string_format("v%d,0,r%d", d, b);
+		break;
+
+	case STREAM:
+		if (BIT(op, 25))
+			mnem += "t";
+		oprs = util::string_format("r%d,r%d,%d", a, b, BIT(op, 21, 2));
+		break;
+
+	case STREAM_STOP:
+		if (BIT(op, 25))
+			mnem += "all";
+		else
+			oprs = util::string_format("%d", BIT(op, 21, 2));
+		break;
+	}
+	return true;
+}
+
 offs_t powerpc_disassembler::dasm_one(std::ostream &stream, uint32_t pc, uint32_t op)
 {
 	std::string signed16, mnem, oprs;
@@ -855,7 +958,7 @@ offs_t powerpc_disassembler::dasm_one(std::ostream &stream, uint32_t pc, uint32_
 	 * Try simplified forms first, then real instructions
 	 */
 
-	if( Simplified(op, pc, signed16, mnem, oprs, flags) ) {
+	if( ((m_implementation & I_ALTIVEC) && AltiVec(op, mnem, oprs)) || Simplified(op, pc, signed16, mnem, oprs, flags) ) {
 		util::stream_format(stream, "%s", mnem);
 		for( j = mnem.size(); j < 10; j++ ) {
 			util::stream_format(stream, " ");

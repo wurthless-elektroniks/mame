@@ -29,7 +29,9 @@ public:
 		I_POWER   = 1 << 0,
 		I_POWERPC = 1 << 1,
 		I_PS      = 1 << 2,
+		I_ALTIVEC = 1 << 3,
 		I_GEKKO   = I_POWERPC | I_PS,
+		I_74XX    = I_POWERPC | I_ALTIVEC,
 	};
 
 	powerpc_disassembler(implementation impl = I_POWERPC)
@@ -151,6 +153,7 @@ private:
 	static std::string DCR(int dcr_field);
 	static std::string DecodeSigned16(uint32_t op, int do_unsigned);
 	static uint32_t Mask(unsigned const mb, unsigned const me);
+	static bool AltiVec(uint32_t op, std::string &mnem, std::string &oprs);
 	bool Simplified(uint32_t op, uint32_t vpc, std::string &signed16, std::string &mnem, std::string &oprs, offs_t &flags);
 
 	implementation const m_implementation;

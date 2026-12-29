@@ -2430,6 +2430,9 @@ if CPUS["POWERPC"] then
 	files {
 		MAME_DIR .. "src/devices/cpu/powerpc/ppccom.cpp",
 		MAME_DIR .. "src/devices/cpu/powerpc/ppccom.h",
+		MAME_DIR .. "src/devices/cpu/powerpc/ppcaltivec.cpp",
+		MAME_DIR .. "src/devices/cpu/powerpc/ppcest.cpp",
+		MAME_DIR .. "src/devices/cpu/powerpc/ppcest.h",
 		MAME_DIR .. "src/devices/cpu/powerpc/ppcfe.cpp",
 		MAME_DIR .. "src/devices/cpu/powerpc/ppcfe.h",
 		MAME_DIR .. "src/devices/cpu/powerpc/ppcdrc.cpp",
@@ -2440,6 +2443,7 @@ end
 if opt_tool(CPUS, "POWERPC") then
 	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/powerpc/ppc_dasm.cpp")
 	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/powerpc/ppc_dasm.h")
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/powerpc/ppcaltivec_ops.h")
 end
 
 --------------------------------------------------

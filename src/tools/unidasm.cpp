@@ -623,6 +623,7 @@ static const dasm_table_entry dasm_table[] =
 	{ "pmx1core",        le,  0, []() -> util::disasm_interface * { return new pmx1core_disassembler; } },
 	{ "power",           be,  0, []() -> util::disasm_interface * { return new power_disassembler; } },
 	{ "powerpc",         be,  0, []() -> util::disasm_interface * { return new powerpc_disassembler; } },
+	{ "powerpc_74xx",    be,  0, []() -> util::disasm_interface * { return new powerpc_disassembler(powerpc_disassembler::I_74XX); } },
 	{ "pps4",            le,  0, []() -> util::disasm_interface * { return new pps4_disassembler; } },
 	{ "prime16s",        be, -1, []() -> util::disasm_interface * { return new prime16s_disassembler; } },
 	{ "prime32r",        be, -1, []() -> util::disasm_interface * { return new prime32r_disassembler; } },

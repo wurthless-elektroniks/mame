@@ -173,7 +173,13 @@ enum
 	PPC_GQR0, PPC_GQR1, PPC_GQR2, PPC_GQR3,
 	PPC_GQR4, PPC_GQR5, PPC_GQR6, PPC_GQR7,
 	PPC_PS1_0,
-	PPC_PS1_31 = PPC_PS1_0 + 31
+	PPC_PS1_31 = PPC_PS1_0 + 31,
+
+	// AltiVec
+	PPC_V0,
+	PPC_V31 = PPC_V0 + 31,
+	PPC_VSCR,
+	PPC_VRSAVE
 };
 
 // compiler-specific options
@@ -346,10 +352,12 @@ protected:
 		EXCEPTION_SYSCALL       = 12,
 		EXCEPTION_TRACE         = 13,
 		EXCEPTION_FPASSIST      = 14,
+		EXCEPTION_NOVEC         = 15,       // PPCCAP_ALTIVEC, vector 0xf20
 		EXCEPTION_ITLBMISS      = 16,       // PPCCAP_603_MMU
 		EXCEPTION_DTLBMISSL     = 17,       // PPCCAP_603_MMU
 		EXCEPTION_DTLBMISSS     = 18,       // PPCCAP_603_MMU
 		EXCEPTION_SMI           = 20,       // 603 family
+		EXCEPTION_VECASSIST     = 22,       // PPCCAP_ALTIVEC
 		EXCEPTION_COUNT
 	};
 
@@ -361,12 +369,27 @@ protected:
 	uint32_t c_serial_clock;
 	uint32_t c_rtc_clock;
 
+	// An AltiVec register: two halves in host byte order, with elements 0-7 in the
+	// first.  On a little-endian host, the elements in each half are reversed.
+	union vector_register
+	{
+		uint64_t d[2];
+		uint32_t w[4];
+		uint16_t h[8];
+		uint8_t  b[16];
+		int32_t  sw[4];
+		int16_t  sh[8];
+		int8_t   sb[16];
+	};
+
 	struct internal_ppc_state
 	{
 		uint32_t pc;
 		uint32_t r[32];
 		double f[32];
 		double ps1[32];                      // Gekko paired singles use f as PS0, this is PS1
+		vector_register vr[32];              // AltiVec registers
+		uint32_t vscr;                       // AltiVec status and control register
 		uint32_t cr[8];
 		uint32_t fpscr;
 		uint32_t msr;
@@ -802,8 +825,28 @@ protected:
 		uint8_t             checksoftints;              // need to check software interrupts before next instruction
 		bool                checkbuserror;              // take a machine check if the current instruction's access bus-errored
 		fp_check            checked;                    // enables checked in this run of FP instructions
+		bool                checkedvec;                 // MSR[VEC] is known to be set
 		uml::code_label     labelnum;                   // index for local labels
 	};
+
+	// An instruction set extension that is implemented outside of the front-end and
+	// the recompiler.  Both ask it first, so it can also replace instructions.
+	class extension
+	{
+	public:
+		virtual ~extension() = default;
+
+		// Front-end: fills in the registers, memory accesses and cycles for the
+		// instruction in desc.opptr.  Returns false if it isn't one of its own.
+		virtual bool describe(opcode_desc &desc) const = 0;
+
+		// Recompiler: generates code for the instruction.  Returns false if it isn't
+		// one of its own.  Cycles after a load or store are handled by the caller.
+		virtual bool generate(drcuml_block &block, compiler_state &compiler, const opcode_desc &desc) = 0;
+	};
+	class altivec;
+	std::unique_ptr<extension> make_altivec_extension();
+	std::unique_ptr<extension> m_extension;             // extension for this model, if any
 
 	uint32_t get_cr();
 	void set_cr(uint32_t value);
@@ -870,6 +913,7 @@ protected:
 	bool generate_instruction_04(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	bool generate_instruction_13(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	bool generate_instruction_1f(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
+	void generate_7400_estimate(drcuml_block &block, uint32_t op);
 	bool generate_instruction_3b(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	bool generate_instruction_3f(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	void log_add_disasm_comment(drcuml_block &block, uint32_t pc, uint32_t op);
@@ -958,6 +1002,12 @@ public:
 	auto wpar_callback() { return m_wpar_cb.bind(); }
 };
 
+class ppc7400_device : public ppc_device
+{
+public:
+	ppc7400_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+};
+
 class ppc4xx_device : public ppc_device
 {
 public:
@@ -1014,5 +1064,6 @@ DECLARE_DEVICE_TYPE(PPC405GP,  ppc405gp_device)
 DECLARE_DEVICE_TYPE(PPC740,    ppc740_device)
 DECLARE_DEVICE_TYPE(PPC750,    ppc750_device)
 DECLARE_DEVICE_TYPE(PPCGEKKO,  ppcgekko_device)
+DECLARE_DEVICE_TYPE(PPC7400,   ppc7400_device)
 
 #endif  // MAME_CPU_POWERPC_PPC_H
