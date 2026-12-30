@@ -328,11 +328,14 @@ void yosemite_state::pwrmacg3bw(machine_config &config)
 
 	// Paddington's first ATA bus has the optical drive; the hard disks are on the CMD646
 	m_paddington->ata(0).slot(0).set_default_option("cdrom");
-	m_paddington->ata(0).slot(0).set_option_machine_config("cdrom", [](device_t *device)
+	for (char const *const option : { "cdrom", "dvdrom" })
 	{
-		device->subdevice<cdda_device>("cdda")->add_route(0, ":speaker", 1.0, 0);
-		device->subdevice<cdda_device>("cdda")->add_route(1, ":speaker", 1.0, 1);
-	});
+		m_paddington->ata(0).slot(0).set_option_machine_config(option, [](device_t *device)
+		{
+			device->subdevice<cdda_device>("cdda")->add_route(0, ":speaker", 1.0, 0);
+			device->subdevice<cdda_device>("cdda")->add_route(1, ":speaker", 1.0, 1);
+		});
+	}
 
 	OPTI_82C861(config, "pci:0d.0:06.0", 0).set_irq_map(28);
 
@@ -422,6 +425,8 @@ void yosemite_state::pwrmacg4pci(machine_config &config)
 	pwrmacg3bw(config);
 	PPC7400(config.replace(), m_maincpu, 400'000'000);
 	configure_cpu(400'000'000);
+
+	m_paddington->ata(0).slot(0).set_default_option("dvdrom");
 }
 
 void yosemite_state::pwrmacg4pci350(machine_config &config)

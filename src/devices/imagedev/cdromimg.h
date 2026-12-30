@@ -72,6 +72,7 @@ public:
 	bool is_cd() const;
 	bool is_gd() const;
 	bool is_dvd() const;
+	bool supports_dvd() const { return m_dvd_compat; }
 
 protected:
 	cdrom_image_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, bool dvd_compat = false, bool gd_compat = false);

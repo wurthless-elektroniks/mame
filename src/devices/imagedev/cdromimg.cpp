@@ -158,6 +158,14 @@ std::pair<std::error_condition, std::string> cdrom_image_device::call_load()
 		try
 		{
 			m_cdrom_handle.reset(new cdrom_file(filename()));
+
+			// a raw image with more sectors than MM:SS:FF can address has to be a DVD
+			cdrom_file::toc const &toc = m_cdrom_handle->get_toc();
+			if (m_dvd_compat && (toc.numtrks == 1) && (toc.tracks[0].datasize == 2048) && (toc.tracks[0].frames > ((100 * 60 * 75) - 150)))
+			{
+				m_cdrom_handle.reset();
+				m_dvdrom_handle.reset(new dvdrom_file(filename()));
+			}
 		}
 		catch (...)
 		{
@@ -194,6 +202,8 @@ int cdrom_image_device::get_last_track() const
 {
 	if (m_cdrom_handle)
 		return m_cdrom_handle->get_last_track();
+	if (m_dvdrom_handle)
+		return 1; // drives report a DVD as a single data track
 	return 0;
 }
 
@@ -201,6 +211,8 @@ int cdrom_image_device::get_last_session() const
 {
 	if (m_cdrom_handle)
 		return m_cdrom_handle->get_last_session();
+	if (m_dvdrom_handle)
+		return 1;
 	return 0;
 }
 
@@ -222,6 +234,8 @@ uint32_t cdrom_image_device::get_track_start(uint32_t track) const
 {
 	if (m_cdrom_handle)
 		return m_cdrom_handle->get_track_start(track);
+	if (m_dvdrom_handle && (track == 0xaa))
+		return m_dvdrom_handle->get_sector_count();
 	return 0;
 }
 
@@ -245,6 +259,8 @@ int cdrom_image_device::get_adr_control(int track) const
 {
 	if (m_cdrom_handle)
 		return m_cdrom_handle->get_adr_control(track);
+	if (m_dvdrom_handle)
+		return 0x14; // data track
 	return 0;
 }
 

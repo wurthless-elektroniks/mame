@@ -29,13 +29,13 @@ public:
 
 private:
 	/** @brief  The chd, when there's one */
-	chd_file *           chd;                /* CHD file */
+	chd_file *           chd = nullptr;      /* CHD file */
 
 	/** @brief  The raw file, when there isn't */
-	util::random_read_write *   fhandle;    // file if not a CHD
+	util::random_read::ptr      fhandle;    // file if not a CHD
 
 	/** @brief  Size of the dvd image in sectors */
-	uint32_t sector_count;
+	uint32_t sector_count = 0;
 };
 
 #endif // MAME_LIB_UTIL_DVDROM_H

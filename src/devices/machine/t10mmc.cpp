@@ -5,6 +5,9 @@
 
 #include "multibyte.h"
 
+#include <algorithm>
+#include <array>
+
 static int32_t to_msf_raw(int32_t frame)
 {
 	const int m = (frame / (75 * 60)) % 100;
@@ -187,6 +190,15 @@ void t10mmc::ExecCommand()
 		break;
 
 	case T10MMC_CMD_READ_DISC_STRUCTURE:
+		if (!m_image->is_dvd())
+		{
+			// cannot read medium - incompatible format
+			set_sense(SCSI_SENSE_KEY_ILLEGAL_REQUEST, SCSI_SENSE_ASC_ASCQ_CANNOT_READ_INCOMPATIBLE_MEDIUM);
+			m_phase = SCSI_PHASE_STATUS;
+			m_status_code = SCSI_STATUS_CODE_CHECK_CONDITION;
+			m_transfer_length = 0;
+			break;
+		}
 		m_phase = SCSI_PHASE_DATAIN;
 		m_status_code = SCSI_STATUS_CODE_GOOD;
 		m_transfer_length = get_u16be(&command[8]);
@@ -1502,9 +1514,9 @@ void t10mmc::ReadData( uint8_t *data, int dataLength )
 		{
 			memset(data, 0, SCSILengthFromUINT16( &command[ 7 ] ));
 
-			const int dbd = BIT(command[1], 3);
 			const uint8_t page = command[2] & 0x3f;
-			int ptr = dbd ? 0 : (command[0] == T10SPC_CMD_MODE_SENSE_6) ? 4 : 8;
+			// DBD only leaves out the block descriptors, which this never returns, and not the header
+			int ptr = (command[0] == T10SPC_CMD_MODE_SENSE_6) ? 4 : 8;
 
 			if ((page == 0xe) || (page == 0x3f))
 			{
@@ -1547,7 +1559,7 @@ void t10mmc::ReadData( uint8_t *data, int dataLength )
 				// Page capabilities
 				data[ptr++] = 0x2a;
 				data[ptr++] = 0x14; // page length
-				data[ptr++] = 0x00;
+				data[ptr++] = m_image->supports_dvd() ? 0x08 : 0x00; // DVD-ROM read
 				data[ptr++] = 0x00; // CD-R only
 				data[ptr++] =
 					(1 << 4) | // Mode 2 Form 1
@@ -1572,28 +1584,25 @@ void t10mmc::ReadData( uint8_t *data, int dataLength )
 				data[ptr++] = 0;
 			}
 
-			if (!dbd)
-			{
-				int const medium_type =
-					m_image->is_dvd() ? 0x41 :
-					(m_image->get_last_track() >= 1 && m_image->get_track_type(0) == cdrom_file::CD_TRACK_AUDIO) ? 0x02 :
-					m_image->get_last_track() > 1 ? 0x03 : 0x01;
+			int const medium_type =
+				m_image->is_dvd() ? 0x41 :
+				(m_image->get_last_track() >= 1 && m_image->get_track_type(0) == cdrom_file::CD_TRACK_AUDIO) ? 0x02 :
+				m_image->get_last_track() > 1 ? 0x03 : 0x01;
 
-				if (command[0] == T10SPC_CMD_MODE_SENSE_6)
-				{
-					data[0] = ptr - 1; // Mode Data Length
-					data[1] = medium_type;
-					data[2] = 0x00; // Device-Specific Parameter
-					data[3] = 0x00; // Block Descriptor Length
-				}
-				else
-				{
-					put_u16be(&data[0], ptr - 2); // Mode Data Length
-					data[2] = medium_type;
-					data[3] = 0x00; // Device-Specific Parameter
-					put_u16be(&data[4], 0); // Reserved
-					put_u16be(&data[6], 0); // Block Descriptor Length
-				}
+			if (command[0] == T10SPC_CMD_MODE_SENSE_6)
+			{
+				data[0] = ptr - 1; // Mode Data Length
+				data[1] = medium_type;
+				data[2] = 0x00; // Device-Specific Parameter
+				data[3] = 0x00; // Block Descriptor Length
+			}
+			else
+			{
+				put_u16be(&data[0], ptr - 2); // Mode Data Length
+				data[2] = medium_type;
+				data[3] = 0x00; // Device-Specific Parameter
+				put_u16be(&data[4], 0); // Reserved
+				put_u16be(&data[6], 0); // Block Descriptor Length
 			}
 		}
 		break;
@@ -1608,6 +1617,17 @@ void t10mmc::ReadData( uint8_t *data, int dataLength )
 			data[1] = 0xe;
 			for (int i = 4; i != 0xe; i++)
 				data[i] = 0;
+		}
+		else if ((command[1] & 0x0f) == 0 && command[7] == 0x00) // DVD physical format information
+		{
+			std::array<uint8_t, 4 + 2048> info{};
+			put_u16be(&info[0], info.size() - 2);
+			info[4] = 0x01; // DVD-ROM, version 1
+			info[5] = 0x02; // 120 mm, 10.08 Mbps
+			info[6] = 0x01; // one embossed layer
+			put_u32be(&info[8], 0x030000); // first sector of the data area
+			put_u32be(&info[12], 0x030000 + m_image->get_track_start(0xaa) - 1); // last sector
+			std::copy_n(info.begin(), std::min<size_t>(dataLength, info.size()), data);
 		}
 		break;
 

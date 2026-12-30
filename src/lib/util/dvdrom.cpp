@@ -16,20 +16,32 @@
 
 #include <cassert>
 #include <cstdlib>
+#include <tuple>
 
 
 
 /**
  * @fn  constructor
  *
- * @brief   Open a dvdrom for a file.
+ * @brief   Open a raw image of 2048-byte sectors.
  *
  * @param   inputfile   The inputfile.
  */
 
 dvdrom_file::dvdrom_file(std::string_view inputfile)
 {
-	fhandle = nullptr;
+	osd_file::ptr file;
+	std::uint64_t length;
+	if (osd_file::open(std::string(inputfile), OPEN_FLAG_READ, file, length))
+		throw nullptr;
+	if (!length || (length % 2048))
+		throw nullptr;
+
+	fhandle = util::osd_file_read(std::move(file));
+	if (!fhandle)
+		throw nullptr;
+
+	sector_count = length / 2048;
 }
 
 /*-------------------------------------------------
@@ -101,5 +113,14 @@ std::error_condition dvdrom_file::read_data(uint32_t lbasector, void *buffer)
 	if (lbasector >= sector_count)
 		return std::error_condition(chd_file::error::HUNK_OUT_OF_RANGE);
 
-	return chd->read_hunk(lbasector, buffer);
+	if (chd)
+		return chd->read_hunk(lbasector, buffer);
+
+	std::error_condition err = fhandle->seek(uint64_t(lbasector) * 2048, SEEK_SET);
+	if (!err)
+	{
+		size_t actual;
+		std::tie(err, actual) = util::read(*fhandle, buffer, 2048);
+	}
+	return err;
 }
