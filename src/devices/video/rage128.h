@@ -302,6 +302,7 @@ private:
 	u32 m_packet_remaining;
 	bool m_cce_24bpp;           // SET_MODE_24BPP: X in packet scissors counts 3-byte pixels
 	bool m_cce_running;         // in cce_run(), always false between accesses
+	bool m_cce_fetched;         // the dword cce_write() has came from memory, always false between accesses
 	bool m_stalled;             // a WAIT_UNTIL holds up the command stream
 	bool m_engine_behind;       // the engine's work does, until m_engine_timer
 	attotime m_engine_free;     // when the engine is done with all it has

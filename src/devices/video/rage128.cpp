@@ -219,7 +219,11 @@ namespace {
 // How long the engine takes, in its own clocks, measured on a Rage 128 GL with a 90 MHz engine
 // and 100 MHz memory (pcipoke, rage128_3d_time.py and rage128_2d_time.py).  Everything is drawn as soon as its command
 // arrives; the time it would have taken goes to engine_settle(), which holds up the commands
-// behind it.  The 3D is in the renderer's prim_clocks().  Not counted: bus transfers.
+// behind it.  The 3D is in the renderer's prim_clocks().
+//
+// Of what the CCE fetches from memory only host data counts: the engine stands still until it's
+// there.  The rest arrives while the engine draws, and is there in time in games' pictures
+// (pcipoke, rage128_3d_dma_time.py).
 constexpr double ENGINE_CLOCK = 90'000'000.0;
 constexpr float CLOCKS_BYTE_FILL = 1.0f / 16;
 constexpr float CLOCKS_BYTE_FILL_TILED = 1.0f / 12;
@@ -234,10 +238,11 @@ constexpr float CLOCKS_PIXEL_SCALE = 0.5f;
 constexpr float CLOCKS_PIXEL_SCALE_FILTER = 0.6f;
 constexpr float CLOCKS_LINE[2] = { 16.0f, 12.0f };                      // level lines, and all others,
 constexpr float CLOCKS_LINE_PIXEL[2] = { 2.0f, 3.3f };                  // and each of their pixels
-constexpr float CLOCKS_VERTEX_DWORD = 6.0f;
+constexpr float CLOCKS_VERTEX_DWORD[2] = { 6.0f, 3.0f };                // the least a triangle takes: vertices sent by the CPU, and fetched ones
 constexpr float CLOCKS_STATE_REG = 4.0f;        // a write to the 3D state,
 constexpr float CLOCKS_TEX_CNTL = 66.0f;        // more for TEX_CNTL_C, flushing or not,
 constexpr float CLOCKS_PURGE = 65.0f;           // and for PC_GUI_CTLSTAT, flushing or purging
+constexpr float CLOCKS_DWORD_FETCH = 4.5f;      // host data over a 33 MHz PCI bus, 80 MB/s.  The PCI cards can't do 66 MHz
 
 // The commands behind are held once the engine is this far behind.  The card's FIFOs and pipeline
 // hold about as much of a game's drawing, and the timer goes off less often than for each triangle.
@@ -581,6 +586,7 @@ void ati_rage128_device::device_start()
 	std::fill(std::begin(m_i2c_fifo), std::end(m_i2c_fifo), 0);
 	m_irq_state = false;
 	m_cce_running = false;
+	m_cce_fetched = false;
 	gart_flush();
 	m_surf_on = false;
 	m_verts.reserve(256);
@@ -4437,7 +4443,9 @@ void ati_rage128_device::cce_run(u32 edges)
 				const u32 addr = ib.addr;
 				ib.addr += 4;
 				ib.left--;
+				m_cce_fetched = true;
 				cce_write(card_read32(addr, BM_PM4));
+				m_cce_fetched = false;
 			}
 			else
 			{
@@ -4470,7 +4478,9 @@ void ati_rage128_device::cce_run(u32 edges)
 			const u32 data = card_read32(m_regs[PM4_BUFFER_OFFSET / 4] + rptr * 4, BM_PM4);
 			m_regs[PM4_BUFFER_DL_RPTR / 4] = (rptr + 1) & (size - 1);
 			guard--;
+			m_cce_fetched = true;
 			cce_write(data);
+			m_cce_fetched = false;
 		}
 		else
 			break;
@@ -4640,6 +4650,7 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 	// a bitmap from the packet, through the host data path; the packet may be short of data
 	auto host_bitmap = [this, &idx, data, count] (s32 x, s32 y, u32 w, u32 h, u32 dwords) {
 		const u32 avail = std::min(dwords, count - idx);
+		const float before = m_engine_work;
 		m_dp_cntl = 3;
 		m_dst_x = x;
 		m_dst_y = y;
@@ -4652,6 +4663,9 @@ void ati_rage128_device::cce_packet3(u8 opcode, const u32 *data, u32 count)
 			for (u32 i = 0; i < avail; i++)
 				host_data_w(data[idx + i], i == avail - 1);
 		}
+		// drawing it and waiting for it go on at the same time.  AGP isn't measured
+		if (m_cce_fetched && !(m_chip_flags & CHIP_AGP))
+			m_engine_work = std::max(m_engine_work, before + float(avail) * CLOCKS_DWORD_FETCH);
 		idx += avail;
 	};
 
@@ -5170,10 +5184,14 @@ void ati_rage128_device::render_prim(u32 vc_format, u32 vc_cntl, const u32 *inli
 
 	const std::vector<vertex3d> &verts = m_verts;
 	const size_t n = verts.size();
-	if (prim >= 4)      // lines and points don't show it
-		m_engine_work += float(n) * float(vertex_dwords(vc_format)) * CLOCKS_VERTEX_DWORD;
-	auto draw = [this] (u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false, u8 first = 0) {
-		m_engine_work += m_renderer->prim_clocks(kind, v0, v1, v2);
+
+	// Vertices go in while the triangles before them are drawn, so they only show with small
+	// triangles, which take as long as their vertices do (pcipoke, rage128_3d_time.py
+	// r128_time_shape and rage128_3d_dma_time.py).  Lines and points don't show it.
+	const size_t triangles = ((prim == 4) || (prim == 7)) ? (n / 3) : ((prim > 4) && (n > 2)) ? (n - 2) : 0;
+	const float least = triangles ? (float(n) * float(vertex_dwords(vc_format)) * CLOCKS_VERTEX_DWORD[m_cce_fetched ? 1 : 0] / float(triangles)) : 0.0f;
+	auto draw = [this, least] (u8 kind, const vertex3d &v0, const vertex3d &v1, const vertex3d &v2, bool swapped = false, u8 first = 0) {
+		m_engine_work += std::max(m_renderer->prim_clocks(kind, v0, v1, v2), least);
 		m_renderer->queue_prim(kind, v0, v1, v2, swapped, first);
 	};
 	// The "first" vertex of flat shading is Direct3D's: the oldest in a strip, and the one after
