@@ -413,6 +413,10 @@ inline constexpr int TEXEL_BITS[16] = { 0, 8, 8, 16, 16, 8, 32, 8, 8, 8, 16, 16,
 // 4:2:2 datatypes, whose chroma is in the other half of an aligned dword
 inline bool texel_paired(int fmt) { return (fmt == 11) || (fmt == 12); }
 
+// datatypes that the filter blends as Y, U and V, before they're converted: Y8, 4:2:2 and AYUV
+// (pcipoke, rage128_3d_tex.py r128_tex_border)
+inline bool texel_yuv(int fmt) { return (fmt == 8) || (fmt == 14) || texel_paired(fmt); }
+
 // texture offsets: bits 25:0 address the card (bit 25 selects the AGP/GART half),
 // bits 31:30 select a tiled layout
 inline constexpr u32 TEX_OFFSET_MASK = 0x03ff'ffff;

@@ -98,6 +98,21 @@ inline u32 yuv_to_rgb(int y, int u, int v)
 	return (u32(std::clamp(r, 0, 255)) << 16) | (u32(std::clamp(g, 0, 255)) << 8) | u32(std::clamp(b, 0, 255));
 }
 
+// What the filter takes for a texel_yuv() texel: A, Y, U and V from the top byte down, as the
+// border colour register has them.  In raw texels it's A, V, Y and U.
+inline u32 yuv_parts(int fmt, u32 raw)
+{
+	if (fmt == 8)
+		return 0xff00'8080 | ((raw & 0xff) << 16);
+	return ((fmt == 14) ? (raw & 0xff00'0000) : 0xff00'0000) | ((raw & 0xffff) << 8) | ((raw >> 16) & 0xff);
+}
+
+// and what comes out of it, as ARGB8888
+inline u32 yuv_parts_to_argb(u32 c)
+{
+	return (c & 0xff00'0000) | yuv_to_rgb((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+}
+
 // ARGB8888 with 16 bits for each channel, for the filters below
 inline u64 spread(u32 c)
 {
@@ -1313,10 +1328,10 @@ bool renderer::scale_texel(const scale_job &j, u32 u, u32 v, color4 &c)
 {
 	const u32 opaque = j.rs.tex_amask;
 	const texel_key &key = j.rs.key;
-	const bool paired = !j.replicate && texel_paired(j.src_fmt);
+	const bool yuv = !j.replicate && texel_yuv(j.src_fmt);
 	const int x0 = std::min((u >> 16) & 0xfff, j.last_u), y0 = std::min((v >> 16) & 0x7ff, j.last_v);
 
-	auto fetch = [this, &j, &key, paired] (int x, int y, bool &drawn) -> u32 {
+	auto fetch = [this, &j, &key, yuv] (int x, int y, bool &drawn) -> u32 {
 		u32 stored, texel;
 		if (j.direct16)
 		{
@@ -1330,7 +1345,7 @@ bool renderer::scale_texel(const scale_job &j, u32 u, u32 v, color4 &c)
 		}
 		if (key.on())
 			drawn = !(key.mask && !(texel >> 24)) && ((key.fn < 2) ? !key.fn : (((stored & key.msk) == key.clr) != (key.fn == 3)));
-		return paired ? (0xff00'0000 | stored) : texel;
+		return yuv ? yuv_parts(j.src_fmt, stored) : texel;
 	};
 
 	u32 texel;
@@ -1362,8 +1377,8 @@ bool renderer::scale_texel(const scale_job &j, u32 u, u32 v, color4 &c)
 		if (j.border_row && (fy >= 8) && (y1 != y0))
 			t[0] = t[1] = j.rs.tex[0].border;
 		texel = filter_texels(t[0], t[1], t[2], t[3], fx, fy);
-		if (paired)     // 4:2:2 is blended as it is, each texel with its own pair's chroma, then converted
-			texel = decode_texel(14, 0, texel, nullptr);
+		if (yuv)        // blended as it is, with 4:2:2 each texel having its own pair's chroma, then converted
+			texel = yuv_parts_to_argb(texel);
 	}
 
 	c = unpack_argb(texel);
@@ -1905,8 +1920,8 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 	const bool direct = (TEXEL_BITS[unit.fmt] == 16) && !texel_paired(unit.fmt) && ((vbase + pitch16 * u32(h)) <= AGP_WINDOW_BASE);
 	const bool direct_tiled = tiled && tile_pitch_ok(pitch16);
 	const u32 swap = tile_swap(vbase, pitch16);
-	const bool paired = linear && texel_paired(unit.fmt);
-	auto texel = [this, &unit, palette, base, vbase, w, pitch16, tiled, direct, direct_tiled, swap, paired] (int x, int y) -> u32 {
+	const bool yuv = linear && texel_yuv(unit.fmt);
+	auto texel = [this, &unit, palette, base, vbase, w, pitch16, tiled, direct, direct_tiled, swap, yuv] (int x, int y) -> u32 {
 		if ((x | y) < 0)
 			return unit.border;
 		if (direct)
@@ -1928,7 +1943,7 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 		}
 		u32 stored;
 		const u32 color = read_texel(base, w, x, y, unit.fmt, unit.pal_fmt, tiled, palette, &stored);
-		return paired ? (0xff00'0000 | stored) : color;
+		return yuv ? yuv_parts(unit.fmt, stored) : color;
 	};
 
 	auto left_out = [this, &unit, key, base, w, tiled] (int x, int y, u32 c) {
@@ -1963,11 +1978,9 @@ u32 renderer::sample_level(const texunit &unit, const u32 *palette, int slot, fl
 			d = point;
 	}
 	const u32 blended = filter_texels(a, b, c, d, fu & 15, fv & 15);
-	if (!paired)
-		return blended;
-	// 4:2:2 is blended as it is, each texel with its own pair's chroma, then converted, as the
-	// 2D scaler does it
-	return (blended & 0xff00'0000) | yuv_to_rgb((blended >> 8) & 0xff, blended & 0xff, (blended >> 16) & 0xff);
+	// Y, U and V are blended as they are, with 4:2:2 each texel having its own pair's chroma, then
+	// converted.  So a border colour's U and V count too, even for Y8.
+	return yuv ? yuv_parts_to_argb(blended) : blended;
 }
 
 // The level of detail in sixteenths of a level, as a card works it out (pcipoke,
