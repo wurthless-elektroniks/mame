@@ -1104,7 +1104,6 @@ uint32_t aleck64_state::screen_update_e90(screen_device &screen, bitmap_rgb32 &b
 		uint16_t pal = (attr & 0x06) >> 1;
 		int16_t x = m_e90_vram[offs+1] >> 16;
 		int16_t y = m_e90_vram[offs+1] & 0xffff;
-		x>>=1;
 		// ghost piece, probably enabled thru one bit of these (as weird as it sounds)
 		if((y & 0xff00) == 0xbc00)
 			pal |= (0x40 >> 1);
@@ -1117,7 +1116,7 @@ uint32_t aleck64_state::screen_update_e90(screen_device &screen, bitmap_rgb32 &b
 		{
 			for(int xi=0;xi<8;xi++)
 			{
-				int res_x = x+xi + 4;
+				int res_x = x+xi*2; // its pixels are two of the screen's wide
 				int res_y = (y & 0xff)+yi + 7;
 
 				int pal_offs = (pal*0x10);
@@ -1131,8 +1130,11 @@ uint32_t aleck64_state::screen_update_e90(screen_device &screen, bitmap_rgb32 &b
 				g = pal5bit(g);
 				b = pal5bit(b);
 
-				if(cliprect.contains(res_x, res_y))
-					bitmap.pix(res_y, res_x) = r << 16 | g << 8 | b;
+				for(int wide=0;wide<2;wide++)
+				{
+					if(cliprect.contains(res_x+wide, res_y))
+						bitmap.pix(res_y, res_x+wide) = r << 16 | g << 8 | b;
+				}
 			}
 		}
 	}

@@ -35,6 +35,7 @@ TODO:
 #include <algorithm>
 #include <bit>
 #include <sstream>
+#include <vector>
 
 #define LOG_RDP_EXECUTION       0
 #define DRAW_FRAME_COUNTER      0
@@ -195,58 +196,10 @@ void n64_periphs::field_update()
 
 void n64_periphs::video_update(bitmap_rgb32 &bitmap)
 {
-	switch (vi_control & 0x3)
-	{
-		case PIXEL_SIZE_16BIT:
-			video_update16(bitmap);
-			break;
-
-		case PIXEL_SIZE_32BIT:
-			video_update32(bitmap);
-			break;
-
-		default:
-			//fatalerror("Unsupported framebuffer depth: m_fb_size=%d\n", m_misc_state.m_fb_size);
-			break;
-	}
-}
-
-void n64_periphs::video_update16(bitmap_rgb32 &bitmap)
-{
-	//int32_t fsaa = (((n64->vi_control >> 8) & 3) < 2);
-	//int32_t divot = (n64->vi_control >> 4) & 1;
-
-	//uint32_t prev_cvg = 0;
-	//uint32_t next_cvg = 0;
-	//int32_t dither_filter = (n64->vi_control >> 16) & 1;
-	//int32_t vibuffering = ((n64->vi_control & 2) && fsaa && divot);
-
-	uint16_t* frame_buffer = (uint16_t*)&m_rdram[(vi_origin & 0xffffff) >> 2];
-	//uint32_t hb = ((n64->vi_origin & 0xffffff) >> 2) >> 1;
-	//uint8_t* hidden_buffer = &m_hidden_bits[hb];
-
-	int32_t hend = vi_hstart & 0x3ff;
-	int32_t hstart = (vi_hstart >> 16) & 0x3ff;
-	int32_t hdiff = hend - hstart;
-	float hcoeff = ((float)(vi_xscale & 0xfff) / (1 << 10));
-	uint32_t hres = ((float)hdiff * hcoeff);
-
-	int32_t vend = (vi_vstart & 0x3ff) >> 1;
-	int32_t vstart = ((vi_vstart >> 16) & 0x3ff) >> 1;
-	int32_t vdiff = vend - vstart;
-	float vcoeff = ((float)(vi_yscale & 0xfff) / (1 << 10));
-	uint32_t vres = ((float)vdiff * vcoeff);
-
-	fflush(stdout);
-
-	if (vdiff <= 0 || hdiff <= 0)
+	const uint32_t type = vi_control & 3;
+	if ((type != PIXEL_SIZE_16BIT) && (type != PIXEL_SIZE_32BIT))
 	{
 		return;
-	}
-
-	if (vres > bitmap.height()) // makes Perfect Dark boot w/o crashing
-	{
-		vres = bitmap.height();
 	}
 
 #if DRAW_FRAME_COUNTER
@@ -263,11 +216,10 @@ void n64_periphs::video_update16(bitmap_rgb32 &bitmap)
 		{ 0x00, 0x3c, 0x66, 0x66, 0x3c, 0x66, 0x66, 0x3c, 0x00 },
 		{ 0x00, 0x3c, 0x66, 0x66, 0x3e, 0x06, 0x66, 0x3c, 0x00 }
 	};
-#endif
 
-	if (frame_buffer)
+	if (type == PIXEL_SIZE_16BIT)
 	{
-#if DRAW_FRAME_COUNTER
+		uint16_t* frame_buffer = (uint16_t*)&m_rdram[(vi_origin & 0xffffff) >> 2];
 		uint32_t digits[4] = { (frame_num / 1000) % 10, (frame_num / 100) % 10, (frame_num / 10) % 10, frame_num % 10 };
 
 		for (int32_t d = 0; d < 4; d++)
@@ -282,209 +234,120 @@ void n64_periphs::video_update16(bitmap_rgb32 &bitmap)
 			}
 		}
 		frame_num++;
+	}
 #endif
 
-		const uint32_t aa_control = (vi_control >> 8) & 3;
-		float v0 = 0.0f;
-		if ((aa_control < 3) && BIT(m_video_config->read(), 0)) // Resample pixels
-		{
-			for (int32_t j = 0; j < vdiff; j++, v0 += vcoeff)
-			{
-				uint32_t *const d = &bitmap.pix(j);
-
-				float u0 = (float)0.0f;
-
-				int iv0 = (int)v0;
-				int pix_v0_line = iv0 * vi_width;
-
-				int iv1 = (iv0 >= (vres - 1) ? iv0 : (iv0 + 1));
-				int pix_v1_line = iv1 * vi_width;
-
-				for (int32_t i = 0; i < hdiff; i++)
-				{
-					int iu0 = (int)u0;
-					int iu1 = (iu0 >= (hres - 1) ? iu0 : (iu0 + 1));
-					uint16_t pix00 = frame_buffer[(pix_v0_line + iu0) ^ WORD_ADDR_XOR];
-					uint16_t pix10 = frame_buffer[(pix_v0_line + iu1) ^ WORD_ADDR_XOR];
-					uint16_t pix01 = frame_buffer[(pix_v1_line + iu0) ^ WORD_ADDR_XOR];
-					uint16_t pix11 = frame_buffer[(pix_v1_line + iu1) ^ WORD_ADDR_XOR];
-
-					const uint8_t r00 = ((pix00 >> 8) & 0xf8) | (pix00 >> 13);
-					const uint8_t g00 = ((pix00 >> 3) & 0xf8) | ((pix00 >>  8) & 0x07);
-					const uint8_t b00 = ((pix00 << 2) & 0xf8) | ((pix00 >>  3) & 0x07);
-
-					const uint8_t r10 = ((pix10 >> 8) & 0xf8) | (pix10 >> 13);
-					const uint8_t g10 = ((pix10 >> 3) & 0xf8) | ((pix10 >>  8) & 0x07);
-					const uint8_t b10 = ((pix10 << 2) & 0xf8) | ((pix10 >>  3) & 0x07);
-
-					const uint8_t r01 = ((pix01 >> 8) & 0xf8) | (pix01 >> 13);
-					const uint8_t g01 = ((pix01 >> 3) & 0xf8) | ((pix01 >>  8) & 0x07);
-					const uint8_t b01 = ((pix01 << 2) & 0xf8) | ((pix01 >>  3) & 0x07);
-
-					const uint8_t r11 = ((pix11 >> 8) & 0xf8) | (pix11 >> 13);
-					const uint8_t g11 = ((pix11 >> 3) & 0xf8) | ((pix11 >>  8) & 0x07);
-					const uint8_t b11 = ((pix11 << 2) & 0xf8) | ((pix11 >>  3) & 0x07);
-
-					const float ut = u0 - (int)u0;
-					const float vt = v0 - (int)v0;
-
-					float ur0 = (1.0f - ut) * r00 + ut * r10;
-					float ug0 = (1.0f - ut) * g00 + ut * g10;
-					float ub0 = (1.0f - ut) * b00 + ut * b10;
-
-					float ur1 = (1.0f - ut) * r01 + ut * r11;
-					float ug1 = (1.0f - ut) * g01 + ut * g11;
-					float ub1 = (1.0f - ut) * b01 + ut * b11;
-
-					float r = (1.0f - vt) * ur0 + vt * ur1;
-					float g = (1.0f - vt) * ug0 + vt * ug1;
-					float b = (1.0f - vt) * ub0 + vt * ub1;
-
-					uint8_t r8 = std::clamp((uint8_t)r, (uint8_t)0, (uint8_t)255);
-					uint8_t g8 = std::clamp((uint8_t)g, (uint8_t)0, (uint8_t)255);
-					uint8_t b8 = std::clamp((uint8_t)b, (uint8_t)0, (uint8_t)255);
-
-					d[iu0] = (r8 << 16) | (g8 << 8) | b8;
-
-					u0 += hcoeff;
-				}
-			}
-		}
-		else // Replicate pixels
-		{
-			for (int32_t j = 0; j < vdiff; j++, v0 += vcoeff)
-			{
-				uint32_t *const d = &bitmap.pix(j);
-
-				int iv0 = (int)v0;
-				int pix_v0_line = iv0 * vi_width;
-
-				for (int32_t i = 0; i < hdiff; i++)
-				{
-					int u0 = (int)(i * hcoeff);
-					uint16_t pix = frame_buffer[(pix_v0_line + u0) ^ WORD_ADDR_XOR];
-
-					const uint8_t r = ((pix >> 8) & 0xf8) | (pix >> 13);
-					const uint8_t g = ((pix >> 3) & 0xf8) | ((pix >>  8) & 0x07);
-					const uint8_t b = ((pix << 2) & 0xf8) | ((pix >>  3) & 0x07);
-					d[u0] = (r << 16) | (g << 8) | b;
-				}
-			}
-		}
-	}
-}
-
-void n64_periphs::video_update32(bitmap_rgb32 &bitmap)
-{
-	//int32_t gamma = (vi_control >> 3) & 1;
-	//int32_t gamma_dither = (vi_control >> 2) & 1;
-	//int32_t vibuffering = ((n64->vi_control & 2) && fsaa && divot);
-
-	uint32_t* frame_buffer32 = (uint32_t*)&m_rdram[(vi_origin & 0xffffff) >> 2];
-
-	int32_t hend = vi_hstart & 0x3ff;
-	int32_t hstart = (vi_hstart >> 16) & 0x3ff;
-	int32_t hdiff = hend - hstart;
-	const float hcoeff = ((float)(vi_xscale & 0xfff) / (1 << 10));
-	uint32_t hres = ((float)hdiff * hcoeff);
-
-	int32_t vend = (vi_vstart & 0x3ff) >> 1;
-	int32_t vstart = ((vi_vstart >> 16) & 0x3ff) >> 1;
-	int32_t vdiff = vend - vstart;
-	const float vcoeff = ((float)(vi_yscale & 0xfff) / (1 << 10));
-	const uint32_t vres = ((float)vdiff * vcoeff);
-
-	if (vdiff <= 0 || hdiff <= 0)
+	// What can be seen, in pixels and lines of the screen
+	const int32_t hwindow = BIT(vi_hstart, 0, 10) - int32_t(BIT(vi_hstart, 16, 10));
+	const int32_t hdiff = std::min<int32_t>(hwindow - VI_BLANK_LEFT - VI_BLANK_RIGHT, bitmap.width());
+	const int32_t vdiff = std::min<int32_t>((BIT(vi_vstart, 0, 10) >> 1) - int32_t(BIT(vi_vstart, 16, 10) >> 1), bitmap.height());
+	if ((hdiff <= 0) || (vdiff <= 0))
 	{
 		return;
 	}
 
-	//printf("hd,vd: %d,%d hc,vc: %f,%f hs,he: %d,%d vs,ve: %d,%d hr,vr: %d, %d viw: %d\n", hdiff, vdiff, hcoeff, vcoeff, hstart, hend, vstart, vend, hres, vres, vi_width);
+	// Where that is in the picture, 2.10 fixed-point
+	const uint32_t xscale = BIT(vi_xscale, 0, 12), xoffset = BIT(vi_xscale, 16, 12) + (VI_BLANK_LEFT * xscale);
+	const uint32_t yscale = BIT(vi_yscale, 0, 12), yoffset = BIT(vi_yscale, 16, 12);
+	const bool resample = (BIT(vi_control, 8, 2) != 3) && BIT(m_video_config->read(), 0);
 
-	if (frame_buffer32)
+	// Two lines of the picture, with one pixel more than the last column starts at
+	const uint32_t width = ((xoffset + ((hdiff - 1) * xscale)) >> 10) + 2;
+	std::vector<rgb_t> upper(width), lower(width);
+	int32_t upper_line = -1, lower_line = -1;
+
+	auto const mix = [] (rgb_t a, rgb_t b, uint32_t fraction)
 	{
-		const uint32_t aa_control = (vi_control >> 8) & 3;
-		float v0 = 0.0f;
-		if ((aa_control < 3) && BIT(m_video_config->read(), 0)) // Resample pixels
+		auto const channel = [fraction] (uint32_t from, uint32_t to) { return uint8_t(((from * (0x400 - fraction)) + (to * fraction) + 0x200) >> 10); };
+		return rgb_t(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()));
+	};
+
+	for (int32_t y = 0; y < vdiff; y++)
+	{
+		const uint32_t v = yoffset + (y * yscale);
+		const int32_t line = v >> 10;
+		const uint32_t v_fraction = resample ? (v & 0x3ff) : 0;
+		if (line != upper_line)
 		{
-			for (int32_t j = 0; j < vres; j++, v0 += 1.0f)
+			if (line == lower_line)
 			{
-				uint32_t *const d = &bitmap.pix(j);
+				upper.swap(lower);
+				lower_line = -1;
+			}
+			else
+			{
+				video_line(&upper[0], line, width);
+			}
+			upper_line = line;
+		}
+		if (v_fraction && (lower_line != (line + 1)))
+		{
+			lower_line = line + 1;
+			video_line(&lower[0], lower_line, width);
+		}
 
-				float u0 = 0.0f;
+		uint32_t *const d = &bitmap.pix(y);
+		uint32_t u = xoffset;
+		for (int32_t x = 0; x < hdiff; x++, u += xscale)
+		{
+			const uint32_t column = u >> 10;
+			const uint32_t u_fraction = resample ? (u & 0x3ff) : 0;
+			rgb_t left = upper[column], right = upper[column + 1];
+			if (v_fraction)
+			{
+				left = mix(left, lower[column], v_fraction);
+				right = mix(right, lower[column + 1], v_fraction);
+			}
+			d[x] = u_fraction ? mix(left, right, u_fraction) : left;
+		}
+	}
+}
 
-				int iv0 = (int)v0;
-				int pix_v0_line = iv0 * vi_width;
+// Reads a line of the picture.  TODO: antialiasing, the divot filter and gamma
+void n64_periphs::video_line(rgb_t *dest, int32_t line, uint32_t width) const
+{
+	if ((vi_control & 3) == PIXEL_SIZE_32BIT)
+	{
+		const uint32_t start = (vi_origin >> 2) + (line * vi_width);
+		for (uint32_t x = 0; x < width; x++)
+		{
+			dest[x] = rgb_t(m_rdram[(start + x) & 0x1fffff] >> 8);
+		}
+		return;
+	}
 
-				int iv1 = (iv0 >= (vres - 1) ? iv0 : (iv0 + 1));
-				int pix_v1_line = iv1 * vi_width;
+	const uint16_t *const rdram16 = reinterpret_cast<const uint16_t *>(&m_rdram[0]);
+	auto const pixel = [rdram16] (uint32_t address) { return rdram16[(address & 0x3fffff) ^ WORD_ADDR_XOR]; };
+	auto const compare = [] (uint16_t other, uint16_t own) { return int32_t(other > own) - int32_t(other < own); };
 
-				for (int32_t i = 0; i < hdiff; i++)
+	const bool dither_filter = BIT(vi_control, 16) && BIT(m_video_config->read(), 0);
+	const uint32_t start = (vi_origin >> 1) + (line * vi_width);
+	for (uint32_t x = 0; x < width; x++)
+	{
+		const uint32_t address = start + x;
+		const uint16_t pix = pixel(address);
+		int32_t r = BIT(pix, 11, 5) << 3;
+		int32_t g = BIT(pix, 6, 5) << 3;
+		int32_t b = BIT(pix, 1, 5) << 3;
+
+		// The dither filter takes back most of the RDP's ordered dither, where a pixel has full coverage: a channel gets 1/8
+		// of a step more for each of the eight neighbours that is brighter, and 1/8 less for each that is darker.
+		if (dither_filter && BIT(pix, 0) && ((m_rdp->m_hidden_bits[(address & 0x3fffff) ^ BYTE_ADDR_XOR] & 3) == 3))
+		{
+			for (uint32_t above : { address - vi_width, address, address + vi_width })
+			{
+				for (uint32_t neighbour = above - 1; neighbour != (above + 2); neighbour++)
 				{
-					int iu0 = (int)u0;
-					int iu1 = (iu0 >= (hres - 1) ? iu0 : (iu0 + 1));
-					uint32_t pix00 = frame_buffer32[pix_v0_line + iu0];
-					uint32_t pix10 = frame_buffer32[pix_v0_line + iu1];
-					uint32_t pix01 = frame_buffer32[pix_v1_line + iu0];
-					uint32_t pix11 = frame_buffer32[pix_v1_line + iu1];
-
-					const uint8_t r00 = (uint8_t)(pix00 >> 24);
-					const uint8_t g00 = (uint8_t)(pix00 >> 16);
-					const uint8_t b00 = (uint8_t)(pix00 >> 8);
-
-					const uint8_t r10 = (uint8_t)(pix01 >> 24);
-					const uint8_t g10 = (uint8_t)(pix01 >> 16);
-					const uint8_t b10 = (uint8_t)(pix01 >> 8);
-
-					const uint8_t r01 = (uint8_t)(pix10 >> 24);
-					const uint8_t g01 = (uint8_t)(pix10 >> 16);
-					const uint8_t b01 = (uint8_t)(pix10 >> 8);
-
-					const uint8_t r11 = (uint8_t)(pix11 >> 24);
-					const uint8_t g11 = (uint8_t)(pix11 >> 16);
-					const uint8_t b11 = (uint8_t)(pix11 >> 8);
-
-					const float ut = u0 - (int)u0;
-					const float vt = v0 - (int)v0;
-
-					float ur0 = (1.0f - ut) * r00 + ut * r10;
-					float ug0 = (1.0f - ut) * g00 + ut * g10;
-					float ub0 = (1.0f - ut) * b00 + ut * b10;
-
-					float ur1 = (1.0f - ut) * r01 + ut * r11;
-					float ug1 = (1.0f - ut) * g01 + ut * g11;
-					float ub1 = (1.0f - ut) * b01 + ut * b11;
-
-					float r = (1.0f - vt) * ur0 + vt * ur1;
-					float g = (1.0f - vt) * ug0 + vt * ug1;
-					float b = (1.0f - vt) * ub0 + vt * ub1;
-
-					uint8_t r8 = std::clamp((uint8_t)r, (uint8_t)0, (uint8_t)255);
-					uint8_t g8 = std::clamp((uint8_t)g, (uint8_t)0, (uint8_t)255);
-					uint8_t b8 = std::clamp((uint8_t)b, (uint8_t)0, (uint8_t)255);
-
-					d[iu0] = (r8 << 16) | (g8 << 8) | b8;
-
-					u0 += hcoeff;
+					const uint16_t other = pixel(neighbour);
+					r += compare(BIT(other, 11, 5), BIT(pix, 11, 5));
+					g += compare(BIT(other, 6, 5), BIT(pix, 6, 5));
+					b += compare(BIT(other, 1, 5), BIT(pix, 1, 5));
 				}
 			}
 		}
-		else // Replicate pixels
-		{
-			for (int32_t j = 0; j < vdiff; j++, v0 += vcoeff)
-			{
-				uint32_t *const d = &bitmap.pix(j);
 
-				int iv0 = (int)v0;
-				int pix_v0_line = iv0 * vi_width;
-
-				for (int32_t i = 0; i < hdiff; i++)
-				{
-					int u0 = (int)(i * hcoeff);
-					d[u0] = (frame_buffer32[pix_v0_line + u0] >> 8);
-				}
-			}
-		}
+		// 0 to 0xf8 becomes 0 to 0xff
+		dest[x] = rgb_t(r + (r >> 5), g + (g >> 5), b + (b >> 5));
 	}
 }
 

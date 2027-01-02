@@ -315,10 +315,14 @@ private:
 
 	n64_savable_data_t savable_data;
 
+	// The VI blanks the first and the last columns of its window, even without filters.  Games rely on it: some windows are
+	// so wide that the last columns are the next line's first pixels.
+	static constexpr int VI_BLANK_LEFT = 8;
+	static constexpr int VI_BLANK_RIGHT = 7;
+
 	// Video Interface (VI) functions
 	void vi_recalculate_resolution();
-	void video_update16(bitmap_rgb32 &bitmap);
-	void video_update32(bitmap_rgb32 &bitmap);
+	void video_line(rgb_t *dest, int32_t line, uint32_t width) const;
 	uint8_t random_seed = 0x55;        // %HACK%, adds 19 each time it's read and is more or less random
 	uint8_t get_random() { return random_seed += 0x13; }
 

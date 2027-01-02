@@ -1025,10 +1025,9 @@ void n64_periphs::vi_recalculate_resolution()
 	int x_end = vi_hstart & 0x000003ff;
 	int y_start = ((vi_vstart & 0x03ff0000) >> 16) >> 1;
 	int y_end = (vi_vstart & 0x000003ff) >> 1;
-	const float hcoeff = ((float)(vi_xscale & 0xfff) / (1 << 10));
-	const float vcoeff = ((float)(vi_yscale & 0xfff) / (1 << 10));
-	int width = (x_end - x_start) * hcoeff;
-	int height = (y_end - y_start) * vcoeff;
+	// nothing is visible until the sync registers are set either, and they can be written last
+	int width = std::min<int>(x_end - x_start - VI_BLANK_LEFT - VI_BLANK_RIGHT, (vi_hsync & 0x00000fff) >> 2);
+	int height = std::min<int>((y_end - y_start) * (is_interlace_mode() ? 2 : 1), vi_vsync & 0x00000fff);
 
 	rectangle visarea = screen().visible_area();
 	// DACRATE is the quarter pixel clock and period will be for a field, not a frame
@@ -1047,12 +1046,6 @@ void n64_periphs::vi_recalculate_resolution()
 	{
 		vi_blank = 0;
 	}
-
-	if (width > 640)
-		width = 640;
-
-	if (height > 480)
-		height = 480;
 
 	visarea.max_x = width - 1;
 	visarea.max_y = height - 1;
