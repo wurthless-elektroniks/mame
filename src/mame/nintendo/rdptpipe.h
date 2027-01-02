@@ -22,146 +22,63 @@
 
 class n64_texture_pipe_t
 {
-	public:
-		typedef void (n64_texture_pipe_t::*texel_fetcher_t) (rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		typedef void (n64_texture_pipe_t::*texel_cycler_t) (color_t* TEX, color_t* prev, int32_t SSS, int32_t SST, uint32_t tilenum, uint32_t cycle, rdp_span_aux* userdata, const rdp_poly_state& object);
+public:
+	// S and T after the division by W, as tc_div gives them: 17 bits and the overflow flags
+	struct texcoord
+	{
+		int32_t s, t;
+	};
 
-		n64_texture_pipe_t(n64_rdp &rdp) : m_rdp(rdp)
-		{
-			m_maskbits_table[0] = 0xffff;
-			for(int i = 1; i < 16; i++)
-			{
-				m_maskbits_table[i] = ((uint16_t)(0xffff) >> (16 - i)) & 0x3ff;
-			}
-			m_start_span = false;
+	struct lod_result
+	{
+		int32_t fraction;       // nine bits
+		uint32_t tile[2];       // for TEXEL0 and TEXEL1
+	};
 
-			for (auto & elem : m_texel_fetch)
-			{
-				elem = &n64_texture_pipe_t::fetch_nop;
-			}
+	n64_texture_pipe_t(n64_rdp &rdp) : m_rdp(rdp) { }
 
-			m_texel_fetch[ 8] = &n64_texture_pipe_t::fetch_rgba16_raw;
-			m_texel_fetch[ 9] = &n64_texture_pipe_t::fetch_rgba16_raw;
-			m_texel_fetch[10] = &n64_texture_pipe_t::fetch_rgba16_tlut0;
-			m_texel_fetch[11] = &n64_texture_pipe_t::fetch_rgba16_tlut1;
-			m_texel_fetch[12] = &n64_texture_pipe_t::fetch_rgba32_raw;
-			m_texel_fetch[13] = &n64_texture_pipe_t::fetch_rgba32_raw;
-			m_texel_fetch[14] = &n64_texture_pipe_t::fetch_rgba32_tlut0;
-			m_texel_fetch[15] = &n64_texture_pipe_t::fetch_rgba32_tlut1;
+	void                init_internal_state();
 
-			m_texel_fetch[24] = &n64_texture_pipe_t::fetch_yuv;
-			m_texel_fetch[25] = &n64_texture_pipe_t::fetch_yuv;
-			m_texel_fetch[26] = &n64_texture_pipe_t::fetch_yuv;
-			m_texel_fetch[27] = &n64_texture_pipe_t::fetch_yuv;
+	// The texture unit's result for a pixel, nine bits for each channel.  lerp: filter, otherwise convert from YUV.
+	// prev: with convert_one in the second cycle, the first one's result
+	void                cycle(color_t& out, const color_t* prev, const texcoord& st, uint32_t tilenum, bool lerp, const rdp_poly_state& object) const;
 
-			m_texel_fetch[32] = &n64_texture_pipe_t::fetch_ci4_raw;
-			m_texel_fetch[33] = &n64_texture_pipe_t::fetch_ci4_raw;
-			m_texel_fetch[34] = &n64_texture_pipe_t::fetch_ci4_tlut0;
-			m_texel_fetch[35] = &n64_texture_pipe_t::fetch_ci4_tlut1;
-			m_texel_fetch[36] = &n64_texture_pipe_t::fetch_ci8_raw;
-			m_texel_fetch[37] = &n64_texture_pipe_t::fetch_ci8_raw;
-			m_texel_fetch[38] = &n64_texture_pipe_t::fetch_ci8_tlut0;
-			m_texel_fetch[39] = &n64_texture_pipe_t::fetch_ci8_tlut1;
+	// the four 16-bit pixels of a step in copy mode
+	void                copy(uint16_t (&out)[4], int32_t s, int32_t t, uint32_t tilenum, const rdp_poly_state& object) const;
 
-			m_texel_fetch[48] = &n64_texture_pipe_t::fetch_ia4_raw;
-			m_texel_fetch[49] = &n64_texture_pipe_t::fetch_ia4_raw;
-			m_texel_fetch[50] = &n64_texture_pipe_t::fetch_ia4_tlut0;
-			m_texel_fetch[51] = &n64_texture_pipe_t::fetch_ia4_tlut1;
-			m_texel_fetch[52] = &n64_texture_pipe_t::fetch_ia8_raw;
-			m_texel_fetch[53] = &n64_texture_pipe_t::fetch_ia8_raw;
-			m_texel_fetch[54] = &n64_texture_pipe_t::fetch_ia8_tlut0;
-			m_texel_fetch[55] = &n64_texture_pipe_t::fetch_ia8_tlut1;
-			m_texel_fetch[56] = &n64_texture_pipe_t::fetch_ia16_raw;
-			m_texel_fetch[57] = &n64_texture_pipe_t::fetch_ia16_raw;
-			m_texel_fetch[58] = &n64_texture_pipe_t::fetch_ia16_tlut0;
-			m_texel_fetch[59] = &n64_texture_pipe_t::fetch_ia16_tlut1;
+	texcoord            divide(int32_t s, int32_t t, int32_t w, const rdp_poly_state& object) const;
 
-			m_texel_fetch[64] = &n64_texture_pipe_t::fetch_i4_raw;
-			m_texel_fetch[65] = &n64_texture_pipe_t::fetch_i4_raw;
-			m_texel_fetch[66] = &n64_texture_pipe_t::fetch_i4_tlut0;
-			m_texel_fetch[67] = &n64_texture_pipe_t::fetch_i4_tlut1;
-			m_texel_fetch[68] = &n64_texture_pipe_t::fetch_i8_raw;
-			m_texel_fetch[69] = &n64_texture_pipe_t::fetch_i8_raw;
-			m_texel_fetch[70] = &n64_texture_pipe_t::fetch_i8_tlut0;
-			m_texel_fetch[71] = &n64_texture_pipe_t::fetch_i8_tlut1;
+	// how far S or T moves from a pixel to another, in 1/32 of a texel, if that is more than distance
+	static int32_t      lod_distance(int32_t distance, const texcoord& from, const texcoord& to);
+	static lod_result   lod_choose(int32_t distance, uint32_t prim_tile, const rdp_poly_state& object);
 
-			m_cycle[0] = &n64_texture_pipe_t::cycle_nearest;
-			m_cycle[1] = &n64_texture_pipe_t::cycle_nearest_lerp;
-			m_cycle[2] = &n64_texture_pipe_t::cycle_linear;
-			m_cycle[3] = &n64_texture_pipe_t::cycle_linear_lerp;
-		}
+private:
+	// where a coordinate leads to
+	struct place
+	{
+		int32_t number;         // the texel's
+		int32_t frac;           // in 1/32
+		int32_t step;           // to its neighbour
+	};
 
-		void                cycle_nearest(color_t* TEX, color_t* prev, int32_t SSS, int32_t SST, uint32_t tilenum, uint32_t cycle, rdp_span_aux* userdata, const rdp_poly_state& object);
-		void                cycle_nearest_lerp(color_t* TEX, color_t* prev, int32_t SSS, int32_t SST, uint32_t tilenum, uint32_t cycle, rdp_span_aux* userdata, const rdp_poly_state& object);
-		void                cycle_linear(color_t* TEX, color_t* prev, int32_t SSS, int32_t SST, uint32_t tilenum, uint32_t cycle, rdp_span_aux* userdata, const rdp_poly_state& object);
-		void                cycle_linear_lerp(color_t* TEX, color_t* prev, int32_t SSS, int32_t SST, uint32_t tilenum, uint32_t cycle, rdp_span_aux* userdata, const rdp_poly_state& object);
+	static int32_t      shift(int32_t coord, const n64_tile_axis_t& axis);
+	static place        find(int32_t coord, const n64_tile_axis_t& axis);
+	static int32_t      mask_copy(int32_t number, const n64_tile_axis_t& axis);
 
-		texel_cycler_t      m_cycle[4];
+	static uint8_t      nibble(const uint8_t* tmem, const n64_tile_t& tile, int32_t s, int32_t t, uint32_t mask);
+	static uint8_t      byte(const uint8_t* tmem, const n64_tile_t& tile, int32_t s, int32_t t, uint32_t mask);
+	static uint16_t     word(const uint8_t* tmem, const n64_tile_t& tile, int32_t s, int32_t t, uint32_t mask);
 
-		void                copy(color_t* TEX, int32_t SSS, int32_t SST, uint32_t tilenum, const rdp_poly_state& object, rdp_span_aux* userdata);
-		void                calculate_clamp_diffs(uint32_t prim_tile, rdp_span_aux* userdata, const rdp_poly_state& object);
-		void                lod_1cycle(int32_t* sss, int32_t* sst, const int32_t s, const int32_t t, const int32_t w, const int32_t dsinc, const int32_t dtinc, const int32_t dwinc, rdp_span_aux* userdata, const rdp_poly_state& object);
-		void                lod_2cycle(int32_t* sss, int32_t* sst, const int32_t s, const int32_t t, const int32_t w, const int32_t dsinc, const int32_t dtinc, const int32_t dwinc, const int32_t prim_tile, int32_t* t1, int32_t* t2, rdp_span_aux* userdata, const rdp_poly_state& object);
-		void                lod_2cycle_limited(int32_t* sss, int32_t* sst, const int32_t s, const int32_t t, int32_t w, const int32_t dsinc, const int32_t dtinc, const int32_t dwinc, const int32_t prim_tile, int32_t* t1, const rdp_poly_state& object);
+	void                fetch(color_t& out, const rdp_poly_state& object, const n64_tile_t& tile, int32_t s, int32_t t) const;
+	void                fetch_yuv(color_t& out, const rdp_poly_state& object, const n64_tile_t& tile, int32_t s, int32_t t, int32_t across) const;
+	void                fetch_tlut(color_t& out, const rdp_poly_state& object, const n64_tile_t& tile, int32_t s, int32_t t, uint32_t copy) const;
+	void                cycle_general(color_t& out, const color_t* prev, const place& ps, const place& pt, const n64_tile_t& tile, bool lerp, const rdp_poly_state& object) const;
+	static void         convert(color_t& out, int32_t u, int32_t v, int32_t y, const rdp_poly_state& object);
 
-		void                init_internal_state();
+	n64_rdp&            m_rdp;
 
-		bool                m_start_span;
-
-	private:
-		void                mask(rgbaint_t& sstt, const n64_tile_t& tile);
-
-		rgbaint_t           shift_cycle(rgbaint_t& st, const n64_tile_t& tile);
-		void                shift_copy(rgbaint_t& st, const n64_tile_t& tile);
-
-		void                clamp_cycle(rgbaint_t& st, rgbaint_t& stfrac, rgbaint_t& maxst, const int32_t tilenum, const n64_tile_t& tile, rdp_span_aux* userdata);
-		void                clamp_cycle_light(rgbaint_t& st, rgbaint_t& maxst, const int32_t tilenum, const n64_tile_t& tile, rdp_span_aux* userdata);
-
-		void                fetch_nop(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-
-		void                fetch_rgba16_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_rgba16_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_rgba16_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_rgba32_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_rgba32_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_rgba32_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-
-		void                fetch_yuv(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-
-		void                fetch_ci4_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ci4_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ci4_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ci8_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ci8_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ci8_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-
-		void                fetch_ia4_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia4_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia4_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia8_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia8_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia8_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia16_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia16_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_ia16_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-
-		void                fetch_i4_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_i4_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_i4_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_i8_tlut0(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_i8_tlut1(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-		void                fetch_i8_raw(rgbaint_t& out, int32_t s, int32_t t, int32_t tbase, int32_t tpal, rdp_span_aux* userdata);
-
-		texel_fetcher_t     m_texel_fetch[16*5];
-
-		n64_rdp&            m_rdp;
-
-		int32_t             m_maskbits_table[16];
-		color_t             m_expand_16to32_table[0x10000];
-		uint16_t            m_lod_lookup[0x80000];
-
-		rgbaint_t           m_st2_add;
-		rgbaint_t           m_v1;
+	color_t             m_expand_16to32_table[0x10000];
+	uint16_t            m_lod_lookup[0x80000];
 };
 
 #endif // MAME_NINTENDO_RDPTPIPE_H

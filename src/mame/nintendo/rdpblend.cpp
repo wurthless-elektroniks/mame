@@ -17,446 +17,128 @@
 #include "n64.h"
 #include "n64_v.h"
 
-n64_blender_t::n64_blender_t(running_machine &machine, n64_rdp &rdp)
-	: m_machine(machine)
+#include <algorithm>
+
+n64_blender_t::n64_blender_t()
 {
-	blend1[0] = &n64_blender_t::cycle1_noblend_noacvg_nodither;
-	blend1[1] = &n64_blender_t::cycle1_noblend_noacvg_dither;
-	blend1[2] = &n64_blender_t::cycle1_noblend_acvg_nodither;
-	blend1[3] = &n64_blender_t::cycle1_noblend_acvg_dither;
-	blend1[4] = &n64_blender_t::cycle1_blend_noacvg_nodither;
-	blend1[5] = &n64_blender_t::cycle1_blend_noacvg_dither;
-	blend1[6] = &n64_blender_t::cycle1_blend_acvg_nodither;
-	blend1[7] = &n64_blender_t::cycle1_blend_acvg_dither;
-
-	blend2[0] = &n64_blender_t::cycle2_noblend_noacvg_nodither;
-	blend2[1] = &n64_blender_t::cycle2_noblend_noacvg_dither;
-	blend2[2] = &n64_blender_t::cycle2_noblend_acvg_nodither;
-	blend2[3] = &n64_blender_t::cycle2_noblend_acvg_dither;
-	blend2[4] = &n64_blender_t::cycle2_blend_noacvg_nodither;
-	blend2[5] = &n64_blender_t::cycle2_blend_noacvg_dither;
-	blend2[6] = &n64_blender_t::cycle2_blend_acvg_nodither;
-	blend2[7] = &n64_blender_t::cycle2_blend_acvg_dither;
-
 	for (int value = 0; value < 256; value++)
 	{
 		for (int dither = 0; dither < 8; dither++)
 		{
-			m_color_dither[(value << 3) | dither] = (uint8_t)dither_color(value, dither);
-			m_alpha_dither[(value << 3) | dither] = (uint8_t)dither_alpha(value, dither);
+			m_color_dither[(value << 3) | dither] = ((value & 7) > dither) ? std::min((value & 0xf8) + 8, 255) : value;
 		}
 	}
-}
 
-int32_t n64_blender_t::dither_alpha(int32_t alpha, int32_t dither)
-{
-	return min(alpha + dither, 0xff);
-}
-
-int32_t n64_blender_t::dither_color(int32_t color, int32_t dither)
-{
-	if ((color & 7) > dither)
+	// The divider makes one bit of the result at a time and never undoes a step that went too far.  It keeps only three
+	// bits of the rest, so most results for divisors above 8 are wrong.
+	for (int divisor = 0; divisor < 16; divisor++)
 	{
-		color = (color & 0xf8) + 8;
-		if (color > 247)
+		for (int number = 0; number < 0x800; number++)
 		{
-			color = 255;
+			int rest = (number >> 8) - divisor;
+			int result = 0;
+			bool positive = false;
+			for (int bit = 7; bit >= 0; bit--)
+			{
+				rest = ((rest & 7) << 1) + BIT(number, bit) + (positive ? (16 - divisor) : divisor);
+				positive = rest >= 16;
+				result = (result << 1) | (positive ? 1 : 0);
+			}
+			m_divider[divisor][number] = result;
 		}
 	}
-	return color;
 }
 
-bool n64_blender_t::test_for_reject(rdp_span_aux* userdata, const rdp_poly_state& object)
+const color_t& n64_blender_t::color_input(int32_t select, const color_t& pixel, const memory_input& memory, const rdp_span_aux& userdata)
 {
-	if (alpha_reject(userdata, object))
+	switch (select)
 	{
-		return true;
-	}
-	if (object.m_other_modes.antialias_en ? !userdata->m_current_pix_cvg : !userdata->m_current_cvg_bit)
-	{
-		return true;
-	}
-	return false;
-}
-
-bool n64_blender_t::alpha_reject(rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	switch (object.m_other_modes.alpha_dither_mode)
-	{
-		case 0:
-		case 1:
-			return false;
-
-		case 2:
-			return userdata->m_pixel_color.get_a() < userdata->m_blend_color.get_a();
-
-		case 3:
-			return userdata->m_pixel_color.get_a() < (machine().rand() & 0xff);
-
-		default:
-			return false;
+		case 0:  return pixel;
+		case 1:  return memory.color;
+		case 2:  return userdata.m_blend_color;
+		default: return userdata.m_fog_color;
 	}
 }
 
-bool n64_blender_t::cycle1_noblend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
+n64_blender_t::weights n64_blender_t::get_weights(int32_t select_a, int32_t select_b, const color_t& pixel, const memory_input& memory, int32_t shade_alpha, const rdp_span_aux& userdata)
 {
-	userdata->m_pixel_color.set_a(m_alpha_dither[((uint8_t)userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-	if (test_for_reject(userdata, object))
+	int32_t a = 0;
+	switch (select_a)
 	{
-		return false;
-	}
-	blended_pixel.set(*userdata->m_color_inputs.blender1a_rgb[0]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle1_noblend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_pixel_color.set_a(m_alpha_dither[((uint8_t)userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-	if (test_for_reject(userdata, object))
-	{
-		return false;
+		case 0: a = pixel.get_a32(); break;
+		case 1: a = userdata.m_fog_color.get_a32(); break;
+		case 2: a = shade_alpha; break;
 	}
 
-	rgbaint_t index(*userdata->m_color_inputs.blender1a_rgb[0]);
-	index.shl_imm(3);
-	index.or_imm(dith);
-	index.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[index.get_r32()], m_color_dither[index.get_g32()], m_color_dither[index.get_b32()]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle1_noblend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
+	switch (select_b)
 	{
-		return false;
+		case 0:  return { a >> 3, (0xff - a) >> 3 };
+		case 1:  return { ((a >> 3) >> memory.shift_a) & ~3, (int32_t(memory.cvg << 2) >> memory.shift_b) | 3 };
+		case 2:  return { a >> 3, 0x1f };
+		default: return { a >> 3, 0 };
 	}
-	blended_pixel.set(*userdata->m_color_inputs.blender1a_rgb[0]);
-
-	return true;
 }
 
-bool n64_blender_t::cycle1_noblend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
+void n64_blender_t::sum(color_t& out, const color_t& p, const color_t& m, const weights& w)
 {
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
+	rgbaint_t other(m);
+	other.mul_imm(w.b + 1);
+	out.set(p);
+	out.mul_imm(w.a);
+	out.add(other);
+}
 
-	if (test_for_reject(userdata, object))
+void n64_blender_t::first_cycle(color_t& out, const color_t& pixel, const memory_input& memory, int32_t shade_alpha, const rdp_span_aux& userdata, const other_modes_t& modes) const
+{
+	const color_t& p = color_input(modes.blend_m1a_0, pixel, memory, userdata);
+	const color_t& m = color_input(modes.blend_m2a_0, pixel, memory, userdata);
+	sum(out, p, m, get_weights(modes.blend_m1b_0, modes.blend_m2b_0, pixel, memory, shade_alpha, userdata));
+
+	// this one never divides, whatever force_blend says
+	out.shr_imm(5);
+	out.and_imm(0xff);
+	out.set_a(pixel.get_a32());
+}
+
+void n64_blender_t::last_cycle(color_t& out, const color_t& pixel, const memory_input& memory, int32_t shade_alpha, const rdp_span_aux& userdata, const other_modes_t& modes) const
+{
+	const bool second = modes.cycle_type == CYCLE_TYPE_2;
+	const int32_t select_a = second ? modes.blend_m1b_1 : modes.blend_m1b_0;
+	const int32_t select_b = second ? modes.blend_m2b_1 : modes.blend_m2b_0;
+	const color_t& p = color_input(second ? modes.blend_m1a_1 : modes.blend_m1a_0, pixel, memory, userdata);
+	const color_t& m = color_input(second ? modes.blend_m2a_1 : modes.blend_m2a_0, pixel, memory, userdata);
+
+	if (modes.color_on_cvg && !userdata.m_pre_wrap)
 	{
-		return false;
+		out.set(m);
+		return;
 	}
-
-	rgbaint_t index(*userdata->m_color_inputs.blender1a_rgb[0]);
-	index.shl_imm(3);
-	index.or_imm(dith);
-	index.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[index.get_r32()], m_color_dither[index.get_g32()], m_color_dither[index.get_b32()]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle1_blend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_pixel_color.set_a(m_alpha_dither[((uint8_t)userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
+	if (!userdata.m_blend_enable || ((select_a == 0) && (select_b == 0) && (pixel.get_a32() >= 0xff)))
 	{
-		return false;
-	}
-
-	blend_with_partial_reject(blended_pixel, 0, partialreject, sel0, userdata, object);
-
-	return true;
-}
-
-bool n64_blender_t::cycle1_blend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_pixel_color.set_a(m_alpha_dither[((uint8_t)userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
+		out.set(p);
+		return;
 	}
 
-	color_t rgb;
-	blend_with_partial_reject(rgb, 0, partialreject, sel0, userdata, object);
-
-	rgb.shl_imm(3);
-	rgb.or_imm(dith);
-	rgb.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[rgb.get_r32()], m_color_dither[rgb.get_g32()], m_color_dither[rgb.get_b32()]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle1_blend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
+	const weights w = get_weights(select_a, select_b, pixel, memory, shade_alpha, userdata);
+	sum(out, p, m, w);
+	if (modes.force_blend)
 	{
-		return false;
-	}
-
-	blend_with_partial_reject(blended_pixel, 0, partialreject, sel0, userdata, object);
-
-	return true;
-}
-
-bool n64_blender_t::cycle1_blend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	color_t rgb;
-	blend_with_partial_reject(rgb, 0, partialreject, sel0, userdata, object);
-
-	rgb.shl_imm(3);
-	rgb.or_imm(dith);
-	rgb.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[rgb.get_r32()], m_color_dither[rgb.get_g32()], m_color_dither[rgb.get_b32()]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_noblend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_pixel_color.set_a(m_alpha_dither[((uint8_t)userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	blended_pixel.set(*userdata->m_color_inputs.blender1a_rgb[1]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_noblend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_pixel_color.set_a(m_alpha_dither[((uint8_t)userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - (uint8_t)userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	rgbaint_t index(*userdata->m_color_inputs.blender1a_rgb[1]);
-	index.shl_imm(3);
-	index.or_imm(dith);
-	index.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[index.get_r32()], m_color_dither[index.get_g32()], m_color_dither[index.get_b32()]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_noblend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	blended_pixel.set(*userdata->m_color_inputs.blender1a_rgb[1]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_noblend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	rgbaint_t index(*userdata->m_color_inputs.blender1a_rgb[1]);
-	index.shl_imm(3);
-	index.or_imm(dith);
-	index.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[index.get_r32()], m_color_dither[index.get_g32()], m_color_dither[index.get_b32()]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_blend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_pixel_color.set_a(m_alpha_dither[((uint8_t)userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[((uint8_t)userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	blend_with_partial_reject(blended_pixel, 1, partialreject, sel1, userdata, object);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_blend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_pixel_color.set_a(m_alpha_dither[(userdata->m_pixel_color.get_a() << 3) | adseed]);
-	userdata->m_shade_color.set_a(m_alpha_dither[(userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	color_t rgb;
-	blend_with_partial_reject(rgb, 1, partialreject, sel1, userdata, object);
-
-	rgb.shl_imm(3);
-	rgb.or_imm(dith);
-	rgb.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[rgb.get_r32()], m_color_dither[rgb.get_g32()], m_color_dither[rgb.get_b32()]);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_blend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_shade_color.set_a(m_alpha_dither[(userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	blend_with_partial_reject(blended_pixel, 1, partialreject, sel1, userdata, object);
-
-	return true;
-}
-
-bool n64_blender_t::cycle2_blend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	userdata->m_shade_color.set_a(m_alpha_dither[(userdata->m_shade_color.get_a() << 3) | adseed]);
-
-	if (test_for_reject(userdata, object))
-	{
-		return false;
-	}
-
-	userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[0]->get_a());
-	blend_pipe(0, sel0, userdata->m_blended_pixel_color, userdata, object);
-	userdata->m_blended_pixel_color.set_a(userdata->m_pixel_color.get_a());
-
-	color_t rgb;
-	blend_with_partial_reject(rgb, 1, partialreject, sel1, userdata, object);
-
-	rgb.shl_imm(3);
-	rgb.or_imm(dith);
-	rgb.and_imm(0x7ff);
-	blended_pixel.set(0, m_color_dither[rgb.get_r32()], m_color_dither[rgb.get_g32()], m_color_dither[rgb.get_b32()]);
-
-	return true;
-}
-
-void n64_blender_t::blend_with_partial_reject(color_t& out, int32_t cycle, int32_t partialreject, int32_t select, rdp_span_aux* userdata, const rdp_poly_state& object)
-{
-	if (partialreject && userdata->m_pixel_color.get_a() >= 0xff)
-	{
-		out.set(*userdata->m_color_inputs.blender1a_rgb[cycle]);
+		out.shr_imm(5);
+		out.and_imm(0xff);
 	}
 	else
 	{
-		userdata->m_inv_pixel_color.set_a(0xff - userdata->m_color_inputs.blender1b_a[cycle]->get_a());
-		blend_pipe(cycle, select, out, userdata, object);
+		const uint8_t* const divide = m_divider[((w.a >> 2) + (w.b >> 2) + 1) & 0xf];
+		out.shr_imm(2);
+		out.and_imm(0x7ff);
+		out.set(0, divide[out.get_r32()], divide[out.get_g32()], divide[out.get_b32()]);
 	}
 }
 
-void n64_blender_t::blend_pipe(const int cycle, const int special, color_t& out, rdp_span_aux* userdata, const rdp_poly_state& object)
+void n64_blender_t::dither(color_t& color, const color_t& dither) const
 {
-	const int32_t mask = 0xff &~ (0x73 * special);
-	const int32_t shift_a = 3 + userdata->m_shift_a * special;
-	const int32_t shift_b = 3 + userdata->m_shift_b * special;
-	const int32_t blend1a = (userdata->m_color_inputs.blender1b_a[cycle]->get_a() >> shift_a) & mask;
-	const int32_t blend2a = (userdata->m_color_inputs.blender2b_a[cycle]->get_a() >> shift_b) & mask;
-	const int32_t special_shift = special << 1;
-
-	rgbaint_t temp(*userdata->m_color_inputs.blender1a_rgb[cycle]);
-	temp.mul_imm(blend1a);
-
-	rgbaint_t secondary(*userdata->m_color_inputs.blender2a_rgb[cycle]);
-	rgbaint_t other(*userdata->m_color_inputs.blender2a_rgb[cycle]);
-	other.mul_imm(blend2a);
-
-	temp.add(other);
-	secondary.shl_imm(special_shift);
-	temp.add(secondary);
-	temp.shr_imm(object.m_other_modes.blend_shift);
-
-	int32_t factor_sum = 0;
-	if (!object.m_other_modes.force_blend)
-	{
-		factor_sum = ((blend1a >> 2) + (blend2a >> 2) + 1) & 0xf;
-		if (factor_sum)
-		{
-			temp.set_r(temp.get_r32() / factor_sum);
-			temp.set_g(temp.get_g32() / factor_sum);
-			temp.set_b(temp.get_b32() / factor_sum);
-		}
-		else
-		{
-			temp.set(0, 0xff, 0xff, 0xff);
-		}
-	}
-
-	temp.min(255);
-	out.set(temp);
-}
-
-inline int32_t n64_blender_t::min(const int32_t x, const int32_t min)
-{
-	if (x < min)
-	{
-		return x;
-	}
-	return min;
+	color.set(0,
+			m_color_dither[((color.get_r32() & 0xff) << 3) | dither.get_r32()],
+			m_color_dither[((color.get_g32() & 0xff) << 3) | dither.get_g32()],
+			m_color_dither[((color.get_b32() & 0xff) << 3) | dither.get_b32()]);
 }

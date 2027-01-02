@@ -111,29 +111,24 @@ enum
 	BIT_DEPTH_COUNT
 };
 
+// One direction of a tile: which texel a coordinate means
+struct n64_tile_axis_t
+{
+	uint16_t lo = 0, hi = 0;    // SL and SH, or TL and TH, 10.2 fixed-point
+	uint8_t shift = 0;          // 0-10 to the right, 11-15 to the left by 16 less this
+	uint8_t mask = 0;           // bits of the texel's number that count, 10 at most; 0 doesn't wrap
+	bool clamp = true;          // always on without a mask
+	bool mirror = false;
+};
+
 struct n64_tile_t
 {
 	int32_t format = 0; // Image data format: RGBA, YUV, CI, IA, I
 	int32_t size = 0; // Size of texel element: 4b, 8b, 16b, 32b
-	int32_t line = 0; // Size of tile line in bytes
-	int32_t tmem = 0; // Starting tmem address for this tile in bytes
+	int32_t line = 0; // Size of tile line in 64-bit words
+	int32_t tmem = 0; // Starting tmem address for this tile in 64-bit words
 	int32_t palette = 0; // Palette number for 4b CI texels
-	int32_t ct = 0, mt = 0, cs = 0, ms = 0; // Clamp / mirror enable bits for S / T direction
-	int32_t mask_t = 0, shift_t = 0, mask_s = 0, shift_s = 0; // Mask values / LOD shifts
-	int32_t lshift_s = 0, rshift_s = 0, lshift_t = 0, rshift_t = 0;
-	int32_t wrapped_mask_s = 0, wrapped_mask_t = 0;
-	bool clamp_s = false, clamp_t = false;
-	rgbaint_t mm = { 0, 0, 0, 0 }, invmm = { 0, 0, 0, 0 };
-	rgbaint_t wrapped_mask = { 0, 0, 0, 0 };
-	rgbaint_t mask = { 0, 0, 0, 0 };
-	rgbaint_t invmask = { 0, 0, 0, 0 };
-	rgbaint_t lshift = { 0, 0, 0, 0 };
-	rgbaint_t rshift = { 0, 0, 0, 0 };
-	rgbaint_t sth = { 0, 0, 0, 0 };
-	rgbaint_t stl = { 0, 0, 0, 0 };
-	rgbaint_t clamp_st = { 0, 0, 0, 0 };
-	uint16_t sl = 0, tl = 0, sh = 0, th = 0;      // 10.2 fixed-point, starting and ending texel row / column
-	int32_t num = 0;
+	n64_tile_axis_t s, t;
 };
 
 struct span_base_t
@@ -146,13 +141,15 @@ struct span_base_t
 	int32_t m_span_dt;
 	int32_t m_span_dw;
 	int32_t m_span_dz;
-	int32_t m_span_dymax;
 	int32_t m_span_dzpix;
 	int32_t m_span_drdy;
 	int32_t m_span_dgdy;
 	int32_t m_span_dbdy;
 	int32_t m_span_dady;
 	int32_t m_span_dzdy;
+	int32_t m_span_dsdy;        // for the level of detail only
+	int32_t m_span_dtdy;
+	int32_t m_span_dwdy;
 };
 
 struct combine_modes_t
@@ -178,22 +175,17 @@ struct combine_modes_t
 
 struct color_inputs_t
 {
-	// combiner inputs
+	// combiner inputs; alpha's are taken from the alpha of the colour pointed at
 	color_t* combiner_rgbsub_a[2];
 	color_t* combiner_rgbsub_b[2];
 	color_t* combiner_rgbmul[2];
 	color_t* combiner_rgbadd[2];
+	bool combiner_rgbmul_alpha[2];  // the colour is multiplied by the input's alpha
 
 	color_t* combiner_alphasub_a[2];
 	color_t* combiner_alphasub_b[2];
 	color_t* combiner_alphamul[2];
 	color_t* combiner_alphaadd[2];
-
-	// blender input
-	color_t* blender1a_rgb[2];
-	color_t* blender1b_a[2];
-	color_t* blender2a_rgb[2];
-	color_t* blender2b_a[2];
 };
 
 struct other_modes_t
@@ -221,9 +213,7 @@ struct other_modes_t
 	int32_t blend_m2a_1;
 	int32_t blend_m2b_0;
 	int32_t blend_m2b_1;
-	int32_t tex_edge;
 	int32_t force_blend;
-	int32_t blend_shift;
 	bool alpha_cvg_select;
 	bool cvg_times_alpha;
 	int32_t z_mode;
@@ -245,6 +235,23 @@ struct rectangle_t
 	uint16_t m_yl;    // 10.2 fixed-point
 	uint16_t m_xh;    // 10.2 fixed-point
 	uint16_t m_yh;    // 10.2 fixed-point
+	bool m_field;     // only draw the even or the odd lines
+	bool m_odd;
+};
+
+// What the combiner and the texture unit take from the modes, worked out once per primitive
+struct pipe_uses_t
+{
+	bool m_texel0;              // the texture unit's result in its first cycle
+	bool m_texel1;              // ... and in the second
+	bool m_lod;                 // the level of detail, for a tile or as a fraction
+	bool m_noise;
+	bool m_combined;            // COMBINED before anything has been combined: the previous pixel's
+	bool m_prev_memory;         // the image in the first of two blender cycles: the previous pixel's
+	bool m_next;                // something of the next pixel
+
+	// these depend on the line before, so lines have to be drawn in order
+	bool ordered() const { return m_combined || m_prev_memory; }
 };
 
 struct rdp_poly_state
@@ -253,9 +260,11 @@ struct rdp_poly_state
 
 	misc_state_t        m_misc_state;           /* miscellaneous rasterizer bits */
 	other_modes_t       m_other_modes;          /* miscellaneous rasterizer bits (2) */
+	pipe_uses_t         m_uses;
 	span_base_t         m_span_base;            /* span initial values for triangle rasterization */
 	rectangle_t         m_scissor;              /* screen-space scissor bounds */
 	uint32_t            m_fill_color;           /* poly fill color */
+	int32_t             m_convert[4];           /* K0 to K3 */
 	n64_tile_t          m_tiles[8];             /* texture tile state */
 	uint8_t             m_tmem[0x1000];         /* texture cache */
 	int32_t             tilenum;                /* texture tile index */
@@ -265,33 +274,47 @@ struct rdp_poly_state
 
 #define RDP_CVG_SPAN_MAX            (1024)
 
+// What chroma key makes of a pixel.  The next pixel's COMBINED is still what the combiner calculated.
+struct rdp_key_t
+{
+	color_t m_color;        // the combiner's input A
+	int32_t m_alpha = 0;
+};
+
+// Everything about a pixel that doesn't depend on other pixels' results
+struct rdp_pixel_t
+{
+	color_t             m_shade = { 0, 0, 0, 0 };
+	color_t             m_texel0 = { 0, 0, 0, 0 };
+	color_t             m_texel1 = { 0, 0, 0, 0 };
+	int32_t             m_lod_fraction = 0;
+	int32_t             m_z = 0;
+	uint32_t            m_cvg = 0;              // covered samples, 0-8
+	bool                m_cvg_bit = false;      // the one at the pixel's own position is
+	uint32_t            m_noise = 0;            // see get_dither_values
+};
+
 // This is enormous and horrible
 struct rdp_span_aux
 {
-	uint32_t            m_unscissored_rx;
+	bool                m_visible;              // the line has pixels inside the scissor
+	int32_t             m_start_x;              // the pixel at the major edge, where the line is started
+	bool                m_has_next_line;
+	int32_t             m_next_line_stw[3];     // S, T and W at the start of the line below
 	uint16_t            m_cvg[RDP_CVG_SPAN_MAX];
 	color_t             m_memory_color;
 	color_t             m_pixel_color;
-	color_t             m_inv_pixel_color;
-	color_t             m_blended_pixel_color;
-
 	color_t             m_combined_color;
-	color_t             m_combined_alpha;
 	color_t             m_texel0_color;
-	color_t             m_texel0_alpha;
 	color_t             m_texel1_color;
-	color_t             m_texel1_alpha;
-	color_t             m_next_texel_color;
-	color_t             m_next_texel_alpha;
 	color_t             m_blend_color;          /* constant blend color */
 	color_t             m_prim_color;           /* flat primitive color */
-	color_t             m_prim_alpha;           /* flat primitive alpha */
 	color_t             m_env_color;            /* generic color constant ('environment') */
-	color_t             m_env_alpha;            /* generic alpha constant ('environment') */
 	color_t             m_fog_color;            /* generic color constant ('fog') */
 	color_t             m_shade_color;          /* gouraud-shaded color */
-	color_t             m_shade_alpha;          /* gouraud-shaded alpha */
-	color_t             m_key_scale;            /* color-keying constant */
+	color_t             m_key_center;           /* color-keying constants */
+	color_t             m_key_scale;
+	color_t             m_key_width;
 	color_t             m_noise_color;          /* noise */
 	color_t             m_lod_fraction;         /* Z-based LOD fraction for this poly */
 	color_t             m_prim_lod_fraction;    /* fixed LOD fraction for this poly */
@@ -300,18 +323,12 @@ struct rdp_span_aux
 	color_inputs_t      m_color_inputs;
 	uint32_t              m_current_pix_cvg;
 	uint32_t              m_current_mem_cvg;
-	uint32_t              m_current_cvg_bit;
 	int32_t               m_shift_a;
 	int32_t               m_shift_b;
-	int32_t               m_precomp_s;
-	int32_t               m_precomp_t;
 	int32_t               m_blend_enable;
 	bool                m_pre_wrap;
 	int32_t               m_dzpix_enc;
-	uint8_t*              m_tmem;                /* pointer to texture cache for this polygon */
-	bool                m_start_span;
-	rgbaint_t           m_clamp_diff[8];
-	combine_modes_t     m_combine;
+	int32_t               m_dzmem_enc;
 };
 
 struct z_decompress_entry_t
@@ -326,20 +343,6 @@ struct cv_mask_derivative_t
 	uint8_t cvbit;
 	uint8_t xoff;
 	uint8_t yoff;
-};
-
-class span_param_t
-{
-	public:
-		union
-		{
-			uint32_t w;
-#ifdef LSB_FIRST
-			struct { uint16_t l; int16_t h; } h;
-#else
-			struct { int16_t h; uint16_t l; } h;
-#endif
-		};
 };
 
 #endif // MAME_NINTENDO_N64TYPES_H

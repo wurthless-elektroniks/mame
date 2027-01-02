@@ -33,32 +33,26 @@ TODO:
 #include "screen.h"
 
 #include <algorithm>
+#include <bit>
 #include <sstream>
 
 #define LOG_RDP_EXECUTION       0
-#define DEBUG_RDP_PIXEL         0
 #define DRAW_FRAME_COUNTER      0
 
-#if DEBUG_RDP_PIXEL
-static bool s_debug_drawing = false;
-#endif
-
 static FILE* rdp_exec;
-
-uint32_t n64_rdp::s_special_9bit_clamptable[512];
 
 bool n64_rdp::rdp_range_check(uint32_t addr)
 {
 	if(m_misc_state.m_fb_size == 0) return false;
 
-	int32_t fbcount = ((m_misc_state.m_fb_width * m_scissor.m_yl) << (m_misc_state.m_fb_size - 1)) * 3;
+	int32_t fbcount = ((m_misc_state.m_fb_width * ((m_scissor.m_yl + 3) >> 2)) << (m_misc_state.m_fb_size - 1)) * 3;
 	int32_t fbaddr = m_misc_state.m_fb_address & 0x007fffff;
 	if ((addr >= fbaddr) && (addr < (fbaddr + fbcount)))
 	{
 		return false;
 	}
 
-	int32_t zbcount = m_misc_state.m_fb_width * m_scissor.m_yl * 2;
+	int32_t zbcount = m_misc_state.m_fb_width * ((m_scissor.m_yl + 3) >> 2) * 2;
 	int32_t zbaddr = m_misc_state.m_zb_address & 0x007fffff;
 	if ((addr >= zbaddr) && (addr < (zbaddr + zbcount)))
 	{
@@ -75,26 +69,25 @@ bool n64_rdp::rdp_range_check(uint32_t addr)
 // The functions in this file should be moved into the parent Processor class.
 #include "rdpfiltr.ipp"
 
-int32_t n64_rdp::get_alpha_cvg(int32_t comb_alpha, rdp_span_aux* userdata, const rdp_poly_state &object)
+// The combiner's alpha and the coverage change each other.  key_alpha: chroma key's, if that is on
+int32_t n64_rdp::get_alpha_cvg(int32_t comb_alpha, int32_t adith, const int32_t* key_alpha, uint32_t& cvg, const other_modes_t& modes)
 {
-	int32_t temp = comb_alpha;
-	int32_t temp2 = userdata->m_current_pix_cvg;
-	int32_t temp3 = 0;
+	if (comb_alpha == 0xff)
+	{
+		comb_alpha = 0x100;
+	}
 
-	if (object.m_other_modes.cvg_times_alpha)
+	const int32_t product = (comb_alpha * int32_t(cvg)) + 4;
+	const int32_t from_cvg = modes.cvg_times_alpha ? (product >> 3) : int32_t(cvg << 5);
+	if (modes.cvg_times_alpha)
 	{
-		temp3 = (temp * temp2) + 4;
-		userdata->m_current_pix_cvg = (temp3 >> 8) & 0xf;
+		cvg = (product >> 8) & 0xf;
 	}
-	if (object.m_other_modes.alpha_cvg_select)
+	if (modes.alpha_cvg_select)
 	{
-		temp = (m_other_modes.cvg_times_alpha) ? (temp3 >> 3) : (temp2 << 5);
+		return std::min(from_cvg, 0xff);
 	}
-	if (temp > 0xff)
-	{
-		temp = 0xff;
-	}
-	return temp;
+	return key_alpha ? *key_alpha : std::min(comb_alpha + adith, 0xff);
 }
 
 /*****************************************************************************/
@@ -288,9 +281,6 @@ void n64_periphs::video_update16(bitmap_rgb32 &bitmap)
 				}
 			}
 		}
-#if DEBUG_RDP_PIXEL
-		s_debug_drawing = (frame_num == 1392);
-#endif
 		frame_num++;
 #endif
 
@@ -583,28 +573,59 @@ void n64_rdp::tc_div(int32_t ss, int32_t st, int32_t sw, int32_t* sss, int32_t* 
 	*sst = (*sst & 0x1ffff) | (over_t << 18) | (under_t << 17);
 }
 
-int32_t n64_rdp::color_combiner_equation(int32_t a, int32_t b, int32_t c, int32_t d)
+// (A - B) * C + D, of which nine bits are kept.  0x180-0x1ff are negative as A, B and D; C has an ordinary sign.
+void n64_rdp::combine(int cycle, color_t& out, rdp_span_aux* userdata, rdp_key_t* key)
 {
-	a = KURT_AKELEY_SIGN9(a);
-	b = KURT_AKELEY_SIGN9(b);
-	c = SIGN9(c);
-	d = KURT_AKELEY_SIGN9(d);
-	a = (((a - b) * c) + (d << 8) + 0x80);
-	a = SIGN17(a) >> 8;
-	a = s_special_9bit_clamptable[a & 0x1ff];
-	return a;
-}
+	const color_inputs_t& inputs = userdata->m_color_inputs;
+	rgbaint_t a(*inputs.combiner_rgbsub_a[cycle]);
+	rgbaint_t b(*inputs.combiner_rgbsub_b[cycle]);
+	rgbaint_t c(*inputs.combiner_rgbmul[cycle]);
+	rgbaint_t d(*inputs.combiner_rgbadd[cycle]);
 
-int32_t n64_rdp::alpha_combiner_equation(int32_t a, int32_t b, int32_t c, int32_t d)
-{
-	a = KURT_AKELEY_SIGN9(a);
-	b = KURT_AKELEY_SIGN9(b);
-	c = SIGN9(c);
-	d = KURT_AKELEY_SIGN9(d);
-	a = (((a - b) * c) + (d << 8) + 0x80) >> 8;
-	a = SIGN9(a);
-	a = s_special_9bit_clamptable[a & 0x1ff];
-	return a;
+	if (inputs.combiner_rgbmul_alpha[cycle])
+	{
+		c.set_all(c.get_a32());
+	}
+	if (key)
+	{
+		key->m_color.set(a);
+		key->m_color.and_imm(0x1ff);
+	}
+
+	a.merge_alpha(*inputs.combiner_alphasub_a[cycle]);
+	b.merge_alpha(*inputs.combiner_alphasub_b[cycle]);
+	c.merge_alpha(*inputs.combiner_alphamul[cycle]);
+	d.merge_alpha(*inputs.combiner_alphaadd[cycle]);
+
+	a.sign_extend(0x180, 0xfffffe00);
+	b.sign_extend(0x180, 0xfffffe00);
+	c.sign_extend(0x100, 0xfffffe00);
+	d.sign_extend(0x180, 0xfffffe00);
+
+	d.shl_imm(8);
+	a.sub(b);
+	a.mul(c);
+	a.add(d);
+	a.add_imm(0x0080);
+
+	if (key)
+	{
+		// How far the sum is from zero, in the channel where that leaves the least
+		auto const distance = [] (int32_t sum)
+		{
+			sum = SIGN17(sum);
+			return (sum <= 0) ? -sum : ((sum & 0xf) == 8) ? (sum - 16) : sum;
+		};
+		const color_t& width = userdata->m_key_width;
+		key->m_alpha = std::clamp(std::min({
+				(width.get_r32() << 4) - distance(a.get_r32()),
+				(width.get_g32() << 4) - distance(a.get_g32()),
+				(width.get_b32() << 4) - distance(a.get_b32()) }), 0, 0xff);
+	}
+
+	a.sra_imm(8);
+	out.set(a);
+	out.and_imm(0x1ff);
 }
 
 void n64_rdp::set_suba_input_rgb(color_t** input, int32_t code, rdp_span_aux* userdata)
@@ -636,7 +657,7 @@ void n64_rdp::set_subb_input_rgb(color_t** input, int32_t code, rdp_span_aux* us
 		case 3:     *input = &userdata->m_prim_color; break;
 		case 4:     *input = &userdata->m_shade_color; break;
 		case 5:     *input = &userdata->m_env_color; break;
-		case 6:     fatalerror("SET_SUBB_RGB_INPUT: key_center\n");
+		case 6:     *input = &userdata->m_key_center; break;
 		case 7:     *input = &userdata->m_k4; break;
 		case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15:
 		{
@@ -656,12 +677,12 @@ void n64_rdp::set_mul_input_rgb(color_t** input, int32_t code, rdp_span_aux* use
 		case 4:     *input = &userdata->m_shade_color; break;
 		case 5:     *input = &userdata->m_env_color; break;
 		case 6:     *input = &userdata->m_key_scale; break;
-		case 7:     *input = &userdata->m_combined_alpha; break;
-		case 8:     *input = &userdata->m_texel0_alpha; break;
-		case 9:     *input = &userdata->m_texel1_alpha; break;
-		case 10:    *input = &userdata->m_prim_alpha; break;
-		case 11:    *input = &userdata->m_shade_alpha; break;
-		case 12:    *input = &userdata->m_env_alpha; break;
+		case 7:     *input = &userdata->m_combined_color; break;
+		case 8:     *input = &userdata->m_texel0_color; break;
+		case 9:     *input = &userdata->m_texel1_color; break;
+		case 10:    *input = &userdata->m_prim_color; break;
+		case 11:    *input = &userdata->m_shade_color; break;
+		case 12:    *input = &userdata->m_env_color; break;
 		case 13:    *input = &userdata->m_lod_fraction; break;
 		case 14:    *input = &userdata->m_prim_lod_fraction; break;
 		case 15:    *input = &userdata->m_k5; break;
@@ -692,12 +713,12 @@ void n64_rdp::set_sub_input_alpha(color_t** input, int32_t code, rdp_span_aux* u
 {
 	switch (code & 0x7)
 	{
-		case 0:     *input = &userdata->m_combined_alpha; break;
-		case 1:     *input = &userdata->m_texel0_alpha; break;
-		case 2:     *input = &userdata->m_texel1_alpha; break;
-		case 3:     *input = &userdata->m_prim_alpha; break;
-		case 4:     *input = &userdata->m_shade_alpha; break;
-		case 5:     *input = &userdata->m_env_alpha; break;
+		case 0:     *input = &userdata->m_combined_color; break;
+		case 1:     *input = &userdata->m_texel0_color; break;
+		case 2:     *input = &userdata->m_texel1_color; break;
+		case 3:     *input = &userdata->m_prim_color; break;
+		case 4:     *input = &userdata->m_shade_color; break;
+		case 5:     *input = &userdata->m_env_color; break;
 		case 6:     *input = &m_one; break;
 		case 7:     *input = &m_zero; break;
 	}
@@ -708,73 +729,30 @@ void n64_rdp::set_mul_input_alpha(color_t** input, int32_t code, rdp_span_aux* u
 	switch (code & 0x7)
 	{
 		case 0:     *input = &userdata->m_lod_fraction; break;
-		case 1:     *input = &userdata->m_texel0_alpha; break;
-		case 2:     *input = &userdata->m_texel1_alpha; break;
-		case 3:     *input = &userdata->m_prim_alpha; break;
-		case 4:     *input = &userdata->m_shade_alpha; break;
-		case 5:     *input = &userdata->m_env_alpha; break;
+		case 1:     *input = &userdata->m_texel0_color; break;
+		case 2:     *input = &userdata->m_texel1_color; break;
+		case 3:     *input = &userdata->m_prim_color; break;
+		case 4:     *input = &userdata->m_shade_color; break;
+		case 5:     *input = &userdata->m_env_color; break;
 		case 6:     *input = &userdata->m_prim_lod_fraction; break;
 		case 7:     *input = &m_zero; break;
-	}
-}
-
-void n64_rdp::set_blender_input(int32_t cycle, int32_t which, color_t** input_rgb, color_t** input_a, int32_t a, int32_t b, rdp_span_aux* userdata)
-{
-	switch (a & 0x3)
-	{
-		case 0:
-			*input_rgb = cycle == 0 ? &userdata->m_pixel_color : &userdata->m_blended_pixel_color;
-			break;
-
-		case 1:
-			*input_rgb = &userdata->m_memory_color;
-			break;
-
-		case 2:
-			*input_rgb = &userdata->m_blend_color;
-			break;
-
-		case 3:
-			*input_rgb = &userdata->m_fog_color;
-			break;
-	}
-
-	if (which == 0)
-	{
-		switch (b & 0x3)
-		{
-			case 0:     *input_a = &userdata->m_pixel_color; break;
-			case 1:     *input_a = &userdata->m_fog_color; break;
-			case 2:     *input_a = &userdata->m_shade_color; break;
-			case 3:     *input_a = &m_zero; break;
-		}
-	}
-	else
-	{
-		switch (b & 0x3)
-		{
-			case 0:     *input_a = &userdata->m_inv_pixel_color; break;
-			case 1:     *input_a = &userdata->m_memory_color; break;
-			case 2:     *input_a = &m_one; break;
-			case 3:     *input_a = &m_zero; break;
-		}
 	}
 }
 
 uint8_t const n64_rdp::s_bayer_matrix[16] =
 { /* Bayer matrix */
 	0, 4, 1, 5,
-	6, 2, 7, 3,
-	1, 5, 0, 4,
+	4, 0, 5, 1,
+	3, 7, 2, 6,
 	7, 3, 6, 2
 };
 
 uint8_t const n64_rdp::s_magic_matrix[16] =
 { /* Magic square matrix */
-	0, 4, 3, 7,
-	6, 2, 5, 1,
-	1, 5, 2, 6,
-	7, 3, 4, 0
+	0, 6, 1, 7,
+	4, 2, 5, 3,
+	3, 5, 2, 4,
+	7, 1, 6, 0
 };
 
 z_decompress_entry_t const n64_rdp::m_z_dec_table[8] =
@@ -992,15 +970,6 @@ uint16_t n64_rdp::decompress_cvmask_frombyte(uint8_t x)
 	return y;
 }
 
-void n64_rdp::lookup_cvmask_derivatives(uint32_t mask, uint8_t* offx, uint8_t* offy, rdp_span_aux* userdata)
-{
-	const uint32_t index = m_compressed_cvmasks[mask];
-	userdata->m_current_pix_cvg = cvarray[index].cvg;
-	userdata->m_current_cvg_bit = cvarray[index].cvbit;
-	*offx = cvarray[index].xoff;
-	*offy = cvarray[index].yoff;
-}
-
 void n64_rdp::z_store(const rdp_poly_state &object, uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t z, uint32_t enc)
 {
 	uint16_t zval = m_z_com_table[z & 0x3ffff]|(enc >> 2);
@@ -1049,77 +1018,57 @@ uint32_t n64_rdp::dz_decompress(uint32_t zcurpixel, uint32_t dzcurpixel)
 
 uint32_t n64_rdp::dz_compress(uint32_t value)
 {
-	int32_t j = 0;
-	for (; value > 1; j++, value >>= 1);
+	// the numbers of all bits that are set, ORed; only for a power of two is that the bit's own
+	uint32_t j = 0;
+	for (int32_t bit = 0; bit < 16; bit++)
+	{
+		if (BIT(value, bit))
+		{
+			j |= bit;
+		}
+	}
 	return j;
 }
 
-void n64_rdp::get_dither_values(int32_t x, int32_t y, int32_t* cdith, int32_t* adith, const rdp_poly_state& object)
+// The noise isn't random on a console: it comes from twelve shift registers that run from power-on, some with the pixel
+// pipeline and some with the clock.  Without exact timing, these are random numbers in the same places.  Of each pixel's:
+//  0-2   the combiner's NOISE in the first cycle
+//  3-5   the same in the second cycle
+//  6-8   alpha dither and alpha compare
+//  9-17  colour dither, three bits each for red, green and blue; alpha compare takes some of them too
+static inline int32_t noise_color(uint32_t noise, int cycle)
+{
+	return (BIT(noise, cycle ? 3 : 0, 3) << 6) | 0x20;
+}
+
+static int32_t noise_threshold(uint32_t noise)
+{
+	const uint32_t a = BIT(noise, 8), b = BIT(noise, 7), c = BIT(noise, 6);
+	const uint32_t r0 = BIT(noise, 9), g0 = BIT(noise, 12), b0 = BIT(noise, 15), b1 = BIT(noise, 16), b2 = BIT(noise, 17);
+	return ((b ^ c) << 7) | ((a ^ c) << 6) | ((a ^ b) << 5) | ((a ^ b2) << 4) | ((b ^ r0) << 3) | ((c ^ g0) << 2) | ((a ^ b1) << 1) | (b ^ b0);
+}
+
+// The matrices belong to the image, whatever shape is drawn
+void n64_rdp::get_dither_values(int32_t x, int32_t y, uint32_t noise, color_t& cdith, int32_t& adith, const other_modes_t& modes)
 {
 	const int32_t dithindex = ((y & 3) << 2) | (x & 3);
-	switch((object.m_other_modes.rgb_dither_sel << 2) | object.m_other_modes.alpha_dither_sel)
+	const int32_t entry = BIT(modes.rgb_dither_sel, 0) ? s_bayer_matrix[dithindex] : s_magic_matrix[dithindex];
+
+	if (modes.rgb_dither_sel == 2)
 	{
-	case 0:
-		*adith = *cdith = s_magic_matrix[dithindex];
-		break;
-	case 1:
-		*cdith = s_magic_matrix[dithindex];
-		*adith = (~(*cdith)) & 7;
-		break;
-	case 2:
-		*cdith = s_magic_matrix[dithindex];
-		*adith = machine().rand() & 7;
-		break;
-	case 3:
-		*cdith = s_magic_matrix[dithindex];
-		*adith = 0;
-		break;
-	case 4:
-		*adith = *cdith = s_bayer_matrix[dithindex];
-		break;
-	case 5:
-		*cdith = s_bayer_matrix[dithindex];
-		*adith = (~(*cdith)) & 7;
-		break;
-	case 6:
-		*cdith = s_bayer_matrix[dithindex];
-		*adith = machine().rand() & 7;
-		break;
-	case 7:
-		*cdith = s_bayer_matrix[dithindex];
-		*adith = 0;
-		break;
-	case 8:
-		*cdith = machine().rand() & 7;
-		*adith = s_magic_matrix[dithindex];
-		break;
-	case 9:
-		*cdith = machine().rand() & 7;
-		*adith = (~s_magic_matrix[dithindex]) & 7;
-		break;
-	case 10:
-		*cdith = machine().rand() & 7;
-		*adith = (*cdith + 17) & 7;
-		break;
-	case 11:
-		*cdith = machine().rand() & 7;
-		*adith = 0;
-		break;
-	case 12:
-		*cdith = 0;
-		*adith = s_bayer_matrix[dithindex];
-		break;
-	case 13:
-		*cdith = 0;
-		*adith = (~s_bayer_matrix[dithindex]) & 7;
-		break;
-	case 14:
-		*cdith = 0;
-		*adith = machine().rand() & 7;
-		break;
-	case 15:
-		*adith = *cdith = 0;
-		break;
+		cdith.set(0, BIT(noise, 9, 3), BIT(noise, 12, 3), BIT(noise, 15, 3));
+	}
+	else
+	{
+		cdith.set_all(entry);
+	}
+
+	switch (modes.alpha_dither_sel)
+	{
+		case 0: adith = entry; break;
+		case 1: adith = entry ^ 7; break;
+		case 2: adith = BIT(noise, 6, 3); break;
+		case 3: adith = 0; break;
 	}
 }
 
@@ -1145,7 +1094,7 @@ bool n64_rdp::z_compare(uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t sz, ui
 		oz = z_decompress(zcurpixel);
 		dzmem = dz_decompress(zcurpixel, dzcurpixel);
 		zval = RREADIDX16(zcurpixel);
-		rawdzmem = ((zval & 3) << 2) | ((((dzcurpixel) <= 0x3fffff) ? (m_hidden_bits[(dzcurpixel) ^ BYTE_ADDR_XOR]) : 0) & 3);
+		rawdzmem = ((zval & 3) << 2) | ((((dzcurpixel) <= MEM8_LIMIT) ? (m_hidden_bits[(dzcurpixel) ^ BYTE_ADDR_XOR]) : 0) & 3);
 	}
 	else
 	{
@@ -1158,6 +1107,7 @@ bool n64_rdp::z_compare(uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t sz, ui
 	userdata->m_dzpix_enc = dz_compress(dzpix & 0xffff);
 	userdata->m_shift_a = CLAMP(userdata->m_dzpix_enc - rawdzmem, 0, 4);
 	userdata->m_shift_b = CLAMP(rawdzmem - userdata->m_dzpix_enc, 0, 4);
+	userdata->m_dzmem_enc = rawdzmem;
 
 	int32_t precision_factor = (zval >> 13) & 0xf;
 	if (precision_factor < 3)
@@ -1182,7 +1132,7 @@ bool n64_rdp::z_compare(uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t sz, ui
 		dzmem = 0xffff;
 	}
 
-	uint32_t dznew = (dzmem > dzpix) ? dzmem : (uint32_t)dzpix;
+	uint32_t dznew = std::bit_floor(dzmem | dzpix);
 	uint32_t dznotshift = dznew;
 	dznew <<= 3;
 
@@ -1234,26 +1184,6 @@ bool n64_rdp::z_compare(uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t sz, ui
 	}
 
 	return false;
-}
-
-uint32_t n64_rdp::get_log2(uint32_t lod_clamp)
-{
-	if (lod_clamp < 2)
-	{
-		return 0;
-	}
-	else
-	{
-		for (int32_t i = 7; i > 0; i--)
-		{
-			if ((lod_clamp >> i) & 1)
-			{
-				return i;
-			}
-		}
-	}
-
-	return 0;
 }
 
 /*****************************************************************************/
@@ -1560,174 +1490,64 @@ static uint32_t leftcvghex(uint32_t x, uint32_t fmask)
 	return (covered & fmask);
 }
 
-static int32_t CLIP(int32_t value,int32_t min,int32_t max)
+// left and right: where the four quarter lines begin and end, already inside the scissor
+void n64_rdp::compute_cvg(rdp_span_aux& userdata, const int32_t* left, const int32_t* right, const bool* valid)
 {
-	if (value < min)
+	for (int32_t i = 0; i < 4; i++)
 	{
-		return min;
-	}
-	else if (value > max)
-	{
-		return max;
-	}
-	else
-	{
-		return value;
+		if (!valid[i] || (left[i] >= right[i]))
+		{
+			continue;
+		}
+
+		const int32_t first = left[i] >> 16;
+		const int32_t last = right[i] >> 16;
+		const uint32_t fmask = (i & 1) ? 5 : 0xa;
+		const int32_t maskshift = (i ^ 3) << 2;
+		if (first == last)
+		{
+			userdata.m_cvg[first] |= (leftcvghex(left[i], fmask) & rightcvghex(right[i], fmask)) << maskshift;
+			continue;
+		}
+		userdata.m_cvg[first] |= leftcvghex(left[i], fmask) << maskshift;
+		for (int32_t x = first + 1; x < last; x++)
+		{
+			userdata.m_cvg[x] |= fmask << maskshift;
+		}
+		userdata.m_cvg[last] |= rightcvghex(right[i], fmask) << maskshift;
 	}
 }
-
-void n64_rdp::compute_cvg_noflip(extent_t* spans, int32_t* majorx, int32_t* minorx, int32_t* majorxint, int32_t* minorxint, int32_t scanline, int32_t yh, int32_t yl, int32_t base)
-{
-	int32_t purgestart = 0xfff;
-	int32_t purgeend = 0;
-	const bool writablescanline = !(scanline & ~0x3ff);
-	const int32_t scanlinespx = scanline << 2;
-
-	if (!writablescanline) return;
-
-	for(int32_t i = 0; i < 4; i++)
-	{
-		if (minorxint[i] < purgestart)
-		{
-			purgestart = minorxint[i];
-		}
-		if (majorxint[i] > purgeend)
-		{
-			purgeend = majorxint[i];
-		}
-	}
-
-	purgestart = CLIP(purgestart, 0, 1023);
-	purgeend = CLIP(purgeend, 0, 1023);
-	int32_t length = purgeend - purgestart;
-
-	if (length < 0) return;
-
-	rdp_span_aux* userdata = (rdp_span_aux*)spans[scanline - base].userdata;
-	memset(&userdata->m_cvg[purgestart], 0, (length + 1) << 1);
-
-	for(int32_t i = 0; i < 4; i++)
-	{
-		int32_t minorcur = minorx[i];
-		int32_t majorcur = majorx[i];
-		int32_t minorcurint = minorxint[i];
-		int32_t majorcurint = majorxint[i];
-		length = majorcurint - minorcurint;
-
-		int32_t fmask = (i & 1) ? 5 : 0xa;
-		int32_t maskshift = (i ^ 3) << 2;
-		int32_t fmaskshifted = fmask << maskshift;
-		int32_t fleft = CLIP(minorcurint + 1, 0, 647);
-		int32_t fright = CLIP(majorcurint - 1, 0, 647);
-		bool valid_y = ((scanlinespx + i) >= yh && (scanlinespx + i) < yl);
-		if (valid_y && length >= 0)
-		{
-			if (minorcurint != majorcurint)
-			{
-				if (!(minorcurint & ~0x3ff))
-				{
-					userdata->m_cvg[minorcurint] |= (leftcvghex(minorcur, fmask) << maskshift);
-				}
-				if (!(majorcurint & ~0x3ff))
-				{
-					userdata->m_cvg[majorcurint] |= (rightcvghex(majorcur, fmask) << maskshift);
-				}
-			}
-			else
-			{
-				if (!(majorcurint & ~0x3ff))
-				{
-					int32_t samecvg = leftcvghex(minorcur, fmask) & rightcvghex(majorcur, fmask);
-					userdata->m_cvg[majorcurint] |= (samecvg << maskshift);
-				}
-			}
-			for (; fleft <= fright; fleft++)
-			{
-				userdata->m_cvg[fleft] |= fmaskshifted;
-			}
-		}
-	}
-}
-
-void n64_rdp::compute_cvg_flip(extent_t* spans, int32_t* majorx, int32_t* minorx, int32_t* majorxint, int32_t* minorxint, int32_t scanline, int32_t yh, int32_t yl, int32_t base)
-{
-	int32_t purgestart = 0xfff;
-	int32_t purgeend = 0;
-	const bool writablescanline = !(scanline & ~0x3ff);
-	const int32_t scanlinespx = scanline << 2;
-
-	if(!writablescanline) return;
-
-	for(int32_t i = 0; i < 4; i++)
-	{
-		if (majorxint[i] < purgestart)
-		{
-			purgestart = majorxint[i];
-		}
-		if (minorxint[i] > purgeend)
-		{
-			purgeend = minorxint[i];
-		}
-	}
-
-	purgestart = CLIP(purgestart, 0, 1023);
-	purgeend = CLIP(purgeend, 0, 1023);
-
-	int32_t length = purgeend - purgestart;
-
-	if (length < 0) return;
-
-	rdp_span_aux* userdata = (rdp_span_aux*)spans[scanline - base].userdata;
-	memset(&userdata->m_cvg[purgestart], 0, (length + 1) << 1);
-
-	for(int32_t i = 0; i < 4; i++)
-	{
-		int32_t minorcur = minorx[i];
-		int32_t majorcur = majorx[i];
-		int32_t minorcurint = minorxint[i];
-		int32_t majorcurint = majorxint[i];
-		length = minorcurint - majorcurint;
-
-		int32_t fmask = (i & 1) ? 5 : 0xa;
-		int32_t maskshift = (i ^ 3) << 2;
-		int32_t fmaskshifted = fmask << maskshift;
-		int32_t fleft = CLIP(majorcurint + 1, 0, 647);
-		int32_t fright = CLIP(minorcurint - 1, 0, 647);
-		bool valid_y = ((scanlinespx + i) >= yh && (scanlinespx + i) < yl);
-		if (valid_y && length >= 0)
-		{
-			if (minorcurint != majorcurint)
-			{
-				if (!(minorcurint & ~0x3ff))
-				{
-					userdata->m_cvg[minorcurint] |= (rightcvghex(minorcur, fmask) << maskshift);
-				}
-				if (!(majorcurint & ~0x3ff))
-				{
-					userdata->m_cvg[majorcurint] |= (leftcvghex(majorcur, fmask) << maskshift);
-				}
-			}
-			else
-			{
-				if (!(majorcurint & ~0x3ff))
-				{
-					int32_t samecvg = rightcvghex(minorcur, fmask) & leftcvghex(majorcur, fmask);
-					userdata->m_cvg[majorcurint] |= (samecvg << maskshift);
-				}
-			}
-			for (; fleft <= fright; fleft++)
-			{
-				userdata->m_cvg[fleft] |= fmaskshifted;
-			}
-		}
-	}
-}
-
-#define SIGN(x, numb)   (((x) & ((1 << numb) - 1)) | -((x) & (1 << (numb - 1))))
 
 void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zbuffer, bool rect)
 {
-	const uint64_t* cmd_data = rect ? m_temp_rect_data : cmd_buf;
+	// Edges, then eight words of shade, eight of texture and two of Z.  A triangle without one of these gets its own first
+	// word for each of the words that are missing.
+	constexpr int32_t shade_base = 4;
+	constexpr int32_t texture_base = 12;
+	constexpr int32_t zbuffer_base = 20;
+	uint64_t full_cmd[22];
+	const uint64_t* cmd_data = m_temp_rect_data;
+	if (!rect)
+	{
+		const uint64_t* source = cmd_buf + 4;
+		std::copy_n(cmd_buf, 4, full_cmd);
+		std::fill(std::begin(full_cmd) + 4, std::end(full_cmd), cmd_buf[0]);
+		if (shade)
+		{
+			std::copy_n(source, 8, &full_cmd[shade_base]);
+			source += 8;
+		}
+		if (texture)
+		{
+			std::copy_n(source, 8, &full_cmd[texture_base]);
+			source += 8;
+		}
+		if (zbuffer)
+		{
+			std::copy_n(source, 2, &full_cmd[zbuffer_base]);
+		}
+		cmd_data = full_cmd;
+	}
 	const uint64_t w1 = cmd_data[0];
 
 	int32_t flip = int32_t(w1 >> 55) & 1;
@@ -1738,24 +1558,6 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 	int32_t dsdeh = 0, dtdeh = 0, dwdeh = 0, drdeh = 0, dgdeh = 0, dbdeh = 0, dadeh = 0, dzdeh = 0;
 	int32_t dsdxh = 0, dtdxh = 0, dwdxh = 0, drdxh = 0, dgdxh = 0, dbdxh = 0, dadxh = 0, dzdxh = 0;
 	int32_t dsdyh = 0, dtdyh = 0, dwdyh = 0, drdyh = 0, dgdyh = 0, dbdyh = 0, dadyh = 0, dzdyh = 0;
-
-	int32_t maxxmx = 0; // maxxmx / minxhx very opaque names, consider re-naming
-	int32_t minxmx = 0;
-	int32_t maxxhx = 0;
-	int32_t minxhx = 0;
-
-	int32_t shade_base = 4;
-	int32_t texture_base = 4;
-	int32_t zbuffer_base = 4;
-	if(shade)
-	{
-		texture_base += 8;
-		zbuffer_base += 8;
-	}
-	if(texture)
-	{
-		zbuffer_base += 8;
-	}
 
 	uint64_t w2 = cmd_data[1];
 	uint64_t w3 = cmd_data[2];
@@ -1776,9 +1578,11 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 	if (ym & 0x2000)  ym |= 0xffffc000;
 	if (yh & 0x2000)  yh |= 0xffffc000;
 
-	if (xl & 0x20000000)  xl |= 0xc0000000;
-	if (xm & 0x20000000)  xm |= 0xc0000000;
-	if (xh & 0x20000000)  xh |= 0xc0000000;
+	// edges have 28 bits, and come back in from the other side if they run out of them
+	auto const wrap_edge = [] (int32_t x) { return int32_t(uint32_t(x) << 4) >> 4; };
+	xl = wrap_edge(xl);
+	xm = wrap_edge(xm);
+	xh = wrap_edge(xh);
 
 	int32_t r    = int32_t(((cmd_data[shade_base] >> 32) & 0xffff0000) | ((cmd_data[shade_base + 2] >> 48) & 0x0000ffff));
 	int32_t g    = int32_t(((cmd_data[shade_base] >> 16) & 0xffff0000) | ((cmd_data[shade_base + 2] >> 32) & 0x0000ffff));
@@ -1834,11 +1638,13 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 	m_span_base.m_span_dg = dgdx & ~0x1f;
 	m_span_base.m_span_db = dbdx & ~0x1f;
 	m_span_base.m_span_da = dadx & ~0x1f;
-	m_span_base.m_span_ds = dsdx;
-	m_span_base.m_span_dt = dtdx;
-	m_span_base.m_span_dw = dwdx;
+	m_span_base.m_span_ds = dsdx & ~0x1f;
+	m_span_base.m_span_dt = dtdx & ~0x1f;
+	m_span_base.m_span_dw = dwdx & ~0x1f;
 	m_span_base.m_span_dz = m_other_modes.z_source_sel ? 0 : dzdx;
-	m_span_base.m_span_dymax = 0;
+	m_span_base.m_span_dsdy = dsdy & ~0x7fff;
+	m_span_base.m_span_dtdy = dtdy & ~0x7fff;
+	m_span_base.m_span_dwdy = dwdy & ~0x7fff;
 	m_span_base.m_span_dzpix = m_dzpix_normalize[temp_dzpix & 0xffff];
 
 	int32_t xleft_inc = (dxmdy >> 2) & ~1;
@@ -1875,48 +1681,40 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 		dsdiff = dtdiff = dwdiff = drdiff = dgdiff = dbdiff = dadiff = dzdiff = 0;
 	}
 
-	dsdxh = dsdx >> 8;
-	dtdxh = dtdx >> 8;
-	dwdxh = dwdx >> 8;
-	drdxh = drdx >> 8;
-	dgdxh = dgdx >> 8;
-	dbdxh = dbdx >> 8;
-	dadxh = dadx >> 8;
-	dzdxh = dzdx >> 8;
+	dsdxh = (dsdx >> 8) & ~1;
+	dtdxh = (dtdx >> 8) & ~1;
+	dwdxh = (dwdx >> 8) & ~1;
+	drdxh = (drdx >> 8) & ~1;
+	dgdxh = (dgdx >> 8) & ~1;
+	dbdxh = (dbdx >> 8) & ~1;
+	dadxh = (dadx >> 8) & ~1;
+	dzdxh = (dzdx >> 8) & ~1;
 
 	const int32_t ycur = yh & ~3;
 	const int32_t ylfar = yl | 3;
 	const int32_t ldflag = (sign_dxhdy ^ flip) ? 0 : 3;
-	int32_t majorx[4];
-	int32_t minorx[4];
-	int32_t majorxint[4];
-	int32_t minorxint[4];
-
-	int32_t xfrac = ((xright >> 8) & 0xff);
-
+	// the scissor in quarter lines and in the edges' units
 	const int32_t clipy1 = m_scissor.m_yh;
 	const int32_t clipy2 = m_scissor.m_yl;
+	const int32_t clipx1 = m_scissor.m_xh << 14;
+	const int32_t clipx2 = m_scissor.m_xl << 14;
 
 	// Trivial reject
-	if((ycur >> 2) >= clipy2 && (ylfar >> 2) >= clipy2)
-	{
-		return;
-	}
-	if((ycur >> 2) < clipy1 && (ylfar >> 2) < clipy1)
+	if ((ycur >= clipy2) || (ylfar < clipy1))
 	{
 		return;
 	}
 
-	bool new_object = true;
+	// in copy mode, a line starts with the same texel wherever it starts inside of a pixel
+	const bool copy = m_other_modes.cycle_type == CYCLE_TYPE_COPY;
+
 	rdp_poly_state* object = nullptr;
-	bool valid = false;
+	rdp_span_aux* previous = nullptr;   // the line above, if it has pixels
+	int32_t left[4];
+	int32_t right[4];
+	bool valid[4];
 
-	int32_t* minx = flip ? &minxhx : &minxmx;
-	int32_t* maxx = flip ? &maxxmx : &maxxhx;
-	int32_t* startx = flip ? maxx : minx;
-	int32_t* endx = flip ? minx : maxx;
-
-	for (int32_t k = ycur; k <= ylfar; k++)
+	for (int32_t k = ycur; (k <= ylfar) && ((k >> 2) <= ((clipy2 - 1) >> 2)); k++)
 	{
 		if (k == ym)
 		{
@@ -1924,119 +1722,135 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 			xleft_inc = (dxldy >> 2) & ~1;
 		}
 
-		const int32_t xstart = xleft >> 16;
-		const int32_t xend = xright >> 16;
-		const int32_t j = k >> 2;
 		const int32_t spanidx = (k - ycur) >> 2;
-		const int32_t  spix = k & 3;
-		bool valid_y = !(k < yh || k >= yl);
+		const int32_t spix = k & 3;
 
-		if (spanidx >= 0 && spanidx < 4096)
+		if ((spanidx < 4096) && ((k >> 2) >= (clipy1 >> 2)))
 		{
-			majorxint[spix] = xend;
-			minorxint[spix] = xstart;
-			majorx[spix] = xright;
-			minorx[spix] = xleft;
+			left[spix] = flip ? xright : xleft;
+			right[spix] = flip ? xleft : xright;
+			valid[spix] = (k >= yh) && (k < yl) && (k >= clipy1) && (k < clipy2);
 
 			if (spix == 0)
 			{
-				*maxx = 0;
-				*minx = 0xfff;
-			}
-
-			if (valid_y)
-			{
-				if (flip)
-				{
-					*maxx = std::max(xstart, *maxx);
-					*minx = std::min(xend, *minx);
-				}
-				else
-				{
-					*minx = std::min(xstart, *minx);
-					*maxx = std::max(xend, *maxx);
-				}
-			}
-
-			if (spix == 0)
-			{
-				if(new_object)
+				if (!object)
 				{
 					object = &object_data().next();
-					memcpy(object->m_tmem, m_tmem.get(), 0x1000);
-					new_object = false;
+					std::copy_n(m_tmem.get(), 0x1000, object->m_tmem);
 				}
 
-				spans[spanidx].userdata = (void*)((uint8_t*)m_aux_buf.get() + m_aux_buf_ptr);
-				valid = true;
-				m_aux_buf_ptr += sizeof(rdp_span_aux);
-
-				if(m_aux_buf_ptr >= EXTENT_AUX_COUNT)
+				if ((m_aux_buf_ptr + sizeof(rdp_span_aux)) > EXTENT_AUX_COUNT)
 				{
 					fatalerror("n64_rdp::draw_triangle: span aux buffer overflow\n");
 				}
-
-				rdp_span_aux* userdata = (rdp_span_aux*)spans[spanidx].userdata;
-				memcpy(&userdata->m_combine, &m_combine, sizeof(combine_modes_t));
-				userdata->m_tmem = object->m_tmem;
+				rdp_span_aux* const userdata = reinterpret_cast<rdp_span_aux*>(m_aux_buf.get() + m_aux_buf_ptr);
+				m_aux_buf_ptr += sizeof(rdp_span_aux);
+				spans[spanidx].userdata = userdata;
 
 				userdata->m_blend_color = m_blend_color;
 				userdata->m_prim_color = m_prim_color;
 				userdata->m_env_color = m_env_color;
 				userdata->m_fog_color = m_fog_color;
-				userdata->m_prim_alpha = m_prim_alpha;
-				userdata->m_env_alpha = m_env_alpha;
+				userdata->m_key_center = m_key_center;
 				userdata->m_key_scale = m_key_scale;
-				userdata->m_lod_fraction = m_lod_fraction;
+				userdata->m_key_width = m_key_width;
 				userdata->m_prim_lod_fraction = m_prim_lod_fraction;
 				userdata->m_k4 = m_k4;
 				userdata->m_k5 = m_k5;
 
-				// Setup blender data for this scanline
-				set_blender_input(0, 0, &userdata->m_color_inputs.blender1a_rgb[0], &userdata->m_color_inputs.blender1b_a[0], m_other_modes.blend_m1a_0, m_other_modes.blend_m1b_0, userdata);
-				set_blender_input(0, 1, &userdata->m_color_inputs.blender2a_rgb[0], &userdata->m_color_inputs.blender2b_a[0], m_other_modes.blend_m2a_0, m_other_modes.blend_m2b_0, userdata);
-				set_blender_input(1, 0, &userdata->m_color_inputs.blender1a_rgb[1], &userdata->m_color_inputs.blender1b_a[1], m_other_modes.blend_m1a_1, m_other_modes.blend_m1b_1, userdata);
-				set_blender_input(1, 1, &userdata->m_color_inputs.blender2a_rgb[1], &userdata->m_color_inputs.blender2b_a[1], m_other_modes.blend_m2a_1, m_other_modes.blend_m2b_1, userdata);
-
 				// Setup color combiner data for this scanline
-				set_suba_input_rgb(&userdata->m_color_inputs.combiner_rgbsub_a[0], m_combine.sub_a_rgb0, userdata);
-				set_subb_input_rgb(&userdata->m_color_inputs.combiner_rgbsub_b[0], m_combine.sub_b_rgb0, userdata);
-				set_mul_input_rgb(&userdata->m_color_inputs.combiner_rgbmul[0], m_combine.mul_rgb0, userdata);
-				set_add_input_rgb(&userdata->m_color_inputs.combiner_rgbadd[0], m_combine.add_rgb0, userdata);
-				set_sub_input_alpha(&userdata->m_color_inputs.combiner_alphasub_a[0], m_combine.sub_a_a0, userdata);
-				set_sub_input_alpha(&userdata->m_color_inputs.combiner_alphasub_b[0], m_combine.sub_b_a0, userdata);
-				set_mul_input_alpha(&userdata->m_color_inputs.combiner_alphamul[0], m_combine.mul_a0, userdata);
-				set_sub_input_alpha(&userdata->m_color_inputs.combiner_alphaadd[0], m_combine.add_a0, userdata);
+				color_inputs_t& inputs = userdata->m_color_inputs;
+				set_suba_input_rgb(&inputs.combiner_rgbsub_a[0], m_combine.sub_a_rgb0, userdata);
+				set_subb_input_rgb(&inputs.combiner_rgbsub_b[0], m_combine.sub_b_rgb0, userdata);
+				set_mul_input_rgb(&inputs.combiner_rgbmul[0], m_combine.mul_rgb0, userdata);
+				set_add_input_rgb(&inputs.combiner_rgbadd[0], m_combine.add_rgb0, userdata);
+				set_sub_input_alpha(&inputs.combiner_alphasub_a[0], m_combine.sub_a_a0, userdata);
+				set_sub_input_alpha(&inputs.combiner_alphasub_b[0], m_combine.sub_b_a0, userdata);
+				set_mul_input_alpha(&inputs.combiner_alphamul[0], m_combine.mul_a0, userdata);
+				set_sub_input_alpha(&inputs.combiner_alphaadd[0], m_combine.add_a0, userdata);
+				inputs.combiner_rgbmul_alpha[0] = (m_combine.mul_rgb0 >= 7) && (m_combine.mul_rgb0 <= 12);
 
-				set_suba_input_rgb(&userdata->m_color_inputs.combiner_rgbsub_a[1], m_combine.sub_a_rgb1, userdata);
-				set_subb_input_rgb(&userdata->m_color_inputs.combiner_rgbsub_b[1], m_combine.sub_b_rgb1, userdata);
-				set_mul_input_rgb(&userdata->m_color_inputs.combiner_rgbmul[1], m_combine.mul_rgb1, userdata);
-				set_add_input_rgb(&userdata->m_color_inputs.combiner_rgbadd[1], m_combine.add_rgb1, userdata);
-				set_sub_input_alpha(&userdata->m_color_inputs.combiner_alphasub_a[1], m_combine.sub_a_a1, userdata);
-				set_sub_input_alpha(&userdata->m_color_inputs.combiner_alphasub_b[1], m_combine.sub_b_a1, userdata);
-				set_mul_input_alpha(&userdata->m_color_inputs.combiner_alphamul[1], m_combine.mul_a1, userdata);
-				set_sub_input_alpha(&userdata->m_color_inputs.combiner_alphaadd[1], m_combine.add_a1, userdata);
+				set_suba_input_rgb(&inputs.combiner_rgbsub_a[1], m_combine.sub_a_rgb1, userdata);
+				set_subb_input_rgb(&inputs.combiner_rgbsub_b[1], m_combine.sub_b_rgb1, userdata);
+				set_mul_input_rgb(&inputs.combiner_rgbmul[1], m_combine.mul_rgb1, userdata);
+				set_add_input_rgb(&inputs.combiner_rgbadd[1], m_combine.add_rgb1, userdata);
+				set_sub_input_alpha(&inputs.combiner_alphasub_a[1], m_combine.sub_a_a1, userdata);
+				set_sub_input_alpha(&inputs.combiner_alphasub_b[1], m_combine.sub_b_a1, userdata);
+				set_mul_input_alpha(&inputs.combiner_alphamul[1], m_combine.mul_a1, userdata);
+				set_sub_input_alpha(&inputs.combiner_alphaadd[1], m_combine.add_a1, userdata);
+				inputs.combiner_rgbmul_alpha[1] = (m_combine.mul_rgb1 >= 7) && (m_combine.mul_rgb1 <= 12);
+			}
+
+			rdp_span_aux* const userdata = reinterpret_cast<rdp_span_aux*>(spans[spanidx].userdata);
+
+			if (spix == ldflag)
+			{
+				const int32_t xfrac = copy ? 0 : ((xright >> 8) & 0xff);
+				auto const start = [xfrac] (int32_t value, int32_t diff, int32_t dxh) { return int32_t(((uint32_t(value) & ~0x1ff) + diff - (xfrac * dxh)) & ~0x3ff); };
+				userdata->m_start_x = xright >> 16;
+				spans[spanidx].param[SPAN_R].start = start(r, drdiff, drdxh);
+				spans[spanidx].param[SPAN_G].start = start(g, dgdiff, dgdxh);
+				spans[spanidx].param[SPAN_B].start = start(b, dbdiff, dbdxh);
+				spans[spanidx].param[SPAN_A].start = start(a, dadiff, dadxh);
+				spans[spanidx].param[SPAN_S].start = start(s, dsdiff, dsdxh);
+				spans[spanidx].param[SPAN_T].start = start(t, dtdiff, dtdxh);
+				spans[spanidx].param[SPAN_W].start = start(w, dwdiff, dwdxh);
+				spans[spanidx].param[SPAN_Z].start = start(z, dzdiff, dzdxh);
 			}
 
 			if (spix == 3)
 			{
-				spans[spanidx].startx = *startx;
-				spans[spanidx].stopx = *endx;
-				((this)->*(m_compute_cvg[flip]))(spans, majorx, minorx, majorxint, minorxint, j, yh, yl, ycur >> 2);
-			}
+				// A line that is wholly beside the scissor is left out.  Quarter lines above and below the shape count for that.
+				bool beside_left = true;
+				bool beside_right = true;
+				bool visible = false;
+				int32_t first = 0x3ff;
+				int32_t last = 0;
+				for (int32_t i = 0; i < 4; i++)
+				{
+					beside_left = beside_left && (right[i] < clipx1);
+					beside_right = beside_right && (left[i] >= clipx2);
 
-			if (spix == ldflag)
-			{
-				((rdp_span_aux*)spans[spanidx].userdata)->m_unscissored_rx = xend;
-				xfrac = ((xright >> 8) & 0xff);
-				spans[spanidx].param[SPAN_R].start = ((r >> 9) << 9) + drdiff - (xfrac * drdxh);
-				spans[spanidx].param[SPAN_G].start = ((g >> 9) << 9) + dgdiff - (xfrac * dgdxh);
-				spans[spanidx].param[SPAN_B].start = ((b >> 9) << 9) + dbdiff - (xfrac * dbdxh);
-				spans[spanidx].param[SPAN_A].start = ((a >> 9) << 9) + dadiff - (xfrac * dadxh);
-				spans[spanidx].param[SPAN_S].start = (((s >> 9) << 9)  + dsdiff - (xfrac * dsdxh)) & ~0x1f;
-				spans[spanidx].param[SPAN_T].start = (((t >> 9) << 9)  + dtdiff - (xfrac * dtdxh)) & ~0x1f;
-				spans[spanidx].param[SPAN_W].start = (((w >> 9) << 9)  + dwdiff - (xfrac * dwdxh)) & ~0x1f;
-				spans[spanidx].param[SPAN_Z].start = ((z >> 9) << 9)  + dzdiff - (xfrac * dzdxh);
+					// quarter lines with crossed edges don't count, but that's only noticed in whole quarter pixels
+					valid[i] = valid[i] && ((left[i] >> 14) <= (right[i] >> 14));
+					if (valid[i])
+					{
+						// (not std::clamp, as the scissor can be turned around)
+						left[i] = std::min(std::max(left[i], clipx1), clipx2);
+						right[i] = std::min(std::max(right[i], clipx1), clipx2);
+						first = std::min(first, left[i] >> 16);
+						last = std::max(last, right[i] >> 16);
+						visible = true;
+					}
+				}
+				const int32_t scanline = k >> 2;
+				if (beside_left || beside_right || (scanline < 0) || (first > last) || (m_scissor.m_field && ((scanline & 1) != (m_scissor.m_odd ? 1 : 0))))
+				{
+					visible = false;
+				}
+
+				userdata->m_visible = visible;
+				userdata->m_has_next_line = false;
+				if (visible)
+				{
+					spans[spanidx].startx = flip ? last : first;
+					spans[spanidx].stopx = flip ? first : last;
+					std::fill(&userdata->m_cvg[first], &userdata->m_cvg[last] + 1, 0);
+					compute_cvg(*userdata, left, right, valid);
+
+					if (previous)
+					{
+						previous->m_has_next_line = true;
+						previous->m_next_line_stw[0] = spans[spanidx].param[SPAN_S].start;
+						previous->m_next_line_stw[1] = spans[spanidx].param[SPAN_T].start;
+						previous->m_next_line_stw[2] = spans[spanidx].param[SPAN_W].start;
+					}
+				}
+				else
+				{
+					spans[spanidx].startx = spans[spanidx].stopx = 0;
+				}
+				previous = visible ? userdata : nullptr;
 			}
 		}
 
@@ -2051,13 +1865,13 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 			w += dwde;
 			z += dzde;
 		}
-		xleft += xleft_inc;
-		xright += xright_inc;
+		xleft = wrap_edge(xleft + xleft_inc);
+		xright = wrap_edge(xright + xright_inc);
 	}
 
-	if(!new_object && valid)
+	if (object)
 	{
-		render_spans(yh >> 2, yl >> 2, tilenum, flip ? true : false, spans, rect, object);
+		render_spans(ycur >> 2, ylfar >> 2, tilenum, flip ? true : false, spans, rect, object);
 	}
 	m_aux_buf_ptr = 0;  // Spans can be reused once render completes
 	//wait("draw_triangle");
@@ -2072,7 +1886,6 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 void n64_rdp::triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zbuffer)
 {
 	draw_triangle(cmd_buf, shade, texture, zbuffer, false);
-	m_pipe_clean = false;
 }
 
 void n64_rdp::cmd_tex_rect(uint64_t *cmd_buf)
@@ -2113,7 +1926,7 @@ void n64_rdp::cmd_tex_rect(uint64_t *cmd_buf)
 	ewdata[17] = ((dtdy >> 5) & 0xffff) << 32;                  // dsdy, dtdy, dwdy (0)
 	ewdata[18] = ((dtdy & 0x1f) << 11) << 32;                   // dsde frac, dtde frac, dwde frac (0)
 	ewdata[19] = ((dtdy & 0x1f) << 11) << 32;                   // dsdy frac, dtdy frac, dwdy frac (0)
-	// ewdata[40-43] = 0;                                       // depth
+	ewdata[20] = ewdata[21] = 0;                                // depth
 
 	draw_triangle(cmd_buf, true, true, false, true);
 }
@@ -2156,6 +1969,7 @@ void n64_rdp::cmd_tex_rect_flip(uint64_t *cmd_buf)
 	ewdata[17] = (dsdx >> 5) << 48;                             // dsdy, dtdy, dwdy (0)
 	ewdata[18] = (dsdx & 0x1f) << 59;                           // dsde frac, dtde frac, dwde frac (0)
 	ewdata[19] = (dsdx & 0x1f) << 59;                           // dsdy frac, dtdy frac, dwdy frac (0)
+	ewdata[20] = ewdata[21] = 0;                                // depth
 
 	draw_triangle(cmd_buf, true, true, false, true);
 }
@@ -2183,13 +1997,21 @@ void n64_rdp::cmd_sync_full(uint64_t *cmd_buf)
 
 void n64_rdp::cmd_set_key_gb(uint64_t *cmd_buf)
 {
-	m_key_scale.set_b(uint32_t(cmd_buf[0] >>  0) & 0xff);
-	m_key_scale.set_g(uint32_t(cmd_buf[0] >> 16) & 0xff);
+	const uint64_t w1 = cmd_buf[0];
+	m_key_width.set_g(uint32_t(w1 >> 44) & 0xfff);
+	m_key_width.set_b(uint32_t(w1 >> 32) & 0xfff);
+	m_key_center.set_g(uint32_t(w1 >> 24) & 0xff);
+	m_key_scale.set_g(uint32_t(w1 >> 16) & 0xff);
+	m_key_center.set_b(uint32_t(w1 >>  8) & 0xff);
+	m_key_scale.set_b(uint32_t(w1 >>  0) & 0xff);
 }
 
 void n64_rdp::cmd_set_key_r(uint64_t *cmd_buf)
 {
-	m_key_scale.set_r(uint32_t(cmd_buf[0] & 0xff));
+	const uint64_t w1 = cmd_buf[0];
+	m_key_width.set_r(uint32_t(w1 >> 16) & 0xfff);
+	m_key_center.set_r(uint32_t(w1 >>  8) & 0xff);
+	m_key_scale.set_r(uint32_t(w1 >>  0) & 0xff);
 }
 
 void n64_rdp::cmd_set_fill_color32(uint64_t *cmd_buf)
@@ -2202,39 +2024,32 @@ void n64_rdp::cmd_set_convert(uint64_t *cmd_buf)
 {
 	const uint64_t w1 = cmd_buf[0];
 
-	if(!m_pipe_clean) { m_pipe_clean = true; wait("SetConvert"); }
-	int32_t k0 = int32_t(w1 >> 45) & 0x1ff;
-	int32_t k1 = int32_t(w1 >> 36) & 0x1ff;
-	int32_t k2 = int32_t(w1 >> 27) & 0x1ff;
-	int32_t k3 = int32_t(w1 >> 18) & 0x1ff;
-	int32_t k4 = int32_t(w1 >>  9) & 0x1ff;
-	int32_t k5 = int32_t(w1 >>  0) & 0x1ff;
-
-	k0 = (SIGN9(k0) << 1) + 1;
-	k1 = (SIGN9(k1) << 1) + 1;
-	k2 = (SIGN9(k2) << 1) + 1;
-	k3 = (SIGN9(k3) << 1) + 1;
-
-	set_yuv_factors(rgbaint_t(0, k0, k2, 0), rgbaint_t(0, 0, k1, k3), rgbaint_t(k4, k4, k4, k4), rgbaint_t(k5, k5, k5, k5));
+	for (int32_t i = 0; i < 4; i++)
+	{
+		const int32_t k = int32_t(w1 >> (45 - (i * 9))) & 0x1ff;
+		m_convert[i] = (int32_t(SIGN9(k)) << 1) + 1;
+	}
+	m_k4.set_all(int32_t(w1 >> 9) & 0x1ff);
+	m_k5.set_all(int32_t(w1 >> 0) & 0x1ff);
 }
 
 void n64_rdp::cmd_set_scissor(uint64_t *cmd_buf)
 {
 	const uint64_t w1 = cmd_buf[0];
 
-	m_scissor.m_xh = ((w1 >> 44) & 0xfff) >> 2;
-	m_scissor.m_yh = ((w1 >> 32) & 0xfff) >> 2;
-	m_scissor.m_xl = ((w1 >> 12) & 0xfff) >> 2;
-	m_scissor.m_yl = ((w1 >>  0) & 0xfff) >> 2;
-
-	// TODO: handle f & o?
+	m_scissor.m_xh = (w1 >> 44) & 0xfff;
+	m_scissor.m_yh = (w1 >> 32) & 0xfff;
+	m_scissor.m_field = BIT(w1, 25);
+	m_scissor.m_odd = BIT(w1, 24);
+	m_scissor.m_xl = (w1 >> 12) & 0xfff;
+	m_scissor.m_yl = (w1 >>  0) & 0xfff;
 }
 
 void n64_rdp::cmd_set_prim_depth(uint64_t *cmd_buf)
 {
 	const uint64_t w1 = cmd_buf[0];
 	m_misc_state.m_primitive_z = (uint16_t)(w1 >> 16) & 0x7fff;
-	m_misc_state.m_primitive_dz = (uint16_t)(w1 >> 32);
+	m_misc_state.m_primitive_dz = uint16_t(w1);
 }
 
 void n64_rdp::cmd_set_other_modes(uint64_t *cmd_buf)
@@ -2265,7 +2080,6 @@ void n64_rdp::cmd_set_other_modes(uint64_t *cmd_buf)
 	m_other_modes.blend_m2b_0      = (w1 >> 18) & 0x3; // 00
 	m_other_modes.blend_m2b_1      = (w1 >> 16) & 0x3; // 01
 	m_other_modes.force_blend      = (w1 >> 14) & 1; // 0
-	m_other_modes.blend_shift      = m_other_modes.force_blend ? 5 : 2;
 	m_other_modes.alpha_cvg_select = (w1 >> 13) & 1; // 1
 	m_other_modes.cvg_times_alpha  = (w1 >> 12) & 1; // 0
 	m_other_modes.z_mode           = (w1 >> 10) & 0x3; // 00
@@ -2281,484 +2095,179 @@ void n64_rdp::cmd_set_other_modes(uint64_t *cmd_buf)
 	m_other_modes.alpha_dither_mode = (m_other_modes.alpha_compare_en << 1) | m_other_modes.dither_alpha_en;
 }
 
-void n64_rdp::cmd_load_tlut(uint64_t *cmd_buf)
+// Put 64 bits into TMEM.  Odd lines have the two halves swapped, and 32-bit RGBA and YUV have half of it in the upper half
+// of TMEM.  s counts 16-bit words.
+void n64_rdp::store_tmem(const n64_tile_t& tile, uint32_t line, uint32_t s, const uint16_t (&words)[4])
 {
-	//wait("LoadTLUT");
-	n64_tile_t* tile = m_tiles;
-	const uint64_t w1 = cmd_buf[0];
+	uint16_t* const tmem = get_tmem16();
+	const uint32_t odd = (line & 1) << 1;
+	const uint32_t start = ((((tile.line * (line & 0xff)) & 0x1ff) + tile.tmem) << 2) + (s & 0x7ff);
+	const uint32_t first = start & 0x7fd;
 
-	const int32_t tilenum = (w1 >> 24) & 0x7;
-	const int32_t sl = tile[tilenum].sl = int32_t(w1 >> 44) & 0xfff;
-	const int32_t tl = tile[tilenum].tl = int32_t(w1 >> 32) & 0xfff;
-	const int32_t sh = tile[tilenum].sh = int32_t(w1 >> 12) & 0xfff;
-	const int32_t th = tile[tilenum].th = int32_t(w1 >>  0) & 0xfff;
-
-	if (tl != th)
+	// of the four memories, each 16 bits wide, that take a word each
+	uint32_t places[4];
+	for (uint32_t i = 0; i < 4; i++)
 	{
-		fatalerror("Load tlut: tl=%d, th=%d\n",tl,th);
+		const uint32_t place = ((first + i) & 0x7ff) ^ odd;
+		places[place & 3] = place & 0x3ff;
 	}
+
+	const bool yuv = tile.format == FORMAT_YUV;
+	if (yuv || ((tile.format == FORMAT_RGBA) && (tile.size == PIXEL_SIZE_32BIT)))
+	{
+		const uint32_t* const pair = &places[(BIT(s, 1) != (line & 1)) ? 2 : 0];
+		for (uint32_t i = 0; i < 2; i++)
+		{
+			const uint16_t w0 = words[i << 1];
+			const uint16_t w1 = words[(i << 1) + 1];
+			tmem[pair[i] ^ WORD_ADDR_XOR] = yuv ? ((w0 & 0xff00) | (w1 >> 8)) : w0;
+			tmem[(pair[i] | 0x400) ^ WORD_ADDR_XOR] = yuv ? ((w0 << 8) | (w1 & 0xff)) : w1;
+		}
+	}
+	else
+	{
+		for (uint32_t i = 0; i < 4; i++)
+		{
+			tmem[(places[i] | (first & 0x400)) ^ WORD_ADDR_XOR] = words[i ^ odd];
+		}
+	}
+}
+
+// All loads take 64 bits at a time.  The image's size says how many texels that is, the tile's size and format where they go.
+// What's left of the last 64 bits of a row is filled up with what comes next in memory.  th is DxT for a block.
+void n64_rdp::load_tmem(uint32_t tilenum, int32_t sl, int32_t tl, int32_t sh, int32_t th, bool block, bool tlut)
+{
+	n64_tile_t& tile = m_tiles[tilenum];
+	tile.s.lo = sl;
+	tile.t.lo = tl;
+	tile.s.hi = sh;
+	tile.t.hi = th;
+
+	// a block's S has a sign in its twelve bits
+	if (block ? ((sh ^ 0x800) < (sl ^ 0x800)) : ((sh < sl) || ((th | 3) <= tl)))
+	{
+		return;
+	}
+
+	const int32_t size = m_misc_state.m_ti_size;
+	const int32_t texels = tlut ? 1 : (16 >> size);     // in 64 bits; a colour of a palette is stored four times
+	const int32_t count = ((block ? (sh - sl) : ((sh >> 2) - (sl >> 2))) + 1) & 0xfff;
+	const int32_t first_row = block ? (tl & 0x3ff) : (tl >> 2);
+	const int32_t last_row = block ? first_row : (th >> 2);
+	const int32_t first_texel = block ? sl : (sl >> 2);
+
+	auto const read16 = [this] (uint32_t address) -> uint16_t
+	{
+		if (!(address & 1))
+		{
+			return U_RREADIDX16((address >> 1) & MEM16_LIMIT);
+		}
+		return (U_RREADADDR8(address & MEM8_LIMIT) << 8) | U_RREADADDR8((address + 1) & MEM8_LIMIT);
+	};
 
 	m_capture.data_begin();
 
-	const int32_t count = ((sh >> 2) - (sl >> 2) + 1) << 2;
-
-	switch (m_misc_state.m_ti_size)
+	for (int32_t row = first_row; row <= last_row; row++)
 	{
-		case PIXEL_SIZE_16BIT:
+		const uint32_t start = m_misc_state.m_ti_address + (((m_misc_state.m_ti_width * row + first_texel) << size) >> 1);
+		for (int32_t i = 0; i < ((count + texels - 1) / texels); i++)
 		{
-			if (tile[tilenum].tmem < 256)
+			uint16_t words[4];
+			if (tlut)
 			{
-				fatalerror("rdp_load_tlut: loading tlut into low half at %d qwords\n",tile[tilenum].tmem);
+				std::fill(std::begin(words), std::end(words), read16(start + (i << 1)));
+				m_capture.data_block()->put16(words[0]);
 			}
-			int32_t srcstart = (m_misc_state.m_ti_address + (tl >> 2) * (m_misc_state.m_ti_width << 1) + (sl >> 1)) >> 1;
-			int32_t dststart = tile[tilenum].tmem << 2;
-			uint16_t* dst = get_tmem16();
-
-			for (int32_t i = 0; i < count; i += 4)
+			else
 			{
-				if (dststart < 2048)
+				for (int32_t j = 0; j < 4; j++)
 				{
-					dst[dststart] = U_RREADIDX16(srcstart);
-					m_capture.data_block()->put16(dst[dststart]);
-					dst[dststart + 1] = dst[dststart];
-					dst[dststart + 2] = dst[dststart];
-					dst[dststart + 3] = dst[dststart];
-					dststart += 4;
-					srcstart += 1;
+					words[j] = read16(start + (i << 3) + (j << 1));
+				}
+
+				// a capture has whole words of a block, but only the texels of a tile
+				const int32_t bytes = block ? 8 : std::min(8, ((count << size) >> 1) - (i << 3));
+				for (int32_t j = 0; j < bytes; j++)
+				{
+					m_capture.data_block()->put8(words[j >> 1] >> ((j & 1) ? 0 : 8));
 				}
 			}
-			break;
+
+			int32_t s = tlut ? (i * (64 >> size)) : (i * texels);
+			if ((tile.size == PIXEL_SIZE_8BIT) || (tile.format == FORMAT_YUV))
+			{
+				s >>= 1;
+			}
+			else if (tile.size == PIXEL_SIZE_4BIT)
+			{
+				s >>= 2;
+			}
+			store_tmem(tile, block ? ((i * th) >> 11) : (row - first_row), s, words);
 		}
-		default:    fatalerror("RDP: load_tlut: size = %d\n", m_misc_state.m_ti_size);
 	}
 
 	m_capture.data_end();
+}
 
-	m_tiles[tilenum].sth = rgbaint_t(m_tiles[tilenum].sh, m_tiles[tilenum].sh, m_tiles[tilenum].th, m_tiles[tilenum].th);
-	m_tiles[tilenum].stl = rgbaint_t(m_tiles[tilenum].sl, m_tiles[tilenum].sl, m_tiles[tilenum].tl, m_tiles[tilenum].tl);
+void n64_rdp::cmd_load_tlut(uint64_t *cmd_buf)
+{
+	//wait("LoadTLUT");
+	const uint64_t w1 = cmd_buf[0];
+	load_tmem(int32_t(w1 >> 24) & 0x7, int32_t(w1 >> 44) & 0xfff, int32_t(w1 >> 32) & 0xfff, int32_t(w1 >> 12) & 0xfff, int32_t(w1 >> 0) & 0xfff, false, true);
 }
 
 void n64_rdp::cmd_set_tile_size(uint64_t *cmd_buf)
 {
 	//wait("SetTileSize");
 	const uint64_t w1 = cmd_buf[0];
-	const int32_t tilenum = int32_t(w1 >> 24) & 0x7;
+	n64_tile_t& tile = m_tiles[int32_t(w1 >> 24) & 0x7];
 
-	m_tiles[tilenum].sl = int32_t(w1 >> 44) & 0xfff;
-	m_tiles[tilenum].tl = int32_t(w1 >> 32) & 0xfff;
-	m_tiles[tilenum].sh = int32_t(w1 >> 12) & 0xfff;
-	m_tiles[tilenum].th = int32_t(w1 >>  0) & 0xfff;
-
-	m_tiles[tilenum].sth = rgbaint_t(m_tiles[tilenum].sh, m_tiles[tilenum].sh, m_tiles[tilenum].th, m_tiles[tilenum].th);
-	m_tiles[tilenum].stl = rgbaint_t(m_tiles[tilenum].sl, m_tiles[tilenum].sl, m_tiles[tilenum].tl, m_tiles[tilenum].tl);
+	tile.s.lo = int32_t(w1 >> 44) & 0xfff;
+	tile.t.lo = int32_t(w1 >> 32) & 0xfff;
+	tile.s.hi = int32_t(w1 >> 12) & 0xfff;
+	tile.t.hi = int32_t(w1 >>  0) & 0xfff;
 }
 
 void n64_rdp::cmd_load_block(uint64_t *cmd_buf)
 {
 	//wait("LoadBlock");
-	n64_tile_t* tile = m_tiles;
 	const uint64_t w1 = cmd_buf[0];
-
-	const uint8_t tilenum = uint8_t(w1 >> 24) & 0x7;
-	uint16_t* tc = get_tmem16();
-
-	int32_t sl, tl, sh, dxt;
-	tile[tilenum].sl =  sl = int32_t((w1 >> 44) & 0xfff);
-	tile[tilenum].tl =  tl = int32_t((w1 >> 32) & 0xfff);
-	tile[tilenum].sh =  sh = int32_t((w1 >> 12) & 0xfff);
-	tile[tilenum].th = dxt = int32_t((w1 >>  0) & 0xfff);
-
-	/*uint16_t tl_masked = tl & 0x3ff;
-
-	int32_t load_edge_walker_data[10] = {
-	    ((cmd_buf[0] >> 32) & 0xff000000) | (0x10 << 19) | (tilenum << 16) | ((tl_masked << 2) | 3),
-	    (((tl_masked << 2) | 3) << 16) | (tl_masked << 2),
-	    sh << 16,
-	    sl << 16,
-	    sh << 16,
-	    ((sl << 3) << 16) | (tl << 3),
-	    (dxt & 0xff) << 8,
-	    ((0x80 >> wstate->ti_size) << 16) | (dxt >> 8),
-	    0x20,
-	    0x20
-	};
-
-	do_load_edge_walker(load_edge_walker_data);*/
-
-	int32_t width = (sh - sl) + 1;
-
-	width = (width << m_misc_state.m_ti_size) >> 1;
-	if (width & 7)
-	{
-		width = (width & ~7) + 8;
-	}
-	width >>= 3;
-
-	const int32_t tb = tile[tilenum].tmem << 2;
-
-	const int32_t tiwinwords = (m_misc_state.m_ti_width << m_misc_state.m_ti_size) >> 2;
-	const int32_t slinwords = (sl << m_misc_state.m_ti_size) >> 2;
-
-	const uint32_t src = (m_misc_state.m_ti_address >> 1) + (tl * tiwinwords) + slinwords;
-
-	m_capture.data_begin();
-
-	if (dxt != 0)
-	{
-		int32_t j = 0;
-		int32_t t = 0;
-		int32_t oldt = 0;
-
-		if (tile[tilenum].size != PIXEL_SIZE_32BIT && tile[tilenum].format != FORMAT_YUV)
-		{
-			for (int32_t i = 0; i < width; i ++)
-			{
-				oldt = t;
-				t = ((j >> 11) & 1) ? WORD_XOR_DWORD_SWAP : WORD_ADDR_XOR;
-				if (t != oldt)
-				{
-					i += tile[tilenum].line;
-				}
-
-				int32_t ptr = tb + (i << 2);
-				int32_t srcptr = src + (i << 2);
-
-				tc[(ptr ^ t) & 0x7ff] = U_RREADIDX16(srcptr);
-				tc[((ptr + 1) ^ t) & 0x7ff] = U_RREADIDX16(srcptr + 1);
-				tc[((ptr + 2) ^ t) & 0x7ff] = U_RREADIDX16(srcptr + 2);
-				tc[((ptr + 3) ^ t) & 0x7ff] = U_RREADIDX16(srcptr + 3);
-
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+1));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+2));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+3));
-
-				j += dxt;
-			}
-		}
-		else if (tile[tilenum].format == FORMAT_YUV)
-		{
-			for (int32_t i = 0; i < width; i ++)
-			{
-				oldt = t;
-				t = ((j >> 11) & 1) ? WORD_XOR_DWORD_SWAP : WORD_ADDR_XOR;
-				if (t != oldt)
-				{
-					i += tile[tilenum].line;
-				}
-
-				int32_t ptr = ((tb + (i << 1)) ^ t) & 0x3ff;
-				int32_t srcptr = src + (i << 2);
-
-				int32_t first = U_RREADIDX16(srcptr);
-				int32_t sec = U_RREADIDX16(srcptr + 1);
-				tc[ptr] = ((first >> 8) << 8) | (sec >> 8);
-				tc[ptr | 0x400] = ((first & 0xff) << 8) | (sec & 0xff);
-
-				ptr = ((tb + (i << 1) + 1) ^ t) & 0x3ff;
-				first = U_RREADIDX16(srcptr + 2);
-				sec = U_RREADIDX16(srcptr + 3);
-				tc[ptr] = ((first >> 8) << 8) | (sec >> 8);
-				tc[ptr | 0x400] = ((first & 0xff) << 8) | (sec & 0xff);
-
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+1));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+2));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+3));
-				j += dxt;
-			}
-		}
-		else
-		{
-			for (int32_t i = 0; i < width; i ++)
-			{
-				oldt = t;
-				t = ((j >> 11) & 1) ? WORD_XOR_DWORD_SWAP : WORD_ADDR_XOR;
-				if (t != oldt)
-					i += tile[tilenum].line;
-
-				int32_t ptr = ((tb + (i << 1)) ^ t) & 0x3ff;
-				int32_t srcptr = src + (i << 2);
-				tc[ptr] = U_RREADIDX16(srcptr);
-				tc[ptr | 0x400] = U_RREADIDX16(srcptr + 1);
-
-				ptr = ((tb + (i << 1) + 1) ^ t) & 0x3ff;
-				tc[ptr] = U_RREADIDX16(srcptr + 2);
-				tc[ptr | 0x400] = U_RREADIDX16(srcptr + 3);
-
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+1));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+2));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+3));
-
-				j += dxt;
-			}
-		}
-		tile[tilenum].th = tl + (j >> 11);
-	}
-	else
-	{
-		if (tile[tilenum].size != PIXEL_SIZE_32BIT && tile[tilenum].format != FORMAT_YUV)
-		{
-			for (int32_t i = 0; i < width; i ++)
-			{
-				int32_t ptr = tb + (i << 2);
-				int32_t srcptr = src + (i << 2);
-				tc[(ptr ^ WORD_ADDR_XOR) & 0x7ff] = U_RREADIDX16(srcptr);
-				tc[((ptr + 1) ^ WORD_ADDR_XOR) & 0x7ff] = U_RREADIDX16(srcptr + 1);
-				tc[((ptr + 2) ^ WORD_ADDR_XOR) & 0x7ff] = U_RREADIDX16(srcptr + 2);
-				tc[((ptr + 3) ^ WORD_ADDR_XOR) & 0x7ff] = U_RREADIDX16(srcptr + 3);
-
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+1));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+2));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+3));
-			}
-		}
-		else if (tile[tilenum].format == FORMAT_YUV)
-		{
-			for (int32_t i = 0; i < width; i ++)
-			{
-				int32_t ptr = ((tb + (i << 1)) ^ WORD_ADDR_XOR) & 0x3ff;
-				int32_t srcptr = src + (i << 2);
-				int32_t first = U_RREADIDX16(srcptr);
-				int32_t sec = U_RREADIDX16(srcptr + 1);
-				tc[ptr] = ((first >> 8) << 8) | (sec >> 8);//UV pair
-				tc[ptr | 0x400] = ((first & 0xff) << 8) | (sec & 0xff);
-
-				ptr = ((tb + (i << 1) + 1) ^ WORD_ADDR_XOR) & 0x3ff;
-				first = U_RREADIDX16(srcptr + 2);
-				sec = U_RREADIDX16(srcptr + 3);
-				tc[ptr] = ((first >> 8) << 8) | (sec >> 8);
-				tc[ptr | 0x400] = ((first & 0xff) << 8) | (sec & 0xff);
-
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+1));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+2));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+3));
-			}
-		}
-		else
-		{
-			for (int32_t i = 0; i < width; i ++)
-			{
-				int32_t ptr = ((tb + (i << 1)) ^ WORD_ADDR_XOR) & 0x3ff;
-				int32_t srcptr = src + (i << 2);
-				tc[ptr] = U_RREADIDX16(srcptr);
-				tc[ptr | 0x400] = U_RREADIDX16(srcptr + 1);
-
-				ptr = ((tb + (i << 1) + 1) ^ WORD_ADDR_XOR) & 0x3ff;
-				tc[ptr] = U_RREADIDX16(srcptr + 2);
-				tc[ptr | 0x400] = U_RREADIDX16(srcptr + 3);
-
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+1));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+2));
-				m_capture.data_block()->put16(U_RREADIDX16(srcptr+3));
-			}
-		}
-		tile[tilenum].th = tl;
-	}
-
-	m_capture.data_end();
-
-	m_tiles[tilenum].sth = rgbaint_t(m_tiles[tilenum].sh, m_tiles[tilenum].sh, m_tiles[tilenum].th, m_tiles[tilenum].th);
-	m_tiles[tilenum].stl = rgbaint_t(m_tiles[tilenum].sl, m_tiles[tilenum].sl, m_tiles[tilenum].tl, m_tiles[tilenum].tl);
+	load_tmem(int32_t(w1 >> 24) & 0x7, int32_t(w1 >> 44) & 0xfff, int32_t(w1 >> 32) & 0xfff, int32_t(w1 >> 12) & 0xfff, int32_t(w1 >> 0) & 0xfff, true, false);
 }
 
 void n64_rdp::cmd_load_tile(uint64_t *cmd_buf)
 {
 	//wait("LoadTile");
-	n64_tile_t* tile = m_tiles;
 	const uint64_t w1 = cmd_buf[0];
-	const int32_t tilenum = int32_t(w1 >> 24) & 0x7;
-
-	tile[tilenum].sl    = int32_t(w1 >> 44) & 0xfff;
-	tile[tilenum].tl    = int32_t(w1 >> 32) & 0xfff;
-	tile[tilenum].sh    = int32_t(w1 >> 12) & 0xfff;
-	tile[tilenum].th    = int32_t(w1 >>  0) & 0xfff;
-
-	const int32_t sl = tile[tilenum].sl >> 2;
-	const int32_t tl = tile[tilenum].tl >> 2;
-	const int32_t sh = tile[tilenum].sh >> 2;
-	const int32_t th = tile[tilenum].th >> 2;
-
-	const int32_t width = (sh - sl) + 1;
-	const int32_t height = (th - tl) + 1;
-/*
-    int32_t topad;
-    if (m_misc_state.m_ti_size < 3)
-    {
-        topad = (width * m_misc_state.m_ti_size) & 0x7;
-    }
-    else
-    {
-        topad = (width << 2) & 0x7;
-    }
-    topad = 0; // ????
-*/
-
-	m_capture.data_begin();
-
-	switch (m_misc_state.m_ti_size)
-	{
-		case PIXEL_SIZE_8BIT:
-		{
-			const uint32_t src = m_misc_state.m_ti_address;
-			const int32_t tb = tile[tilenum].tmem << 3;
-			uint8_t* tc = get_tmem8();
-
-			for (int32_t j = 0; j < height; j++)
-			{
-				const int32_t tline = tb + ((tile[tilenum].line << 3) * j);
-				const int32_t s = ((j + tl) * m_misc_state.m_ti_width) + sl;
-				const int32_t xorval8 = ((j & 1) ? BYTE_XOR_DWORD_SWAP : BYTE_ADDR_XOR);
-
-				for (int32_t i = 0; i < width; i++)
-				{
-					const uint8_t data = U_RREADADDR8(src + s + i);
-					m_capture.data_block()->put8(data);
-					tc[((tline + i) ^ xorval8) & 0xfff] = data;
-				}
-			}
-			break;
-		}
-		case PIXEL_SIZE_16BIT:
-		{
-			const uint32_t src = m_misc_state.m_ti_address >> 1;
-			uint16_t* tc = get_tmem16();
-
-			if (tile[tilenum].format != FORMAT_YUV)
-			{
-				for (int32_t j = 0; j < height; j++)
-				{
-					const int32_t tb = tile[tilenum].tmem << 2;
-					const int32_t tline = tb + ((tile[tilenum].line << 2) * j);
-					const int32_t s = ((j + tl) * m_misc_state.m_ti_width) + sl;
-					const int32_t xorval16 = (j & 1) ? WORD_XOR_DWORD_SWAP : WORD_ADDR_XOR;
-
-					for (int32_t i = 0; i < width; i++)
-					{
-						const uint32_t taddr = (tline + i) ^ xorval16;
-						const uint16_t data = U_RREADIDX16(src + s + i);
-						m_capture.data_block()->put16(data);
-						tc[taddr & 0x7ff] = data;
-					}
-				}
-			}
-			else
-			{
-				for (int32_t j = 0; j < height; j++)
-				{
-					const int32_t tb = tile[tilenum].tmem << 3;
-					const int32_t tline = tb + ((tile[tilenum].line << 3) * j);
-					const int32_t s = ((j + tl) * m_misc_state.m_ti_width) + sl;
-					const int32_t xorval8 = (j & 1) ? BYTE_XOR_DWORD_SWAP : BYTE_ADDR_XOR;
-
-					for (int32_t i = 0; i < width; i++)
-					{
-						uint32_t taddr = ((tline + i) ^ xorval8) & 0x7ff;
-						uint16_t yuvword = U_RREADIDX16(src + s + i);
-						m_capture.data_block()->put16(yuvword);
-						get_tmem8()[taddr] = yuvword >> 8;
-						get_tmem8()[taddr | 0x800] = yuvword & 0xff;
-					}
-				}
-			}
-			break;
-		}
-		case PIXEL_SIZE_32BIT:
-		{
-			const uint32_t src = m_misc_state.m_ti_address >> 2;
-			const int32_t tb = (tile[tilenum].tmem << 2);
-			uint16_t* tc16 = get_tmem16();
-
-			for (int32_t j = 0; j < height; j++)
-			{
-				const int32_t tline = tb + ((tile[tilenum].line << 2) * j);
-
-				const int32_t s = ((j + tl) * m_misc_state.m_ti_width) + sl;
-				const int32_t xorval32cur = (j & 1) ? WORD_XOR_DWORD_SWAP : WORD_ADDR_XOR;
-				for (int32_t i = 0; i < width; i++)
-				{
-					uint32_t c = U_RREADIDX32(src + s + i);
-					m_capture.data_block()->put32(c);
-					uint32_t ptr = ((tline + i) ^ xorval32cur) & 0x3ff;
-					tc16[ptr] = c >> 16;
-					tc16[ptr | 0x400] = c & 0xffff;
-				}
-			}
-			break;
-		}
-
-		default:    fatalerror("RDP: load_tile: size = %d\n", m_misc_state.m_ti_size);
-	}
-
-	m_capture.data_end();
-
-	m_tiles[tilenum].sth = rgbaint_t(m_tiles[tilenum].sh, m_tiles[tilenum].sh, m_tiles[tilenum].th, m_tiles[tilenum].th);
-	m_tiles[tilenum].stl = rgbaint_t(m_tiles[tilenum].sl, m_tiles[tilenum].sl, m_tiles[tilenum].tl, m_tiles[tilenum].tl);
+	load_tmem(int32_t(w1 >> 24) & 0x7, int32_t(w1 >> 44) & 0xfff, int32_t(w1 >> 32) & 0xfff, int32_t(w1 >> 12) & 0xfff, int32_t(w1 >> 0) & 0xfff, false, false);
 }
 
 void n64_rdp::cmd_set_tile(uint64_t *cmd_buf)
 {
 	//wait("SetTile");
 	const uint64_t w1 = cmd_buf[0];
-	const int32_t tilenum = int32_t(w1 >> 24) & 0x7;
-	n64_tile_t* tex_tile = &m_tiles[tilenum];
+	n64_tile_t& tile = m_tiles[int32_t(w1 >> 24) & 0x7];
 
-	tex_tile->format    = int32_t(w1 >> 53) & 0x7;
-	tex_tile->size      = int32_t(w1 >> 51) & 0x3;
-	tex_tile->line      = int32_t(w1 >> 41) & 0x1ff;
-	tex_tile->tmem      = int32_t(w1 >> 32) & 0x1ff;
-	tex_tile->palette   = int32_t(w1 >> 20) & 0xf;
-	tex_tile->ct        = int32_t(w1 >> 19) & 0x1;
-	tex_tile->mt        = int32_t(w1 >> 18) & 0x1;
-	tex_tile->mask_t    = int32_t(w1 >> 14) & 0xf;
-	tex_tile->shift_t   = int32_t(w1 >> 10) & 0xf;
-	tex_tile->cs        = int32_t(w1 >>  9) & 0x1;
-	tex_tile->ms        = int32_t(w1 >>  8) & 0x1;
-	tex_tile->mask_s    = int32_t(w1 >>  4) & 0xf;
-	tex_tile->shift_s   = int32_t(w1 >>  0) & 0xf;
+	tile.format    = int32_t(w1 >> 53) & 0x7;
+	tile.size      = int32_t(w1 >> 51) & 0x3;
+	tile.line      = int32_t(w1 >> 41) & 0x1ff;
+	tile.tmem      = int32_t(w1 >> 32) & 0x1ff;
+	tile.palette   = int32_t(w1 >> 20) & 0xf;
 
-	tex_tile->lshift_s  = (tex_tile->shift_s >= 11) ? (16 - tex_tile->shift_s) : 0;
-	tex_tile->rshift_s  = (tex_tile->shift_s < 11) ? tex_tile->shift_s : 0;
-	tex_tile->lshift_t  = (tex_tile->shift_t >= 11) ? (16 - tex_tile->shift_t) : 0;
-	tex_tile->rshift_t  = (tex_tile->shift_t < 11) ? tex_tile->shift_t : 0;
-	tex_tile->wrapped_mask_s = (tex_tile->mask_s > 10 ? 10 : tex_tile->mask_s);
-	tex_tile->wrapped_mask_t = (tex_tile->mask_t > 10 ? 10 : tex_tile->mask_t);
-	tex_tile->wrapped_mask = rgbaint_t(tex_tile->wrapped_mask_s, tex_tile->wrapped_mask_s, tex_tile->wrapped_mask_t, tex_tile->wrapped_mask_t);
-	tex_tile->clamp_s = tex_tile->cs || !tex_tile->mask_s;
-	tex_tile->clamp_t = tex_tile->ct || !tex_tile->mask_t;
-	tex_tile->mm = rgbaint_t(tex_tile->ms ? ~0 : 0, tex_tile->ms ? ~0 : 0, tex_tile->mt ? ~0 : 0, tex_tile->mt ? ~0 : 0);
-	tex_tile->invmm = rgbaint_t(tex_tile->ms ? 0 : ~0, tex_tile->ms ? 0 : ~0, tex_tile->mt ? 0 : ~0, tex_tile->mt ? 0 : ~0);
-	tex_tile->mask = rgbaint_t(tex_tile->mask_s ? ~0 : 0, tex_tile->mask_s ? ~0 : 0, tex_tile->mask_t ? ~0 : 0, tex_tile->mask_t ? ~0 : 0);
-	tex_tile->invmask = rgbaint_t(tex_tile->mask_s ? 0 : ~0, tex_tile->mask_s ? 0 : ~0, tex_tile->mask_t ? 0 : ~0, tex_tile->mask_t ? 0 : ~0);
-	tex_tile->lshift = rgbaint_t(tex_tile->lshift_s, tex_tile->lshift_s, tex_tile->lshift_t, tex_tile->lshift_t);
-	tex_tile->rshift = rgbaint_t(tex_tile->rshift_s, tex_tile->rshift_s, tex_tile->rshift_t, tex_tile->rshift_t);
-	tex_tile->clamp_st = rgbaint_t(tex_tile->clamp_s ? ~0 : 0, tex_tile->clamp_s ? ~0 : 0, tex_tile->clamp_t ? ~0 : 0, tex_tile->clamp_t ? ~0 : 0);
-
-	if (tex_tile->format == FORMAT_I && tex_tile->size > PIXEL_SIZE_8BIT)
+	auto const set_axis = [] (n64_tile_axis_t& axis, uint32_t bits)
 	{
-		tex_tile->format = FORMAT_RGBA; // Used by Supercross 2000 (in-game)
-	}
-	if (tex_tile->format == FORMAT_CI && tex_tile->size > PIXEL_SIZE_8BIT)
-	{
-		tex_tile->format = FORMAT_RGBA; // Used by Clay Fighter - Sculptor's Cut
-	}
-
-	if (tex_tile->format == FORMAT_RGBA && tex_tile->size < PIXEL_SIZE_16BIT)
-	{
-		tex_tile->format = FORMAT_CI; // Used by Exterem-G2, Madden Football 64, and Rat Attack
-	}
-
-	//m_pending_mode_block = true;
+		axis.shift  = BIT(bits, 0, 4);
+		axis.mask   = std::min<uint32_t>(BIT(bits, 4, 4), 10);
+		axis.mirror = BIT(bits, 8);
+		axis.clamp  = BIT(bits, 9) || !axis.mask;
+	};
+	set_axis(tile.t, uint32_t(w1 >> 10) & 0x3ff);
+	set_axis(tile.s, uint32_t(w1 >>  0) & 0x3ff);
 }
 
 void n64_rdp::cmd_fill_rect(uint64_t *cmd_buf)
 {
 	const uint64_t w1 = cmd_buf[0];
-	//if(m_pending_mode_block) { wait("Block on pending mode-change"); m_pending_mode_block = false; }
 	const uint64_t xh = (w1 >> 12) & 0xfff;
 	const uint64_t xl = (w1 >> 44) & 0xfff;
 	const uint64_t yh = (w1 >>  0) & 0xfff;
@@ -2803,7 +2312,6 @@ void n64_rdp::cmd_set_prim_color(uint64_t *cmd_buf)
 
 	const uint8_t alpha(w1);
 	m_prim_color.set(alpha, uint8_t(w1 >> 24), uint8_t(w1 >> 16), uint8_t(w1 >> 8));
-	m_prim_alpha.set(alpha, alpha, alpha, alpha);
 }
 
 void n64_rdp::cmd_set_env_color(uint64_t *cmd_buf)
@@ -2811,7 +2319,6 @@ void n64_rdp::cmd_set_env_color(uint64_t *cmd_buf)
 	const uint64_t w1 = cmd_buf[0];
 	const uint8_t alpha(w1);
 	m_env_color.set(alpha, uint8_t(w1 >> 24), uint8_t(w1 >> 16), uint8_t(w1 >> 8));
-	m_env_alpha.set(alpha, alpha, alpha, alpha);
 }
 
 void n64_rdp::cmd_set_combine(uint64_t *cmd_buf)
@@ -2985,7 +2492,6 @@ void n64_rdp::process_command_list()
 
 n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 	: poly_manager<uint32_t, rdp_poly_state, 8>(state.machine())
-	, m_blender(state.machine(), *this)
 	, m_tex_pipe(*this)
 	, m_machine(state.machine())
 {
@@ -2997,16 +2503,19 @@ n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 
 	m_aux_buf_ptr = 0;
 	m_aux_buf = nullptr;
-	m_pipe_clean = true;
+	std::fill(std::begin(m_convert), std::end(m_convert), 1);
 
-	m_pending_mode_block = false;
+	m_previous_combined.set(0, 0, 0, 0);
+	m_previous_memory.color.set(0, 0, 0, 0);
+	m_previous_memory.cvg = 7;
+	m_previous_dzmem_enc = 0;
 
 	m_start = 0;
 	m_end = 0;
 	m_current = 0;
 	m_status = 0x88;
 
-	m_one.set(0xff, 0xff, 0xff, 0xff);
+	m_one.set(0x100, 0x100, 0x100, 0x100); // the combiner's; the blender's is different
 	m_zero.set(0, 0, 0, 0);
 
 	m_tmem = nullptr;
@@ -3029,23 +2538,6 @@ n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 
 	precalc_cvmask_derivatives();
 
-	for(int32_t i = 0; i < 0x200; i++)
-	{
-		switch((i >> 7) & 3)
-		{
-		case 0:
-		case 1:
-			s_special_9bit_clamptable[i] = i & 0xff;
-			break;
-		case 2:
-			s_special_9bit_clamptable[i] = 0xff;
-			break;
-		case 3:
-			s_special_9bit_clamptable[i] = 0;
-			break;
-		}
-	}
-
 	for(int32_t i = 0; i < 32; i++)
 	{
 		m_replicated_rgba[i] = (i << 3) | ((i >> 2) & 7);
@@ -3055,9 +2547,6 @@ n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 	{
 		m_dzpix_normalize[i] = (uint16_t)normalize_dzpix(i & 0xffff);
 	}
-
-	m_compute_cvg[0] = &n64_rdp::compute_cvg_noflip;
-	m_compute_cvg[1] = &n64_rdp::compute_cvg_flip;
 
 	m_write_pixel[0] = &n64_rdp::write_pixel4;
 	m_write_pixel[1] = &n64_rdp::write_pixel8;
@@ -3080,92 +2569,270 @@ n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 	m_fill_pixel[3] = &n64_rdp::fill_pixel32;
 }
 
+// Which inputs the modes make use of.  (A - B) * C can only matter if A and B differ and C isn't zero.
+static pipe_uses_t get_pipe_uses(const combine_modes_t& combine, const other_modes_t& modes)
+{
+	struct cycle_uses { bool combined, texel0, texel1, lod, noise; };
+	auto const get_cycle = [] (int32_t rgb_a, int32_t rgb_b, int32_t rgb_c, int32_t rgb_d, int32_t a_a, int32_t a_b, int32_t a_c, int32_t a_d, bool key)
+	{
+		// 6 and 7 are different things as A and as B
+		const bool rgb = ((rgb_a != rgb_b) || (rgb_a == 6) || (rgb_a == 7)) && (rgb_c < 16);
+		const bool alpha = (a_a != a_b) && (a_c != 7);
+		auto const input = [&] (int32_t code)
+		{
+			return ((rgb || key) && (rgb_a == code)) || (rgb && ((rgb_b == code) || (rgb_c == code) || (rgb_c == (code + 7)))) || (rgb_d == code)
+					|| (alpha && ((a_a == code) || (a_b == code))) || (a_d == code);
+		};
+		cycle_uses uses;
+		uses.combined = input(0);
+		uses.texel0 = input(1) || (alpha && (a_c == 1));
+		uses.texel1 = input(2) || (alpha && (a_c == 2));
+		uses.lod = (rgb && (rgb_c == 13)) || (alpha && (a_c == 0));
+		uses.noise = rgb_a == 7;
+		return uses;
+	};
+	const cycle_uses first = get_cycle(combine.sub_a_rgb0, combine.sub_b_rgb0, combine.mul_rgb0, combine.add_rgb0,
+			combine.sub_a_a0, combine.sub_b_a0, combine.mul_a0, combine.add_a0, false);
+	const cycle_uses last = get_cycle(combine.sub_a_rgb1, combine.sub_b_rgb1, combine.mul_rgb1, combine.add_rgb1,
+			combine.sub_a_a1, combine.sub_b_a1, combine.mul_a1, combine.add_a1, modes.key_en);
+
+	const bool two = modes.cycle_type == CYCLE_TYPE_2;
+	pipe_uses_t uses;
+	if (two)
+	{
+		// the second cycle has the second texel as TEXEL0, and the next pixel's first one as TEXEL1
+		uses.m_texel1 = first.texel1 || last.texel0;
+		uses.m_texel0 = first.texel0 || last.texel1 || (uses.m_texel1 && modes.convert_one);
+		uses.m_lod = first.lod || last.lod;
+		uses.m_noise = first.noise || last.noise;
+		uses.m_combined = first.combined;
+		uses.m_prev_memory = (modes.blend_m1a_0 == 1) || (modes.blend_m2a_0 == 1) || (modes.blend_m2b_0 == 1);
+		uses.m_next = first.combined || last.texel1 || modes.alpha_compare_en || (modes.blend_m1b_1 == 2);
+	}
+	else
+	{
+		// there is only the next pixel's texel as TEXEL1
+		uses.m_texel0 = last.texel0 || last.texel1;
+		uses.m_texel1 = false;
+		uses.m_lod = last.lod;
+		uses.m_noise = last.noise;
+		uses.m_combined = last.combined;
+		uses.m_prev_memory = false;
+		uses.m_next = last.combined || last.texel1;
+	}
+	uses.m_lod = uses.m_lod || (modes.tex_lod_en && (uses.m_texel0 || uses.m_texel1));
+	uses.m_noise = uses.m_noise || (modes.rgb_dither_sel == 2) || (modes.alpha_dither_sel == 2) || (modes.alpha_compare_en && modes.dither_alpha_en);
+	return uses;
+}
+
 void n64_rdp::render_spans(int32_t start, int32_t end, int32_t tilenum, bool flip, extent_t* spans, bool rect, rdp_poly_state* object)
 {
-	const int32_t clipy1 = m_scissor.m_yh;
-	const int32_t clipy2 = m_scissor.m_yl;
-	const rectangle clip(m_scissor.m_xh, m_scissor.m_xl, m_scissor.m_yh, m_scissor.m_yl);
-
-	int32_t offset = 0;
-
-	if (clipy2 <= 0)
+	// the lines that the scissor touches; draw_triangle has cut their pixels already
+	const rectangle clip(0, 0x3ff, m_scissor.m_yh >> 2, (m_scissor.m_yl - 1) >> 2);
+	const int32_t first = std::max<int32_t>(start, clip.top());
+	const int32_t last = std::min<int32_t>(end, clip.bottom());
+	if (first > last)
 	{
+		wait("nothing visible"); // gives back the object
 		return;
 	}
-
-	if (start < clipy1)
-	{
-		offset = clipy1 - start;
-		start = clipy1;
-	}
-	if (start >= clipy2)
-	{
-		offset = start - (clipy2 - 1);
-		start = clipy2 - 1;
-	}
-	if (end < clipy1)
-	{
-		end = clipy1;
-	}
-	if (end >= clipy2)
-	{
-		end = clipy2 - 1;
-	}
+	const extent_t* const extents = spans + (first - start);
 
 	object->m_rdp = this;
-	memcpy(&object->m_misc_state, &m_misc_state, sizeof(misc_state_t));
-	memcpy(&object->m_other_modes, &m_other_modes, sizeof(other_modes_t));
-	memcpy(&object->m_span_base, &m_span_base, sizeof(span_base_t));
-	memcpy(&object->m_scissor, &m_scissor, sizeof(rectangle_t));
-	memcpy(&object->m_tiles, &m_tiles, 8 * sizeof(n64_tile_t));
+	object->m_misc_state = m_misc_state;
+	object->m_other_modes = m_other_modes;
+	object->m_uses = get_pipe_uses(m_combine, m_other_modes);
+	object->m_span_base = m_span_base;
+	object->m_scissor = m_scissor;
+	std::copy_n(m_convert, 4, object->m_convert);
+	std::copy_n(m_tiles, 8, object->m_tiles);
 	object->tilenum = tilenum;
 	object->flip = flip;
 	object->m_fill_color = m_fill_color;
 	object->rect = rect;
 
+	void (n64_rdp::*draw)(int32_t, const extent_t &, const rdp_poly_state &, int32_t) = nullptr;
 	switch(m_other_modes.cycle_type)
 	{
-		case CYCLE_TYPE_1:
-			render_extents<8>(clip, render_delegate(&n64_rdp::span_draw_1cycle, this), start, (end - start) + 1, spans + offset);
-			break;
-
-		case CYCLE_TYPE_2:
-			render_extents<8>(clip, render_delegate(&n64_rdp::span_draw_2cycle, this), start, (end - start) + 1, spans + offset);
-			break;
-
-		case CYCLE_TYPE_COPY:
-			render_extents<8>(clip, render_delegate(&n64_rdp::span_draw_copy, this), start, (end - start) + 1, spans + offset);
-			break;
-
-		case CYCLE_TYPE_FILL:
-			render_extents<8>(clip, render_delegate(&n64_rdp::span_draw_fill, this), start, (end - start) + 1, spans + offset);
-			break;
+		case CYCLE_TYPE_1:    draw = &n64_rdp::span_draw_1cycle; break;
+		case CYCLE_TYPE_2:    draw = &n64_rdp::span_draw_2cycle; break;
+		case CYCLE_TYPE_COPY: draw = &n64_rdp::span_draw_copy;   break;
+		case CYCLE_TYPE_FILL: draw = &n64_rdp::span_draw_fill;   break;
 	}
-	wait("render spans");
-}
 
-void n64_rdp::rgbaz_clip(int32_t sr, int32_t sg, int32_t sb, int32_t sa, int32_t* sz, rdp_span_aux* userdata)
-{
-	userdata->m_shade_color.set(sa, sr, sg, sb);
-	userdata->m_shade_color.clamp_and_clear(0xfffffe00);
-	uint32_t a = userdata->m_shade_color.get_a();
-	userdata->m_shade_alpha.set(a, a, a, a);
-
-	int32_t zanded = (*sz) & 0x60000;
-
-	zanded >>= 17;
-	switch(zanded)
+	// The image's pixel that is read last can be an input of the next primitive
+	n64_blender_t::memory_input last_memory(m_previous_memory);
+	int32_t last_dzmem_enc = m_previous_dzmem_enc;
+	if (!(m_other_modes.cycle_type & 2) && m_other_modes.image_read_en)
 	{
-		case 0: *sz &= 0x3ffff;                                         break;
-		case 1: *sz &= 0x3ffff;                                         break;
-		case 2: *sz = 0x3ffff;                                          break;
-		case 3: *sz = 0x3ffff;                                          break;
+		for (int32_t y = last; y >= first; y--)
+		{
+			rdp_span_aux* const userdata = reinterpret_cast<rdp_span_aux*>(extents[y - first].userdata);
+			if (userdata->m_visible)
+			{
+				const uint32_t curpixel = (object->m_misc_state.m_fb_width * y) + extents[y - first].startx;
+				((this)->*(m_read_pixel[object->m_misc_state.m_fb_size]))(curpixel, userdata, *object);
+				last_memory.color = userdata->m_memory_color;
+				last_memory.cvg = userdata->m_current_mem_cvg;
+				last_dzmem_enc = 0xf;
+				if (m_other_modes.z_compare_en)
+				{
+					const uint32_t zbcur = (object->m_misc_state.m_zb_address >> 1) + curpixel;
+					last_dzmem_enc = ((RREADIDX16(zbcur) & 3) << 2) | (HREADADDR8(zbcur) & 3);
+				}
+				break;
+			}
+		}
+	}
+
+	if (!(m_other_modes.cycle_type & 2) && object->m_uses.ordered())
+	{
+		// Each line needs something of the one before, so they can't be drawn by several threads.  Nothing else is being
+		// drawn at this point.
+		for (int32_t y = first; y <= last; y++)
+		{
+			(this->*draw)(y, extents[y - first], *object, 0);
+		}
+	}
+	else
+	{
+		render_extents<8>(clip, render_delegate(draw, this), first, (last - first) + 1, extents);
+	}
+	wait("render spans"); // also gives back the object
+
+	m_previous_memory = last_memory;
+	m_previous_dzmem_enc = last_dzmem_enc;
+}
+
+/*****************************************************************************/
+
+////////////////////////
+// PIXELS OF A LINE
+////////////////////////
+
+// Pixels are counted from the major edge, where the RDP starts to make them, also if the scissor hides them
+struct n64_rdp::span_walk
+{
+	span_walk(const n64_texture_pipe_t& tex_pipe, int32_t y, const extent_t& extent, const rdp_poly_state& poly)
+		: object(poly)
+		, userdata(reinterpret_cast<const rdp_span_aux*>(extent.userdata))
+		, scanline(y)
+		, start_x(userdata->m_start_x)
+		, direction(poly.flip ? 1 : -1)
+		, m_tex_pipe(tex_pipe)
+	{
+		first = (extent.stopx - start_x) * direction;
+		last = (extent.startx - start_x) * direction;
+		if (last < 0)
+		{
+			// past the line's other end: X goes all the way round
+			first += 4096;
+			last += 4096;
+		}
+		else if (first < 0)
+		{
+			// inside of the line: the pixels before are never made, and the others are moved
+			move_x = extent.stopx - start_x;
+			first = 0;
+		}
+
+		const span_base_t& base = poly.m_span_base;
+		const int32_t steps[8] = { base.m_span_dr, base.m_span_dg, base.m_span_db, base.m_span_da, base.m_span_ds, base.m_span_dt, base.m_span_dw, base.m_span_dz };
+		for (int32_t i = 0; i < 8; i++)
+		{
+			m_start[i] = extent.param[i].start;
+			m_step[i] = uint32_t(steps[i]) * direction;
+		}
+		if (poly.m_other_modes.z_source_sel)
+		{
+			m_start[SPAN_Z] = uint32_t(poly.m_misc_state.m_primitive_z) << 16;
+			m_step[SPAN_Z] = 0;
+		}
+	}
+
+	int32_t value(int32_t param, int32_t n) const { return m_start[param] + (m_step[param] * uint32_t(n)); }
+	int32_t x(int32_t n) const { return ((start_x + (n * direction)) << 20) >> 20; }
+
+	// S and T of a pixel.  Each is used for several neighbours.
+	const n64_texture_pipe_t::texcoord& texcoord(int32_t n)
+	{
+		const int32_t slot = n & 3;
+		if (m_cached[slot] != n)
+		{
+			m_cached[slot] = n;
+			m_cache[slot] = m_tex_pipe.divide(value(SPAN_S, n), value(SPAN_T, n), value(SPAN_W, n), object);
+		}
+		return m_cache[slot];
+	}
+
+	// S and T a line further down
+	n64_texture_pipe_t::texcoord texcoord_below(int32_t n) const
+	{
+		const span_base_t& base = object.m_span_base;
+		return m_tex_pipe.divide(value(SPAN_S, n) + uint32_t(base.m_span_dsdy), value(SPAN_T, n) + uint32_t(base.m_span_dtdy), value(SPAN_W, n) + uint32_t(base.m_span_dwdy), object);
+	}
+
+	// S and T of a pixel of the next line, and a line below that
+	n64_texture_pipe_t::texcoord next_line_texcoord(int32_t n, bool below = false) const
+	{
+		const span_base_t& base = object.m_span_base;
+		const int32_t* const stw = userdata->m_next_line_stw;
+		return m_tex_pipe.divide(
+				stw[0] + (m_step[SPAN_S] * uint32_t(n)) + (below ? base.m_span_dsdy : 0),
+				stw[1] + (m_step[SPAN_T] * uint32_t(n)) + (below ? base.m_span_dtdy : 0),
+				stw[2] + (m_step[SPAN_W] * uint32_t(n)) + (below ? base.m_span_dwdy : 0), object);
+	}
+
+	const rdp_poly_state& object;
+	const rdp_span_aux* const userdata;
+	const int32_t scanline;
+	const int32_t start_x;
+	const int32_t direction;
+	int32_t first;              // inside the scissor
+	int32_t last;               // can be one at the edge that isn't covered
+	int32_t move_x = 0;
+
+private:
+	const n64_texture_pipe_t& m_tex_pipe;
+	uint32_t m_start[8];
+	uint32_t m_step[8];
+	n64_texture_pipe_t::texcoord m_cache[4];
+	int32_t m_cached[4] = { -1, -1, -1, -1 };
+};
+
+// The combiner's nine bits as a colour: 0x100-0x17f are too large, 0x180-0x1ff are negative
+static inline void limit_color(color_t& color)
+{
+	color.add_imm(0x80);
+	color.and_imm(0x1ff);
+	color.sub_imm(0x80);
+	color.max(0);
+	color.min(0xff);
+}
+
+static inline int32_t limit_channel(int32_t value)
+{
+	return std::clamp(((value + 0x80) & 0x1ff) - 0x80, 0, 0xff);
+}
+
+void n64_rdp::rgbaz_clip(int32_t sr, int32_t sg, int32_t sb, int32_t sa, int32_t sz, rdp_pixel_t& pixel)
+{
+	// shade keeps nine bits before it's limited
+	pixel.m_shade.set(sa, sr, sg, sb);
+	limit_color(pixel.m_shade);
+
+	switch ((sz >> 17) & 3)
+	{
+		case 0:
+		case 1: pixel.m_z = sz & 0x3ffff; break;
+		case 2: pixel.m_z = 0x3ffff;      break;
+		case 3: pixel.m_z = 0;            break; // below 0
 	}
 }
 
-void n64_rdp::rgbaz_correct_triangle(int32_t offx, int32_t offy, int32_t* r, int32_t* g, int32_t* b, int32_t* a, int32_t* z, rdp_span_aux* userdata, const rdp_poly_state &object)
+void n64_rdp::rgbaz_correct_triangle(int32_t offx, int32_t offy, int32_t* r, int32_t* g, int32_t* b, int32_t* a, int32_t* z, const rdp_pixel_t& pixel, const rdp_poly_state &object)
 {
-	if (userdata->m_current_pix_cvg == 8)
+	if (pixel.m_cvg == 8)
 	{
 		*r >>= 2;
 		*g >>= 2;
@@ -3195,586 +2862,434 @@ void n64_rdp::rgbaz_correct_triangle(int32_t offx, int32_t offy, int32_t* r, int
 	}
 }
 
-void n64_rdp::write_pixel4(uint32_t curpixel, color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
+// Coverage, shade, Z and noise
+void n64_rdp::get_pixel(rdp_pixel_t& pixel, const span_walk& walk, int32_t n, const rdp_poly_state &object)
 {
-	// Not yet implemented
-#if DEBUG_RDP_PIXEL
-	if (s_debug_drawing)
+	const bool made = (n >= walk.first) && (n <= walk.last);
+	const cv_mask_derivative_t& cvg = cvarray[made ? m_compressed_cvmasks[walk.userdata->m_cvg[walk.x(n)]] : 0];
+	pixel.m_cvg = cvg.cvg;
+	pixel.m_cvg_bit = cvg.cvbit != 0;
+
+	int32_t sr = walk.value(SPAN_R, n) >> 14;
+	int32_t sg = walk.value(SPAN_G, n) >> 14;
+	int32_t sb = walk.value(SPAN_B, n) >> 14;
+	int32_t sa = walk.value(SPAN_A, n) >> 14;
+	int32_t sz = (walk.value(SPAN_Z, n) >> 10) & 0x3fffff;
+	rgbaz_correct_triangle(cvg.xoff, cvg.yoff, &sr, &sg, &sb, &sa, &sz, pixel, object);
+	rgbaz_clip(sr, sg, sb, sa, sz, pixel);
+
+	if (object.m_uses.m_noise)
 	{
-		uint32_t y = curpixel / object.m_misc_state.m_fb_width;
-		uint32_t x = curpixel % object.m_misc_state.m_fb_width;
-		if (x == 157 && y == 89)
-		{
-			printf("Writing 4-bit final color: %08x\n", (uint32_t)color.to_rgba());
-		}
+		pixel.m_noise = machine().rand() & 0xffff;      // the upper bits have a short period
+		pixel.m_noise |= machine().rand() << 16;
 	}
-#endif
 }
 
-void n64_rdp::write_pixel8(uint32_t curpixel, color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
+// In 1-cycle mode there is one texel, and the level of detail comes from the next two pixels.  At the end of a line of more
+// than 8 pixels, the start of the next line comes in.
+void n64_rdp::get_texels_1cycle(rdp_pixel_t& pixel, span_walk& walk, int32_t n, const rdp_poly_state &object)
 {
-	const uint8_t c = (color.get_r() & 0xf8) | ((color.get_g() & 0xf8) >> 5);
-	if (c != 0)
-		RWRITEADDR8(object.m_misc_state.m_fb_address + curpixel, c);
+	const pipe_uses_t& uses = object.m_uses;
+	const bool next_line = walk.userdata->m_has_next_line;
+	const bool long_line = walk.last > 7;
+	const int32_t to_last = walk.last - n;
 
-#if DEBUG_RDP_PIXEL
-	if (s_debug_drawing)
+	uint32_t tile = object.tilenum;
+	if (uses.m_lod)
 	{
-		uint32_t y = curpixel / object.m_misc_state.m_fb_width;
-		uint32_t x = curpixel % object.m_misc_state.m_fb_width;
-		if (x == 157 && y == 89)
+		int32_t distance;
+		if (next_line && ((long_line && (to_last == 0)) || ((walk.last == 7) && (to_last == -1))))
 		{
-			printf("Writing 8-bit final color: %08x\n", (uint32_t)color.to_rgba());
+			distance = n64_texture_pipe_t::lod_distance(0, walk.next_line_texcoord(0), walk.next_line_texcoord(1));
 		}
+		else if (next_line && long_line && (to_last == -1))
+		{
+			distance = n64_texture_pipe_t::lod_distance(0, walk.next_line_texcoord(1), walk.next_line_texcoord(2));
+		}
+		else if (next_line && ((long_line && (to_last == 1)) || ((walk.last == 7) && (to_last == 0)) || ((walk.last == 6) && (to_last == -1))))
+		{
+			const n64_texture_pipe_t::texcoord before = m_tex_pipe.divide(walk.value(SPAN_S, n - 1), walk.value(SPAN_T, n - 1), walk.value(SPAN_W, n - 1), object);
+			distance = n64_texture_pipe_t::lod_distance(0, walk.texcoord(n + 1), before);
+		}
+		else
+		{
+			distance = n64_texture_pipe_t::lod_distance(0, walk.texcoord(n + 1), walk.texcoord(n + 2));
+		}
+		const n64_texture_pipe_t::lod_result lod = n64_texture_pipe_t::lod_choose(distance, object.tilenum, object);
+		pixel.m_lod_fraction = lod.fraction;
+		tile = lod.tile[0];
 	}
-#endif
+
+	if (uses.m_texel0)
+	{
+		const bool wrapped = next_line && long_line && (to_last == -1);
+		m_tex_pipe.cycle(pixel.m_texel0, nullptr, wrapped ? walk.next_line_texcoord(0) : walk.texcoord(n), tile, object.m_other_modes.bi_lerp0, object);
+	}
 }
 
-void n64_rdp::write_pixel16(uint32_t curpixel, color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
+// In 2-cycle mode there are two texels, and the level of detail comes from the next pixel and from the one below.  Past the
+// end of a line of 4 or more pixels, the next line comes in.
+void n64_rdp::get_texels_2cycle(rdp_pixel_t& pixel, span_walk& walk, int32_t n, const rdp_poly_state &object)
+{
+	const pipe_uses_t& uses = object.m_uses;
+	const other_modes_t& modes = object.m_other_modes;
+
+	if (walk.userdata->m_has_next_line && (n == (walk.last + 1)) && (walk.last >= 3))
+	{
+		uint32_t tile[2] = { uint32_t(object.tilenum), uint32_t(object.tilenum) };
+		const n64_texture_pipe_t::texcoord start = walk.next_line_texcoord(0);
+		if (uses.m_lod)
+		{
+			const int32_t down = n64_texture_pipe_t::lod_distance(0, start, walk.next_line_texcoord(0, true));
+			const int32_t both = n64_texture_pipe_t::lod_distance(down, start, walk.next_line_texcoord(1));
+			const n64_texture_pipe_t::lod_result lod = n64_texture_pipe_t::lod_choose(down, object.tilenum, object);
+			pixel.m_lod_fraction = lod.fraction;
+			tile[0] = lod.tile[0];
+			tile[1] = n64_texture_pipe_t::lod_choose(both, object.tilenum, object).tile[0];
+		}
+		if (uses.m_texel0)
+		{
+			m_tex_pipe.cycle(pixel.m_texel0, nullptr, walk.texcoord(n), tile[0], modes.bi_lerp0, object);
+		}
+		if (uses.m_texel1)
+		{
+			m_tex_pipe.cycle(pixel.m_texel1, nullptr, start, tile[1], modes.bi_lerp0, object);
+		}
+		return;
+	}
+
+	uint32_t tile[2] = { uint32_t(object.tilenum), uint32_t(object.tilenum + 1) & 7 };
+	if (uses.m_lod)
+	{
+		const n64_texture_pipe_t::texcoord here = walk.texcoord(n);
+		int32_t distance = n64_texture_pipe_t::lod_distance(0, here, walk.texcoord(n + 1));
+		distance = n64_texture_pipe_t::lod_distance(distance, here, walk.texcoord_below(n));
+		const n64_texture_pipe_t::lod_result lod = n64_texture_pipe_t::lod_choose(distance, object.tilenum, object);
+		pixel.m_lod_fraction = lod.fraction;
+		std::copy_n(lod.tile, 2, tile);
+	}
+	if (uses.m_texel0)
+	{
+		m_tex_pipe.cycle(pixel.m_texel0, nullptr, walk.texcoord(n), tile[0], modes.bi_lerp0, object);
+	}
+	if (uses.m_texel1)
+	{
+		m_tex_pipe.cycle(pixel.m_texel1, modes.convert_one ? &pixel.m_texel0 : nullptr, walk.texcoord(n), tile[1], modes.bi_lerp1, object);
+	}
+}
+
+/*****************************************************************************/
+
+////////////////////////
+// FRAMEBUFFER
+////////////////////////
+
+// What is stored as coverage, 0-7
+uint32_t n64_rdp::get_final_cvg(const rdp_span_aux* userdata, const other_modes_t& modes)
+{
+	const uint32_t sum = userdata->m_current_pix_cvg + userdata->m_current_mem_cvg;
+	switch (modes.cvg_dest)
+	{
+		case 0:  return !userdata->m_blend_enable ? ((userdata->m_current_pix_cvg - 1) & 7) : (sum & 8) ? 7 : sum;
+		case 1:  return sum & 7;
+		case 2:  return 7;
+		default: return userdata->m_current_mem_cvg;
+	}
+}
+
+void n64_rdp::write_pixel4(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
+{
+	// a whole byte for each pixel, but nothing at odd addresses
+	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
+	if (!(fb & 1))
+	{
+		RWRITEADDR8(fb, color.get_r());
+	}
+}
+
+void n64_rdp::write_pixel8(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
+{
+	// red at even addresses, green at odd ones
+	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
+	if (fb & 1)
+	{
+		RWRITEADDR8(fb, color.get_g());
+		HWRITEADDR8(fb >> 1, (color.get_g() & 1) * 3);
+	}
+	else
+	{
+		RWRITEADDR8(fb, color.get_r());
+	}
+}
+
+void n64_rdp::write_pixel16(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
 	const uint32_t fb = (object.m_misc_state.m_fb_address >> 1) + curpixel;
-
-	uint16_t finalcolor;
-	if (object.m_other_modes.color_on_cvg && !userdata->m_pre_wrap)
+	const uint32_t finalcvg = get_final_cvg(userdata, object.m_other_modes);
+	if (object.m_misc_state.m_fb_format == FORMAT_RGBA)
 	{
-		finalcolor = RREADIDX16(fb) & 0xfffe;
+		const uint16_t finalcolor = ((color.get_r() & 0xf8) << 8) | ((color.get_g() & 0xf8) << 3) | ((color.get_b() & 0xf8) >> 2);
+		RWRITEIDX16(fb, finalcolor | (finalcvg >> 2));
+		HWRITEADDR8(fb, finalcvg & 3);
 	}
 	else
 	{
-		color.shr_imm(3);
-		finalcolor = (color.get_r() << 11) | (color.get_g() << 6) | (color.get_b() << 1);
-	}
-
-#if DEBUG_RDP_PIXEL
-	if (s_debug_drawing)
-	{
-		uint32_t y = curpixel / object.m_misc_state.m_fb_width;
-		uint32_t x = curpixel % object.m_misc_state.m_fb_width;
-		if (x == 157 && y == 89)
-		{
-			printf("Writing 16-bit final color: %04x\n", finalcolor);
-		}
-	}
-#endif
-
-	switch (object.m_other_modes.cvg_dest)
-	{
-		case 0:
-			if (userdata->m_blend_enable)
-			{
-				uint32_t finalcvg = userdata->m_current_pix_cvg + userdata->m_current_mem_cvg;
-				if (finalcvg & 8)
-				{
-					finalcvg = 7;
-				}
-				RWRITEIDX16(fb, finalcolor | (finalcvg >> 2));
-				HWRITEADDR8(fb, finalcvg & 3);
-			}
-			else
-			{
-				const uint32_t finalcvg = (userdata->m_current_pix_cvg - 1) & 7;
-				RWRITEIDX16(fb, finalcolor | (finalcvg >> 2));
-				HWRITEADDR8(fb, finalcvg & 3);
-			}
-			break;
-		case 1:
-		{
-			const uint32_t finalcvg = (userdata->m_current_pix_cvg + userdata->m_current_mem_cvg) & 7;
-			RWRITEIDX16(fb, finalcolor | (finalcvg >> 2));
-			HWRITEADDR8(fb, finalcvg & 3);
-			break;
-		}
-		case 2:
-			RWRITEIDX16(fb, finalcolor | 1);
-			HWRITEADDR8(fb, 3);
-			break;
-		case 3:
-			RWRITEIDX16(fb, finalcolor | (userdata->m_current_mem_cvg >> 2));
-			HWRITEADDR8(fb, userdata->m_current_mem_cvg & 3);
-			break;
+		RWRITEIDX16(fb, (color.get_r() << 8) | (finalcvg << 5));
+		HWRITEADDR8(fb, 0);
 	}
 }
 
-void n64_rdp::write_pixel32(uint32_t curpixel, color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
+void n64_rdp::write_pixel32(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
 	const uint32_t fb = (object.m_misc_state.m_fb_address >> 2) + curpixel;
-
-	uint32_t finalcolor;
-	if (object.m_other_modes.color_on_cvg && !userdata->m_pre_wrap)
-	{
-		finalcolor = RREADIDX32(fb) & 0xffffff00;
-	}
-	else
-	{
-		finalcolor = (color.get_r() << 24) | (color.get_g() << 16) | (color.get_b() << 8);
-	}
-
-#if DEBUG_RDP_PIXEL
-	if (s_debug_drawing)
-	{
-		uint32_t y = curpixel / object.m_misc_state.m_fb_width;
-		uint32_t x = curpixel % object.m_misc_state.m_fb_width;
-		if (x == 157 && y == 89)
-		{
-			printf("Writing 32-bit final color: %08x\n", finalcolor);
-		}
-	}
-#endif
-
-	switch (object.m_other_modes.cvg_dest)
-	{
-		case 0:
-			if (userdata->m_blend_enable)
-			{
-				uint32_t finalcvg = userdata->m_current_pix_cvg + userdata->m_current_mem_cvg;
-				if (finalcvg & 8)
-				{
-					finalcvg = 7;
-				}
-
-				RWRITEIDX32(fb, finalcolor | (finalcvg << 5));
-			}
-			else
-			{
-				RWRITEIDX32(fb, finalcolor | (((userdata->m_current_pix_cvg - 1) & 7) << 5));
-			}
-			break;
-		case 1:
-			RWRITEIDX32(fb, finalcolor | (((userdata->m_current_pix_cvg + userdata->m_current_mem_cvg) & 7) << 5));
-			break;
-		case 2:
-			RWRITEIDX32(fb, finalcolor | 0xE0);
-			break;
-		case 3:
-			RWRITEIDX32(fb, finalcolor | (userdata->m_current_mem_cvg << 5));
-			break;
-	}
+	const uint32_t finalcvg = get_final_cvg(userdata, object.m_other_modes);
+	RWRITEIDX32(fb, (uint32_t(color.get_r()) << 24) | (color.get_g() << 16) | (color.get_b() << 8) | (finalcvg << 5));
+	HWRITEADDR8(fb << 1, (color.get_g() & 1) * 3);
+	HWRITEADDR8((fb << 1) + 1, 0);
 }
 
 void n64_rdp::read_pixel4(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
-	userdata->m_memory_color.set(0, 0, 0, 0);
-	userdata->m_current_mem_cvg = 7;
+	read_pixel8(curpixel, userdata, object);
 }
 
 void n64_rdp::read_pixel8(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
-	const uint8_t fbyte = RREADADDR8(object.m_misc_state.m_fb_address + curpixel);
-	const uint8_t r8 = (fbyte & 0xf8) | (fbyte >> 5);
-	uint8_t g8 = (fbyte & 0x07);
-	g8 |= g8 << 3;
-	g8 |= g8 << 6;
-	userdata->m_memory_color.set(0, r8, g8, 0);
-	userdata->m_memory_color.set_a(0xff);
+	// all three colours are the same byte
+	userdata->m_memory_color.set_all(RREADADDR8(object.m_misc_state.m_fb_address + curpixel));
 	userdata->m_current_mem_cvg = 7;
 }
 
 void n64_rdp::read_pixel16(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
-	const uint16_t fword = RREADIDX16((object.m_misc_state.m_fb_address >> 1) + curpixel);
+	const uint32_t fb = (object.m_misc_state.m_fb_address >> 1) + curpixel;
+	const uint16_t fword = RREADIDX16(fb);
 
-	userdata->m_memory_color.set(0, GETHICOL(fword), GETMEDCOL(fword), GETLOWCOL(fword));
-	if (object.m_other_modes.image_read_en)
+	uint32_t cvg;
+	if (object.m_misc_state.m_fb_format == FORMAT_RGBA)
 	{
-		uint8_t hbyte = HREADADDR8((object.m_misc_state.m_fb_address >> 1) + curpixel);
-		userdata->m_memory_color.set_a(userdata->m_current_mem_cvg << 5);
-		userdata->m_current_mem_cvg = ((fword & 1) << 2) | (hbyte & 3);
+		userdata->m_memory_color.set(0, GETHICOL(fword), GETMEDCOL(fword), GETLOWCOL(fword));
+		cvg = ((fword & 1) << 2) | (HREADADDR8(fb) & 3);
 	}
 	else
 	{
-		userdata->m_memory_color.set_a(0xff);
-		userdata->m_current_mem_cvg = 7;
+		userdata->m_memory_color.set_all(fword >> 8);
+		cvg = (fword >> 5) & 7;
 	}
+	userdata->m_current_mem_cvg = object.m_other_modes.image_read_en ? cvg : 7;
 }
 
 void n64_rdp::read_pixel32(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
 	const uint32_t mem = RREADIDX32((object.m_misc_state.m_fb_address >> 2) + curpixel);
 	userdata->m_memory_color.set(0, (mem >> 24) & 0xff, (mem >> 16) & 0xff, (mem >> 8) & 0xff);
-	if (object.m_other_modes.image_read_en)
-	{
-		userdata->m_memory_color.set_a(mem & 0xff);
-		userdata->m_current_mem_cvg = (mem >> 5) & 7;
-	}
-	else
-	{
-		userdata->m_memory_color.set_a(0xff);
-		userdata->m_current_mem_cvg = 7;
-	}
+	userdata->m_current_mem_cvg = object.m_other_modes.image_read_en ? ((mem >> 5) & 7) : 7;
 }
 
-void n64_rdp::copy_pixel4(uint32_t curpixel, color_t& color, const rdp_poly_state &object)
+void n64_rdp::copy_pixel4(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
 {
 	// Not yet implemented
 }
 
-void n64_rdp::copy_pixel8(uint32_t curpixel, color_t& color, const rdp_poly_state &object)
+void n64_rdp::copy_pixel8(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
 {
-	const uint8_t c = (color.get_r() & 0xf8) | ((color.get_g() & 0xf8) >> 5);
-	if (c != 0)
-		RWRITEADDR8(object.m_misc_state.m_fb_address + curpixel, c);
+	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
+	RWRITEADDR8(fb, data >> 8);
+	if (fb & 1)
+	{
+		HWRITEADDR8(fb >> 1, BIT(data, 8) * 3);
+	}
 }
 
-void n64_rdp::copy_pixel16(uint32_t curpixel, color_t& color, const rdp_poly_state &object)
+void n64_rdp::copy_pixel16(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
 {
-	const uint32_t current_pix_cvg = color.get_a() ? 7 : 0;
-	const uint8_t r = color.get_r(); // Vectorize me
-	const uint8_t g = color.get_g();
-	const uint8_t b = color.get_b();
-	RWRITEIDX16((object.m_misc_state.m_fb_address >> 1) + curpixel, ((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | ((current_pix_cvg >> 2) & 1));
-	HWRITEADDR8((object.m_misc_state.m_fb_address >> 1) + curpixel, current_pix_cvg & 3);
+	const uint32_t fb = (object.m_misc_state.m_fb_address >> 1) + curpixel;
+	RWRITEIDX16(fb, data);
+	HWRITEADDR8(fb, (data & 1) * 3);
 }
 
-void n64_rdp::copy_pixel32(uint32_t curpixel, color_t& color, const rdp_poly_state &object)
+void n64_rdp::copy_pixel32(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
 {
-	const uint32_t current_pix_cvg = color.get_a() ? 7 : 0;
-	const uint8_t r = color.get_r(); // Vectorize me
-	const uint8_t g = color.get_g();
-	const uint8_t b = color.get_b();
-	RWRITEIDX32((object.m_misc_state.m_fb_address >> 2) + curpixel, (r << 24) | (g << 16) | (b << 8) | (current_pix_cvg << 5));
+	// said to hang the RDP
 }
 
 void n64_rdp::fill_pixel4(uint32_t curpixel, const rdp_poly_state &object)
 {
-	// Not yet implemented
+	// said to hang the RDP
 }
 
+// Every byte is the one at the same place in the fill colour's 32 bits, by its address
 void n64_rdp::fill_pixel8(uint32_t curpixel, const rdp_poly_state &object)
 {
-	const uint8_t byte_shift = ((curpixel & 3) ^ BYTE_ADDR_XOR) << 3;
-	RWRITEADDR8(object.m_misc_state.m_fb_address + curpixel, (uint8_t)(object.m_fill_color >> byte_shift));
+	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
+	RWRITEADDR8(fb, uint8_t(object.m_fill_color >> ((~fb & 3) << 3)));
+	HWRITEADDR8(fb >> 1, BIT(object.m_fill_color, (fb & 2) ? 0 : 16) * 3);
 }
 
 void n64_rdp::fill_pixel16(uint32_t curpixel, const rdp_poly_state &object)
 {
-	uint16_t val;
-	if (curpixel & 1)
-	{
-		val = object.m_fill_color & 0xffff;
-	}
-	else
-	{
-		val = (object.m_fill_color >> 16) & 0xffff;
-	}
-	RWRITEIDX16((object.m_misc_state.m_fb_address >> 1) + curpixel, val);
-	HWRITEADDR8((object.m_misc_state.m_fb_address >> 1) + curpixel, ((val & 1) << 1) | (val & 1));
+	const uint32_t fb = (object.m_misc_state.m_fb_address >> 1) + curpixel;
+	const uint16_t val = object.m_fill_color >> ((fb & 1) ? 0 : 16);
+	RWRITEIDX16(fb, val);
+	HWRITEADDR8(fb, (val & 1) * 3);
 }
 
 void n64_rdp::fill_pixel32(uint32_t curpixel, const rdp_poly_state &object)
 {
-	RWRITEIDX32((object.m_misc_state.m_fb_address >> 2) + curpixel, object.m_fill_color);
-	HWRITEADDR8((object.m_misc_state.m_fb_address >> 1) + (curpixel << 1), (object.m_fill_color & 0x10000) ? 3 : 0);
-	HWRITEADDR8((object.m_misc_state.m_fb_address >> 1) + (curpixel << 1) + 1, (object.m_fill_color & 0x1) ? 3 : 0);
+	const uint32_t fb = (object.m_misc_state.m_fb_address >> 2) + curpixel;
+	RWRITEIDX32(fb, object.m_fill_color);
+	HWRITEADDR8(fb << 1, BIT(object.m_fill_color, 16) * 3);
+	HWRITEADDR8((fb << 1) + 1, BIT(object.m_fill_color, 0) * 3);
+}
+
+/*****************************************************************************/
+
+////////////////////////
+// SPANS
+////////////////////////
+
+// Everything after the combiner.  combined: its nine bits.  next_combined and next: the first cycle's result for the next
+// pixel and the pixel itself, in 2-cycle mode.
+void n64_rdp::finish_pixel(const span_walk& walk, int32_t n, const rdp_pixel_t& pixel, const color_t& combined, const rdp_key_t* key, const color_t* next_combined, const rdp_pixel_t* next, rdp_span_aux* userdata, const rdp_poly_state &object)
+{
+	const other_modes_t& modes = object.m_other_modes;
+	const int32_t x = walk.x(n) + walk.move_x;
+	const uint32_t curpixel = (object.m_misc_state.m_fb_width * walk.scanline) + x;
+	const uint32_t zbcur = (object.m_misc_state.m_zb_address >> 1) + curpixel;
+	const uint32_t dzpix = modes.z_source_sel ? object.m_misc_state.m_primitive_dz : object.m_span_base.m_span_dzpix;
+
+	color_t cdith;
+	int32_t adith;
+	get_dither_values(x, object.m_scissor.m_field ? (walk.scanline >> 1) : walk.scanline, pixel.m_noise, cdith, adith, modes);
+
+	color_t& pixel_color = userdata->m_pixel_color;
+	pixel_color.set(key ? key->m_color : combined);
+	pixel_color.set_a(combined.get_a32());
+	limit_color(pixel_color);
+	userdata->m_current_pix_cvg = pixel.m_cvg;
+	const int32_t alpha = get_alpha_cvg(pixel_color.get_a32(), adith, key ? &key->m_alpha : nullptr, userdata->m_current_pix_cvg, modes);
+	pixel_color.set_a(alpha);
+
+	((this)->*(m_read_pixel[object.m_misc_state.m_fb_size]))(curpixel, userdata, object);
+	const bool z_passes = z_compare(zbcur, zbcur, pixel.m_z, dzpix, userdata, object);
+
+	const n64_blender_t::memory_input memory{ userdata->m_memory_color, userdata->m_current_mem_cvg, userdata->m_shift_a, userdata->m_shift_b };
+	n64_blender_t::memory_input first_memory(memory);
+	if (object.m_uses.m_prev_memory)
+	{
+		// the image is the previous pixel's in the first of two cycles
+		first_memory = m_previous_memory;
+		if (modes.z_compare_en)
+		{
+			first_memory.shift_a = std::clamp(userdata->m_dzpix_enc - m_previous_dzmem_enc, 0, 4);
+			first_memory.shift_b = std::clamp(m_previous_dzmem_enc - userdata->m_dzpix_enc, 0, 4);
+		}
+		else
+		{
+			first_memory.shift_a = memory.shift_a;
+			first_memory.shift_b = memory.shift_b;
+		}
+		m_previous_memory = memory;
+		m_previous_dzmem_enc = userdata->m_dzmem_enc;
+	}
+
+	if (!z_passes || !pixel.m_cvg || (modes.antialias_en ? !userdata->m_current_pix_cvg : !pixel.m_cvg_bit))
+	{
+		return;
+	}
+
+	if (modes.alpha_compare_en)
+	{
+		// in 2-cycle mode this is the next pixel's alpha, from the first cycle
+		int32_t compared = alpha;
+		if (next)
+		{
+			uint32_t next_cvg = next->m_cvg;
+			compared = get_alpha_cvg(limit_channel(next_combined->get_a32()), adith, nullptr, next_cvg, modes);
+		}
+		if (compared < (modes.dither_alpha_en ? noise_threshold(pixel.m_noise) : userdata->m_blend_color.get_a32()))
+		{
+			return;
+		}
+	}
+
+	const int32_t shade_alpha = std::min(pixel.m_shade.get_a32() + adith, 0xff);
+	color_t blended_pixel;
+	if (next)
+	{
+		color_t first;
+		m_blender.first_cycle(first, pixel_color, first_memory, shade_alpha, *userdata, modes);
+		m_blender.last_cycle(blended_pixel, first, memory, std::min(next->m_shade.get_a32() + adith, 0xff), *userdata, modes);
+	}
+	else
+	{
+		m_blender.last_cycle(blended_pixel, pixel_color, memory, shade_alpha, *userdata, modes);
+	}
+	if (modes.rgb_dither_sel < 3)
+	{
+		m_blender.dither(blended_pixel, cdith);
+	}
+
+	((this)->*(m_write_pixel[object.m_misc_state.m_fb_size]))(curpixel, blended_pixel, userdata, object);
+	if (modes.z_update_en)
+	{
+		z_store(object, zbcur, zbcur, pixel.m_z, userdata->m_dzpix_enc);
+	}
 }
 
 void n64_rdp::span_draw_1cycle(int32_t scanline, const extent_t &extent, const rdp_poly_state &object, int32_t threadid)
 {
 	assert(object.m_misc_state.m_fb_size < 4);
 
-	const int32_t clipx1 = object.m_scissor.m_xh;
-	const int32_t clipx2 = object.m_scissor.m_xl;
-	const int32_t tilenum = object.tilenum;
-	const bool flip = object.flip;
-
-	span_param_t r; r.w = extent.param[SPAN_R].start;
-	span_param_t g; g.w = extent.param[SPAN_G].start;
-	span_param_t b; b.w = extent.param[SPAN_B].start;
-	span_param_t a; a.w = extent.param[SPAN_A].start;
-	span_param_t z; z.w = extent.param[SPAN_Z].start;
-	span_param_t s; s.w = extent.param[SPAN_S].start;
-	span_param_t t; t.w = extent.param[SPAN_T].start;
-	span_param_t w; w.w = extent.param[SPAN_W].start;
-
-	const uint32_t zb = object.m_misc_state.m_zb_address >> 1;
-	const uint32_t zhb = object.m_misc_state.m_zb_address;
-
-	assert(uintptr_t(extent.userdata) != uintptr_t(uint64_t(0xcccccccc'cccccccc)));
-	rdp_span_aux* userdata = (rdp_span_aux*)extent.userdata;
-
-	m_tex_pipe.calculate_clamp_diffs(tilenum, userdata, object);
-
-	const bool partialreject = (userdata->m_color_inputs.blender2b_a[0] == &userdata->m_inv_pixel_color && userdata->m_color_inputs.blender1b_a[0] == &userdata->m_pixel_color);
-	const int32_t sel0 = (userdata->m_color_inputs.blender2b_a[0] == &userdata->m_memory_color) ? 1 : 0;
-
-	int32_t drinc, dginc, dbinc, dainc;
-	int32_t dzinc, dzpix;
-	int32_t dsinc, dtinc, dwinc;
-	int32_t xinc;
-
-	if (!flip)
+	rdp_span_aux* const userdata = reinterpret_cast<rdp_span_aux*>(extent.userdata);
+	if (!userdata->m_visible)
 	{
-		drinc = -object.m_span_base.m_span_dr;
-		dginc = -object.m_span_base.m_span_dg;
-		dbinc = -object.m_span_base.m_span_db;
-		dainc = -object.m_span_base.m_span_da;
-		dzinc = -object.m_span_base.m_span_dz;
-		dsinc = -object.m_span_base.m_span_ds;
-		dtinc = -object.m_span_base.m_span_dt;
-		dwinc = -object.m_span_base.m_span_dw;
-		xinc = -1;
-	}
-	else
-	{
-		drinc = object.m_span_base.m_span_dr;
-		dginc = object.m_span_base.m_span_dg;
-		dbinc = object.m_span_base.m_span_db;
-		dainc = object.m_span_base.m_span_da;
-		dzinc = object.m_span_base.m_span_dz;
-		dsinc = object.m_span_base.m_span_ds;
-		dtinc = object.m_span_base.m_span_dt;
-		dwinc = object.m_span_base.m_span_dw;
-		xinc = 1;
+		return;
 	}
 
-	const int32_t fb_index = object.m_misc_state.m_fb_width * scanline;
+	span_walk walk(m_tex_pipe, scanline, extent, object);
+	const pipe_uses_t& uses = object.m_uses;
+	const bool keyed = object.m_other_modes.key_en;
 
-	const int32_t xstart = extent.startx;
-	const int32_t xend = userdata->m_unscissored_rx;
-	const int32_t xend_scissored = extent.stopx;
+	// Hidden pixels do go through the combiner, and a line counts as at least 9 pixels long
+	const int32_t begin = uses.m_combined ? 0 : walk.first;
+	const int32_t end = uses.m_combined ? std::max(walk.last, 8) : walk.last;
 
-	int32_t x = xend;
-
-	const int32_t length = flip ? (xstart - xend) : (xend - xstart);
-
-	if(object.m_other_modes.z_source_sel)
+	rdp_pixel_t pixels[2];
+	get_pixel(pixels[0], walk, begin, object);
+	get_texels_1cycle(pixels[0], walk, begin, object);
+	for (int32_t n = begin; n <= end; n++)
 	{
-		z.w = (uint32_t)object.m_misc_state.m_primitive_z << 16;
-		dzpix = object.m_misc_state.m_primitive_dz;
-		dzinc = 0;
-	}
-	else
-	{
-		dzpix = object.m_span_base.m_span_dzpix;
-	}
-
-	if (object.m_misc_state.m_fb_size > 4)
-		fatalerror("unsupported m_fb_size %d\n", object.m_misc_state.m_fb_size);
-
-	const int32_t blend_index = (object.m_other_modes.alpha_cvg_select ? 2 : 0) | ((object.m_other_modes.rgb_dither_sel < 3) ? 1 : 0);
-	const int32_t cycle0 = ((object.m_other_modes.sample_type & 1) << 1) | (object.m_other_modes.bi_lerp0 & 1);
-
-	int32_t sss = 0;
-	int32_t sst = 0;
-
-	if (object.m_other_modes.persp_tex_en)
-	{
-		tc_div(s.w >> 16, t.w >> 16, w.w >> 16, &sss, &sst);
-	}
-	else
-	{
-		tc_div_no_perspective(s.w >> 16, t.w >> 16, w.w >> 16, &sss, &sst);
-	}
-
-	userdata->m_start_span = true;
-	for (int32_t j = 0; j <= length; j++)
-	{
-		int32_t sr = r.w >> 14;
-		int32_t sg = g.w >> 14;
-		int32_t sb = b.w >> 14;
-		int32_t sa = a.w >> 14;
-		int32_t sz = (z.w >> 10) & 0x3fffff;
-		const bool valid_x = (flip) ? (x >= xend_scissored) : (x <= xend_scissored);
-
-		if (x >= clipx1 && x < clipx2 && valid_x)
+		const rdp_pixel_t& pixel = pixels[(n - begin) & 1];
+		rdp_pixel_t& next = pixels[(n - begin + 1) & 1];
+		if ((n < end) || uses.m_next)
 		{
-			uint8_t offx, offy;
-			lookup_cvmask_derivatives(userdata->m_cvg[x], &offx, &offy, userdata);
-
-			m_tex_pipe.lod_1cycle(&sss, &sst, s.w, t.w, w.w, dsinc, dtinc, dwinc, userdata, object);
-
-			rgbaz_correct_triangle(offx, offy, &sr, &sg, &sb, &sa, &sz, userdata, object);
-			rgbaz_clip(sr, sg, sb, sa, &sz, userdata);
-
-			((m_tex_pipe).*(m_tex_pipe.m_cycle[cycle0]))(&userdata->m_texel0_color, &userdata->m_texel0_color, sss, sst, tilenum, 0, userdata, object/*, false*/);
-			uint32_t t0a = userdata->m_texel0_color.get_a();
-			userdata->m_texel0_alpha.set(t0a, t0a, t0a, t0a);
-			userdata->m_texel1_color = userdata->m_texel0_color;
-			userdata->m_texel1_alpha = userdata->m_texel0_alpha;
-
-			const uint8_t noise = machine().rand() << 3; // Not accurate
-			userdata->m_noise_color.set(0, noise, noise, noise);
-
-			rgbaint_t rgbsub_a(*userdata->m_color_inputs.combiner_rgbsub_a[1]);
-			rgbaint_t rgbsub_b(*userdata->m_color_inputs.combiner_rgbsub_b[1]);
-			rgbaint_t rgbmul(*userdata->m_color_inputs.combiner_rgbmul[1]);
-			rgbaint_t rgbadd(*userdata->m_color_inputs.combiner_rgbadd[1]);
-
-			rgbsub_a.merge_alpha(*userdata->m_color_inputs.combiner_alphasub_a[1]);
-			rgbsub_b.merge_alpha(*userdata->m_color_inputs.combiner_alphasub_b[1]);
-			rgbmul.merge_alpha(*userdata->m_color_inputs.combiner_alphamul[1]);
-			rgbadd.merge_alpha(*userdata->m_color_inputs.combiner_alphaadd[1]);
-
-			rgbsub_a.sign_extend(0x180, 0xfffffe00);
-			rgbsub_b.sign_extend(0x180, 0xfffffe00);
-			rgbadd.sign_extend(0x180, 0xfffffe00);
-
-			rgbadd.shl_imm(8);
-			rgbsub_a.sub(rgbsub_b);
-			rgbsub_a.mul(rgbmul);
-			rgbsub_a.add(rgbadd);
-			rgbsub_a.add_imm(0x0080);
-			rgbsub_a.sra_imm(8);
-			rgbsub_a.clamp_and_clear(0xfffffe00);
-
-			userdata->m_pixel_color = rgbsub_a;
-
-			//Alpha coverage combiner
-			userdata->m_pixel_color.set_a(get_alpha_cvg(userdata->m_pixel_color.get_a(), userdata, object));
-
-			const uint32_t curpixel = fb_index + x;
-			const uint32_t zbcur = zb + curpixel;
-			const uint32_t zhbcur = zhb + curpixel;
-
-			((this)->*(m_read_pixel[object.m_misc_state.m_fb_size]))(curpixel, userdata, object);
-
-#if DEBUG_RDP_PIXEL
-			if (s_debug_drawing)
-			{
-				//uint32_t x = curpixel % m_n64_periphs->vi_width;
-				//uint32_t y = curpixel / m_n64_periphs->vi_width;
-				//printf("%d, %d  ", x, scanline);
-				if (x == 157 && scanline == 89)
-				{
-					if (true)//finalcolor == 0)
-					{
-						static const char *s_fb_format[4] = { "I", "IA", "CI", "RGBA" };
-						static const char *s_blend1a_c0[4] = { "PIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend1b_c0[4] = { "PIXA", "FOGA", "SHADEA", "ZERO" };
-						static const char *s_blend2a_c0[4] = { "PIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend2b_c0[4] = { "INVPIXA", "MEMA", "ONE", "ZERO" };
-						static const char *s_blend1a_c1[4] = { "BPIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend1b_c1[4] = { "PIXA", "FOGA", "SHADEA", "ZERO" };
-						static const char *s_blend2a_c1[4] = { "BPIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend2b_c1[4] = { "INVPIXA", "MEMA", "ONE", "ZERO" };
-						static const char *s_suba_rgb[16] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "ONE", "NOISE", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO" };
-						static const char *s_subb_rgb[16] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "KEYC", "K4", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO" };
-						static const char *s_mul_rgb[32] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "KEYS", "CombinedA", "TEX0A", "TEX1A", "PRIMA", "SHADEA", "ENVA", "LODF", "PLODF", "K5",
-							"ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO" };
-						static const char *s_add_rgb[8] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "ONE", "ZERO" };
-						static const char *s_sub_a[16] = { "CombinedA", "TEX0A", "TEX1A", "PRIMA", "SHADEA", "ENVA", "ONE", "ZERO" };
-						static const char *s_mul_a[16] = { "LODF", "TEX0A", "TEX1A", "PRIMA", "SHADEA", "ENVA", "PLODF", "ZERO" };
-
-						printf("Write to %08x: %d, %d\n", curpixel, x, scanline);
-						printf("m_fb_size: %d\n", 4 << object.m_misc_state.m_fb_size);
-						printf("m_fb_format: %s\n", s_fb_format[object.m_misc_state.m_fb_format]);
-						printf("blend enable: %d\n", userdata->m_blend_enable);
-						printf("other modes:\n");
-						printf("    cycle_type: %d\n", object.m_other_modes.cycle_type);
-						printf("    persp_tex_en: %d\n", object.m_other_modes.persp_tex_en);
-						printf("    detail_tex_en: %d\n", object.m_other_modes.detail_tex_en);
-						printf("    sharpen_tex_en: %d\n", object.m_other_modes.sharpen_tex_en);
-						printf("    tex_lod_en: %d\n", object.m_other_modes.tex_lod_en);
-						printf("    en_tlut: %d\n", object.m_other_modes.en_tlut);
-						printf("    tlut_type: %d\n", object.m_other_modes.tlut_type);
-						printf("    sample_type: %d\n", object.m_other_modes.sample_type);
-						printf("    mid_texel: %d\n", object.m_other_modes.mid_texel);
-						printf("    bi_lerp0: %d\n", object.m_other_modes.bi_lerp0);
-						printf("    bi_lerp1: %d\n", object.m_other_modes.bi_lerp1);
-						printf("    convert_one: %d\n", object.m_other_modes.convert_one);
-						printf("    key_en: %d\n", object.m_other_modes.key_en);
-						printf("    rgb_dither_sel: %d\n", object.m_other_modes.rgb_dither_sel);
-						printf("    alpha_dither_sel: %d\n", object.m_other_modes.alpha_dither_sel);
-						printf("    blend_m1a_0 (A Cycle 0, 1): %s\n", s_blend1a_c0[object.m_other_modes.blend_m1a_0]);
-						printf("    blend_m1a_1 (A Cycle 1, 1): %s\n", s_blend1a_c1[object.m_other_modes.blend_m1a_1]);
-						printf("    blend_m1b_0 (B Cycle 0, 1): %s\n", s_blend1b_c0[object.m_other_modes.blend_m1b_0]);
-						printf("    blend_m1b_1 (B Cycle 1, 1): %s\n", s_blend1b_c1[object.m_other_modes.blend_m1b_1]);
-						printf("    blend_m2a_0 (A Cycle 0, 2): %s\n", s_blend2a_c0[object.m_other_modes.blend_m2a_0]);
-						printf("    blend_m2a_1 (A Cycle 1, 2): %s\n", s_blend2a_c1[object.m_other_modes.blend_m2a_1]);
-						printf("    blend_m2b_0 (B Cycle 0, 2): %s\n", s_blend2b_c0[object.m_other_modes.blend_m2b_0]);
-						printf("    blend_m2b_1 (B Cycle 1, 2): %s\n", s_blend2b_c1[object.m_other_modes.blend_m2b_1]);
-						printf("    tex_edge: %d\n", object.m_other_modes.tex_edge);
-						printf("    force_blend: %d\n", object.m_other_modes.force_blend);
-						printf("    blend_shift: %d\n", object.m_other_modes.blend_shift);
-						printf("    alpha_cvg_select: %d\n", object.m_other_modes.alpha_cvg_select);
-						printf("    cvg_times_alpha: %d\n", object.m_other_modes.cvg_times_alpha);
-						printf("    z_mode: %d\n", object.m_other_modes.z_mode);
-						printf("    cvg_dest: %d\n", object.m_other_modes.cvg_dest);
-						printf("    color_on_cvg: %d\n", object.m_other_modes.color_on_cvg);
-						printf("    image_read_en: %d\n", object.m_other_modes.image_read_en);
-						printf("    z_update_en: %d\n", object.m_other_modes.z_update_en);
-						printf("    z_compare_en: %d\n", object.m_other_modes.z_compare_en);
-						printf("    antialias_en: %d\n", object.m_other_modes.antialias_en);
-						printf("    z_source_sel: %d\n", object.m_other_modes.z_source_sel);
-						printf("    dither_alpha_en: %d\n", object.m_other_modes.dither_alpha_en);
-						printf("    alpha_compare_en: %d\n", object.m_other_modes.alpha_compare_en);
-						printf("    alpha_dither_mode: %d\n", object.m_other_modes.alpha_dither_mode);
-						printf("combine:\n");
-						printf("    RGB sub A, cycle 0: %s\n", s_suba_rgb[m_combine.sub_a_rgb0]);
-						printf("    RGB sub B, cycle 0: %s\n", s_subb_rgb[m_combine.sub_b_rgb0]);
-						printf("    RGB mul, cycle 0: %s\n", s_mul_rgb[m_combine.mul_rgb0]);
-						printf("    RGB add, cycle 0: %s\n", s_add_rgb[m_combine.add_rgb0]);
-						printf("    Alpha sub A, cycle 0: %s\n", s_sub_a[m_combine.sub_a_a0]);
-						printf("    Alpha sub B, cycle 0: %s\n", s_sub_a[m_combine.sub_b_a0]);
-						printf("    Alpha mul, cycle 0: %s\n", s_mul_a[m_combine.mul_a0]);
-						printf("    Alpha add, cycle 0: %s\n\n", s_add_rgb[m_combine.add_a0]);
-						printf("    RGB sub A, cycle 1: %s\n", s_suba_rgb[m_combine.sub_a_rgb1]);
-						printf("    RGB sub B, cycle 1: %s\n", s_subb_rgb[m_combine.sub_b_rgb1]);
-						printf("    RGB mul, cycle 1: %s\n", s_mul_rgb[m_combine.mul_rgb1]);
-						printf("    RGB add, cycle 1: %s\n", s_add_rgb[m_combine.add_rgb1]);
-						printf("    Alpha sub A, cycle 1: %s\n", s_sub_a[m_combine.sub_a_a1]);
-						printf("    Alpha sub B, cycle 1: %s\n", s_sub_a[m_combine.sub_b_a1]);
-						printf("    Alpha mul, cycle 1: %s\n", s_mul_a[m_combine.mul_a1]);
-						printf("    Alpha add, cycle 1: %s\n\n", s_add_rgb[m_combine.add_a1]);
-						printf("Texel 0: %08x\n", (uint32_t)userdata->m_texel0_color.to_rgba());
-						printf("Texel 1: %08x\n", (uint32_t)userdata->m_texel1_color.to_rgba());
-						printf("Env: %08x\n", (uint32_t)userdata->m_env_color.to_rgba());
-						printf("Prim: %08x\n", (uint32_t)userdata->m_prim_color.to_rgba());
-						printf("Mem: %08x\n", (uint32_t)userdata->m_memory_color.to_rgba());
-						printf("Shade: %08x\n", (uint32_t)userdata->m_shade_color.to_rgba());
-						printf("sargb: %08x, %08x, %08x, %08x\n", (uint32_t)sa, (uint32_t)sr, (uint32_t)sg, (uint32_t)sb);
-
-						printf("Blend index: %d\n", (userdata->m_blend_enable << 2) | blend_index);
-						int32_t cdith = 0;
-						int32_t adith = 0;
-						get_dither_values(scanline, j, &cdith, &adith, object);
-						color_t reblended_pixel;
-						((&m_blender)->*(m_blender.blend1[(userdata->m_blend_enable << 2) | blend_index]))(reblended_pixel, cdith, adith, partialreject, sel0, userdata, object/*, true*/);
-
-						//((m_tex_pipe).*(m_tex_pipe.m_cycle[cycle0]))(&userdata->m_texel0_color, &userdata->m_texel0_color, sss, sst, tilenum, 0, userdata, object/*, true*/);
-					}
-				}
-			}
-#endif
-
-			if (z_compare(zbcur, zhbcur, sz, dzpix, userdata, object))
-			{
-				int32_t cdith = 0;
-				int32_t adith = 0;
-				get_dither_values(scanline, j, &cdith, &adith, object);
-
-				color_t blended_pixel;
-				bool rendered = ((&m_blender)->*(m_blender.blend1[(userdata->m_blend_enable << 2) | blend_index]))(blended_pixel, cdith, adith, partialreject, sel0, userdata, object/*, false*/);
-
-				if (rendered)
-				{
-#if DEBUG_RDP_PIXEL
-					if (x == 157 && scanline == 89 && s_debug_drawing)
-					{
-						printf("WRITE1: %08x\n", (uint32_t)blended_pixel.to_rgba());
-					}
-#endif
-					((this)->*(m_write_pixel[object.m_misc_state.m_fb_size]))(curpixel, blended_pixel, userdata, object);
-					if (object.m_other_modes.z_update_en)
-					{
-						z_store(object, zbcur, zhbcur, sz, userdata->m_dzpix_enc);
-					}
-				}
-			}
-
-			sss = userdata->m_precomp_s;
-			sst = userdata->m_precomp_t;
+			get_pixel(next, walk, n + 1, object);
+			get_texels_1cycle(next, walk, n + 1, object);
+		}
+		if (!pixel.m_cvg && !uses.m_combined)
+		{
+			continue;
 		}
 
-		r.w += drinc;
-		g.w += dginc;
-		b.w += dbinc;
-		a.w += dainc;
-		s.w += dsinc;
-		t.w += dtinc;
-		w.w += dwinc;
-		z.w += dzinc;
+		userdata->m_combined_color = m_previous_combined;
+		userdata->m_shade_color = pixel.m_shade;
+		userdata->m_texel0_color = pixel.m_texel0;
+		userdata->m_texel1_color = next.m_texel0;
+		userdata->m_lod_fraction.set_all(pixel.m_lod_fraction);
+		userdata->m_noise_color.set_all(noise_color(pixel.m_noise, 0));
 
-		x += xinc;
+		color_t combined;
+		rdp_key_t key;
+		combine(1, combined, userdata, keyed ? &key : nullptr);
+		if (uses.m_combined)
+		{
+			m_previous_combined = combined;
+		}
+		if (pixel.m_cvg)
+		{
+			finish_pixel(walk, n, pixel, combined, keyed ? &key : nullptr, nullptr, nullptr, userdata, object);
+		}
 	}
 }
 
@@ -3782,446 +3297,126 @@ void n64_rdp::span_draw_2cycle(int32_t scanline, const extent_t &extent, const r
 {
 	assert(object.m_misc_state.m_fb_size < 4);
 
-	const int32_t clipx1 = object.m_scissor.m_xh;
-	const int32_t clipx2 = object.m_scissor.m_xl;
-	const int32_t tilenum = object.tilenum;
-	const bool flip = object.flip;
-
-	span_param_t r; r.w = extent.param[SPAN_R].start;
-	span_param_t g; g.w = extent.param[SPAN_G].start;
-	span_param_t b; b.w = extent.param[SPAN_B].start;
-	span_param_t a; a.w = extent.param[SPAN_A].start;
-	span_param_t z; z.w = extent.param[SPAN_Z].start;
-	span_param_t s; s.w = extent.param[SPAN_S].start;
-	span_param_t t; t.w = extent.param[SPAN_T].start;
-	span_param_t w; w.w = extent.param[SPAN_W].start;
-
-	const uint32_t zb = object.m_misc_state.m_zb_address >> 1;
-	const uint32_t zhb = object.m_misc_state.m_zb_address;
-
-	int32_t tile2 = (tilenum + 1) & 7;
-	int32_t tile1 = tilenum;
-	const uint32_t prim_tile = tilenum;
-
-	int32_t newtile1 = tile1;
-	int32_t news = 0;
-	int32_t newt = 0;
-
-	assert(uintptr_t(extent.userdata) != uintptr_t(uint64_t(0xcccccccc'cccccccc)));
-	rdp_span_aux* userdata = (rdp_span_aux*)extent.userdata;
-
-	m_tex_pipe.calculate_clamp_diffs(tile1, userdata, object);
-
-	bool partialreject = (userdata->m_color_inputs.blender2b_a[1] == &userdata->m_inv_pixel_color && userdata->m_color_inputs.blender1b_a[1] == &userdata->m_pixel_color);
-	int32_t sel0 = (userdata->m_color_inputs.blender2b_a[0] == &userdata->m_memory_color) ? 1 : 0;
-	int32_t sel1 = (userdata->m_color_inputs.blender2b_a[1] == &userdata->m_memory_color) ? 1 : 0;
-
-	int32_t drinc, dginc, dbinc, dainc;
-	int32_t dzinc, dzpix;
-	int32_t dsinc, dtinc, dwinc;
-	int32_t xinc;
-
-	if (!flip)
+	rdp_span_aux* const userdata = reinterpret_cast<rdp_span_aux*>(extent.userdata);
+	if (!userdata->m_visible)
 	{
-		drinc = -object.m_span_base.m_span_dr;
-		dginc = -object.m_span_base.m_span_dg;
-		dbinc = -object.m_span_base.m_span_db;
-		dainc = -object.m_span_base.m_span_da;
-		dzinc = -object.m_span_base.m_span_dz;
-		dsinc = -object.m_span_base.m_span_ds;
-		dtinc = -object.m_span_base.m_span_dt;
-		dwinc = -object.m_span_base.m_span_dw;
-		xinc = -1;
-	}
-	else
-	{
-		drinc = object.m_span_base.m_span_dr;
-		dginc = object.m_span_base.m_span_dg;
-		dbinc = object.m_span_base.m_span_db;
-		dainc = object.m_span_base.m_span_da;
-		dzinc = object.m_span_base.m_span_dz;
-		dsinc = object.m_span_base.m_span_ds;
-		dtinc = object.m_span_base.m_span_dt;
-		dwinc = object.m_span_base.m_span_dw;
-		xinc = 1;
+		return;
 	}
 
-	const int32_t fb_index = object.m_misc_state.m_fb_width * scanline;
+	span_walk walk(m_tex_pipe, scanline, extent, object);
+	const pipe_uses_t& uses = object.m_uses;
+	const bool keyed = object.m_other_modes.key_en;
 
-	int32_t cdith = 0;
-	int32_t adith = 0;
+	// Hidden pixels do go through the combiner, and a line counts as at least 4 pixels long
+	const int32_t begin = uses.m_combined ? 0 : walk.first;
+	const int32_t end = uses.m_combined ? std::max(walk.last, 3) : walk.last;
 
-	const int32_t xstart = extent.startx;
-	const int32_t xend = userdata->m_unscissored_rx;
-	const int32_t xend_scissored = extent.stopx;
-
-	int32_t x = xend;
-
-	const int32_t length = flip ? (xstart - xend) : (xend - xstart);
-
-	if(object.m_other_modes.z_source_sel)
+	auto const first_cycle = [this, userdata] (color_t& out, const rdp_pixel_t& pixel, const color_t& previous)
 	{
-		z.w = (uint32_t)object.m_misc_state.m_primitive_z << 16;
-		dzpix = object.m_misc_state.m_primitive_dz;
-		dzinc = 0;
-	}
-	else
+		userdata->m_combined_color = previous;
+		userdata->m_shade_color = pixel.m_shade;
+		userdata->m_texel0_color = pixel.m_texel0;
+		userdata->m_texel1_color = pixel.m_texel1;
+		userdata->m_lod_fraction.set_all(pixel.m_lod_fraction);
+		userdata->m_noise_color.set_all(noise_color(pixel.m_noise, 0));
+		combine(0, out, userdata);
+	};
+
+	// The first cycle is a pixel ahead
+	rdp_pixel_t pixels[2];
+	color_t firsts[2] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+	get_pixel(pixels[0], walk, begin, object);
+	get_texels_2cycle(pixels[0], walk, begin, object);
+	first_cycle(firsts[0], pixels[0], m_previous_combined);
+	for (int32_t n = begin; n <= end; n++)
 	{
-		dzpix = object.m_span_base.m_span_dzpix;
-	}
-
-	if (object.m_misc_state.m_fb_size > 4)
-		fatalerror("unsupported m_fb_size %d\n", object.m_misc_state.m_fb_size);
-
-	const int32_t blend_index = (object.m_other_modes.alpha_cvg_select ? 2 : 0) | ((object.m_other_modes.rgb_dither_sel < 3) ? 1 : 0);
-	const int32_t cycle0 = ((object.m_other_modes.sample_type & 1) << 1) | (object.m_other_modes.bi_lerp0 & 1);
-	const int32_t cycle1 = ((object.m_other_modes.sample_type & 1) << 1) | (object.m_other_modes.bi_lerp1 & 1);
-
-	int32_t sss = 0;
-	int32_t sst = 0;
-
-	if (object.m_other_modes.persp_tex_en)
-	{
-		tc_div(s.w >> 16, t.w >> 16, w.w >> 16, &sss, &sst);
-	}
-	else
-	{
-		tc_div_no_perspective(s.w >> 16, t.w >> 16, w.w >> 16, &sss, &sst);
-	}
-
-	userdata->m_start_span = true;
-	for (int32_t j = 0; j <= length; j++)
-	{
-		int32_t sr = r.w >> 14;
-		int32_t sg = g.w >> 14;
-		int32_t sb = b.w >> 14;
-		int32_t sa = a.w >> 14;
-		int32_t sz = (z.w >> 10) & 0x3fffff;
-
-		const bool valid_x = (flip) ? (x >= xend_scissored) : (x <= xend_scissored);
-
-		if (x >= clipx1 && x < clipx2 && valid_x)
+		const rdp_pixel_t& pixel = pixels[(n - begin) & 1];
+		rdp_pixel_t& next = pixels[(n - begin + 1) & 1];
+		color_t& next_first = firsts[(n - begin + 1) & 1];
+		const bool has_next = (n < end) || uses.m_next;
+		if (has_next)
 		{
-			const uint32_t compidx = m_compressed_cvmasks[userdata->m_cvg[x]];
-			userdata->m_current_pix_cvg = cvarray[compidx].cvg;
-			userdata->m_current_cvg_bit = cvarray[compidx].cvbit;
-			const uint8_t offx = cvarray[compidx].xoff;
-			const uint8_t offy = cvarray[compidx].yoff;
-			//lookup_cvmask_derivatives(userdata->m_cvg[x], &offx, &offy, userdata);
-
-			m_tex_pipe.lod_2cycle(&sss, &sst, s.w, t.w, w.w, dsinc, dtinc, dwinc, prim_tile, &tile1, &tile2, userdata, object);
-
-			news = userdata->m_precomp_s;
-			newt = userdata->m_precomp_t;
-			m_tex_pipe.lod_2cycle_limited(&news, &newt, s.w + dsinc, t.w + dtinc, w.w + dwinc, dsinc, dtinc, dwinc, prim_tile, &newtile1, object);
-
-			rgbaz_correct_triangle(offx, offy, &sr, &sg, &sb, &sa, &sz, userdata, object);
-			rgbaz_clip(sr, sg, sb, sa, &sz, userdata);
-
-			((m_tex_pipe).*(m_tex_pipe.m_cycle[cycle0]))(&userdata->m_texel0_color, &userdata->m_texel0_color, sss, sst, tile1, 0, userdata, object/*, false*/);
-			((m_tex_pipe).*(m_tex_pipe.m_cycle[cycle1]))(&userdata->m_texel1_color, &userdata->m_texel0_color, sss, sst, tile2, 1, userdata, object/*, false*/);
-
-			uint32_t t0a = userdata->m_texel0_color.get_a();
-			uint32_t t1a = userdata->m_texel1_color.get_a();
-			uint32_t tna = userdata->m_next_texel_color.get_a();
-			userdata->m_texel0_alpha.set(t0a, t0a, t0a, t0a);
-			userdata->m_texel1_alpha.set(t1a, t1a, t1a, t1a);
-			userdata->m_next_texel_alpha.set(tna, tna, tna, tna);
-
-			const uint8_t noise = machine().rand() << 3; // Not accurate
-			userdata->m_noise_color.set(0, noise, noise, noise);
-
-			rgbaint_t rgbsub_a(*userdata->m_color_inputs.combiner_rgbsub_a[0]);
-			rgbaint_t rgbsub_b(*userdata->m_color_inputs.combiner_rgbsub_b[0]);
-			rgbaint_t rgbmul(*userdata->m_color_inputs.combiner_rgbmul[0]);
-			rgbaint_t rgbadd(*userdata->m_color_inputs.combiner_rgbadd[0]);
-
-			rgbsub_a.merge_alpha(*userdata->m_color_inputs.combiner_alphasub_a[0]);
-			rgbsub_b.merge_alpha(*userdata->m_color_inputs.combiner_alphasub_b[0]);
-			rgbmul.merge_alpha(*userdata->m_color_inputs.combiner_alphamul[0]);
-			rgbadd.merge_alpha(*userdata->m_color_inputs.combiner_alphaadd[0]);
-
-			rgbsub_a.sign_extend(0x180, 0xfffffe00);
-			rgbsub_b.sign_extend(0x180, 0xfffffe00);
-			rgbadd.sign_extend(0x180, 0xfffffe00);
-
-			rgbadd.shl_imm(8);
-			rgbsub_a.sub(rgbsub_b);
-			rgbsub_a.mul(rgbmul);
-
-			rgbsub_a.add(rgbadd);
-			rgbsub_a.add_imm(0x0080);
-			rgbsub_a.sra_imm(8);
-			rgbsub_a.clamp_and_clear(0xfffffe00);
-
-			userdata->m_combined_color.set(rgbsub_a);
-
-			rgbaint_t temp_color(userdata->m_texel0_color);
-			userdata->m_texel0_color = userdata->m_texel1_color;
-			userdata->m_texel1_color = temp_color;
-
-			uint32_t ca = userdata->m_combined_color.get_a();
-			userdata->m_combined_alpha.set(ca, ca, ca, ca);
-			userdata->m_texel0_alpha.set(userdata->m_texel1_alpha);
-			userdata->m_texel1_alpha.set(userdata->m_next_texel_alpha);
-
-			rgbsub_a.set(*userdata->m_color_inputs.combiner_rgbsub_a[1]);
-			rgbsub_b.set(*userdata->m_color_inputs.combiner_rgbsub_b[1]);
-			rgbmul.set(*userdata->m_color_inputs.combiner_rgbmul[1]);
-			rgbadd.set(*userdata->m_color_inputs.combiner_rgbadd[1]);
-
-			rgbsub_a.merge_alpha(*userdata->m_color_inputs.combiner_alphasub_a[1]);
-			rgbsub_b.merge_alpha(*userdata->m_color_inputs.combiner_alphasub_b[1]);
-			rgbmul.merge_alpha(*userdata->m_color_inputs.combiner_alphamul[1]);
-			rgbadd.merge_alpha(*userdata->m_color_inputs.combiner_alphaadd[1]);
-
-			rgbsub_a.sign_extend(0x180, 0xfffffe00);
-			rgbsub_b.sign_extend(0x180, 0xfffffe00);
-			rgbadd.sign_extend(0x180, 0xfffffe00);
-
-			rgbadd.shl_imm(8);
-			rgbsub_a.sub(rgbsub_b);
-			rgbsub_a.mul(rgbmul);
-			rgbsub_a.add(rgbadd);
-			rgbsub_a.add_imm(0x0080);
-			rgbsub_a.sra_imm(8);
-			rgbsub_a.clamp_and_clear(0xfffffe00);
-
-			userdata->m_pixel_color.set(rgbsub_a);
-
-			//Alpha coverage combiner
-			userdata->m_pixel_color.set_a(get_alpha_cvg(userdata->m_pixel_color.get_a(), userdata, object));
-
-			const uint32_t curpixel = fb_index + x;
-			const uint32_t zbcur = zb + curpixel;
-			const uint32_t zhbcur = zhb + curpixel;
-
-			((this)->*(m_read_pixel[object.m_misc_state.m_fb_size]))(curpixel, userdata, object);
-
-#if DEBUG_RDP_PIXEL
-			if (s_debug_drawing)
-			{
-				//uint32_t x = curpixel % m_n64_periphs->vi_width;
-				//uint32_t y = curpixel / m_n64_periphs->vi_width;
-				//printf("%d, %d  ", x, scanline);
-				if (x == 157 && scanline == 89)
-				{
-					if (true)//finalcolor == 0)
-					{
-						static const char *s_fb_format[4] = { "I", "IA", "CI", "RGBA" };
-						static const char *s_blend1a_c0[4] = { "PIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend1b_c0[4] = { "PIXA", "FOGA", "SHADEA", "ZERO" };
-						static const char *s_blend2a_c0[4] = { "PIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend2b_c0[4] = { "INVPIXA", "MEMA", "ONE", "ZERO" };
-						static const char *s_blend1a_c1[4] = { "BPIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend1b_c1[4] = { "PIXA", "FOGA", "SHADEA", "ZERO" };
-						static const char *s_blend2a_c1[4] = { "BPIXC", "MEMC", "BLENDC", "FOGC" };
-						static const char *s_blend2b_c1[4] = { "INVPIXA", "MEMA", "ONE", "ZERO" };
-						static const char *s_suba_rgb[16] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "ONE", "NOISE", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO" };
-						static const char *s_subb_rgb[16] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "KEYC", "K4", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO" };
-						static const char *s_mul_rgb[32] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "KEYS", "CombinedA", "TEX0A", "TEX1A", "PRIMA", "SHADEA", "ENVA", "LODF", "PLODF", "K5",
-							"ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO", "ZERO" };
-						static const char *s_add_rgb[8] = { "Combined", "TEX0C", "TEX1C", "PRIMC", "SHADEC", "ENVC", "ONE", "ZERO" };
-						static const char *s_sub_a[16] = { "CombinedA", "TEX0A", "TEX1A", "PRIMA", "SHADEA", "ENVA", "ONE", "ZERO" };
-						static const char *s_mul_a[16] = { "LODF", "TEX0A", "TEX1A", "PRIMA", "SHADEA", "ENVA", "PLODF", "ZERO" };
-
-						printf("Write to %08x: %d, %d\n", curpixel, x, scanline);
-						printf("m_fb_size: %d\n", 4 << object.m_misc_state.m_fb_size);
-						printf("m_fb_format: %s\n", s_fb_format[object.m_misc_state.m_fb_format]);
-						printf("blend enable: %d\n", userdata->m_blend_enable);
-						printf("other modes:\n");
-						printf("    cycle_type: %d\n", object.m_other_modes.cycle_type);
-						printf("    persp_tex_en: %d\n", object.m_other_modes.persp_tex_en);
-						printf("    detail_tex_en: %d\n", object.m_other_modes.detail_tex_en);
-						printf("    sharpen_tex_en: %d\n", object.m_other_modes.sharpen_tex_en);
-						printf("    tex_lod_en: %d\n", object.m_other_modes.tex_lod_en);
-						printf("    en_tlut: %d\n", object.m_other_modes.en_tlut);
-						printf("    tlut_type: %d\n", object.m_other_modes.tlut_type);
-						printf("    sample_type: %d\n", object.m_other_modes.sample_type);
-						printf("    mid_texel: %d\n", object.m_other_modes.mid_texel);
-						printf("    bi_lerp0: %d\n", object.m_other_modes.bi_lerp0);
-						printf("    bi_lerp1: %d\n", object.m_other_modes.bi_lerp1);
-						printf("    convert_one: %d\n", object.m_other_modes.convert_one);
-						printf("    key_en: %d\n", object.m_other_modes.key_en);
-						printf("    rgb_dither_sel: %d\n", object.m_other_modes.rgb_dither_sel);
-						printf("    alpha_dither_sel: %d\n", object.m_other_modes.alpha_dither_sel);
-						printf("    blend_m1a_0 (A Cycle 0, 1): %s\n", s_blend1a_c0[object.m_other_modes.blend_m1a_0]);
-						printf("    blend_m1a_1 (A Cycle 1, 1): %s\n", s_blend1a_c1[object.m_other_modes.blend_m1a_1]);
-						printf("    blend_m1b_0 (B Cycle 0, 1): %s\n", s_blend1b_c0[object.m_other_modes.blend_m1b_0]);
-						printf("    blend_m1b_1 (B Cycle 1, 1): %s\n", s_blend1b_c1[object.m_other_modes.blend_m1b_1]);
-						printf("    blend_m2a_0 (A Cycle 0, 2): %s\n", s_blend2a_c0[object.m_other_modes.blend_m2a_0]);
-						printf("    blend_m2a_1 (A Cycle 1, 2): %s\n", s_blend2a_c1[object.m_other_modes.blend_m2a_1]);
-						printf("    blend_m2b_0 (B Cycle 0, 2): %s\n", s_blend2b_c0[object.m_other_modes.blend_m2b_0]);
-						printf("    blend_m2b_1 (B Cycle 1, 2): %s\n", s_blend2b_c1[object.m_other_modes.blend_m2b_1]);
-						printf("    tex_edge: %d\n", object.m_other_modes.tex_edge);
-						printf("    force_blend: %d\n", object.m_other_modes.force_blend);
-						printf("    blend_shift: %d\n", object.m_other_modes.blend_shift);
-						printf("    alpha_cvg_select: %d\n", object.m_other_modes.alpha_cvg_select);
-						printf("    cvg_times_alpha: %d\n", object.m_other_modes.cvg_times_alpha);
-						printf("    z_mode: %d\n", object.m_other_modes.z_mode);
-						printf("    cvg_dest: %d\n", object.m_other_modes.cvg_dest);
-						printf("    color_on_cvg: %d\n", object.m_other_modes.color_on_cvg);
-						printf("    image_read_en: %d\n", object.m_other_modes.image_read_en);
-						printf("    z_update_en: %d\n", object.m_other_modes.z_update_en);
-						printf("    z_compare_en: %d\n", object.m_other_modes.z_compare_en);
-						printf("    antialias_en: %d\n", object.m_other_modes.antialias_en);
-						printf("    z_source_sel: %d\n", object.m_other_modes.z_source_sel);
-						printf("    dither_alpha_en: %d\n", object.m_other_modes.dither_alpha_en);
-						printf("    alpha_compare_en: %d\n", object.m_other_modes.alpha_compare_en);
-						printf("    alpha_dither_mode: %d\n", object.m_other_modes.alpha_dither_mode);
-						printf("combine:\n");
-						printf("    RGB sub A, cycle 0: %s\n", s_suba_rgb[m_combine.sub_a_rgb0]);
-						printf("    RGB sub B, cycle 0: %s\n", s_subb_rgb[m_combine.sub_b_rgb0]);
-						printf("    RGB mul, cycle 0: %s\n", s_mul_rgb[m_combine.mul_rgb0]);
-						printf("    RGB add, cycle 0: %s\n", s_add_rgb[m_combine.add_rgb0]);
-						printf("    Alpha sub A, cycle 0: %s\n", s_sub_a[m_combine.sub_a_a0]);
-						printf("    Alpha sub B, cycle 0: %s\n", s_sub_a[m_combine.sub_b_a0]);
-						printf("    Alpha mul, cycle 0: %s\n", s_mul_a[m_combine.mul_a0]);
-						printf("    Alpha add, cycle 0: %s\n\n", s_add_rgb[m_combine.add_a0]);
-						printf("    RGB sub A, cycle 1: %s\n", s_suba_rgb[m_combine.sub_a_rgb1]);
-						printf("    RGB sub B, cycle 1: %s\n", s_subb_rgb[m_combine.sub_b_rgb1]);
-						printf("    RGB mul, cycle 1: %s\n", s_mul_rgb[m_combine.mul_rgb1]);
-						printf("    RGB add, cycle 1: %s\n", s_add_rgb[m_combine.add_rgb1]);
-						printf("    Alpha sub A, cycle 1: %s\n", s_sub_a[m_combine.sub_a_a1]);
-						printf("    Alpha sub B, cycle 1: %s\n", s_sub_a[m_combine.sub_b_a1]);
-						printf("    Alpha mul, cycle 1: %s\n", s_mul_a[m_combine.mul_a1]);
-						printf("    Alpha add, cycle 1: %s\n\n", s_add_rgb[m_combine.add_a1]);
-						printf("Texel 0: %08x\n", (uint32_t)userdata->m_texel0_color.to_rgba());
-						printf("Texel 1: %08x\n", (uint32_t)userdata->m_texel1_color.to_rgba());
-						printf("Env: %08x\n", (uint32_t)userdata->m_env_color.to_rgba());
-						printf("Prim: %08x\n", (uint32_t)userdata->m_prim_color.to_rgba());
-						printf("Mem: %08x\n", (uint32_t)userdata->m_memory_color.to_rgba());
-						printf("Shade: %08x\n", (uint32_t)userdata->m_shade_color.to_rgba());
-						printf("sargb: %08x, %08x, %08x, %08x\n", (uint32_t)sa, (uint32_t)sr, (uint32_t)sg, (uint32_t)sb);
-
-						printf("Blend index: %d\n", (userdata->m_blend_enable << 2) | blend_index);
-						int32_t cdith = 0;
-						int32_t adith = 0;
-						get_dither_values(scanline, j, &cdith, &adith, object);
-						color_t reblended_pixel;
-						((&m_blender)->*(m_blender.blend2[(userdata->m_blend_enable << 2) | blend_index]))(reblended_pixel, cdith, adith, partialreject, sel0, sel1, userdata, object/*, true*/);
-
-						//((m_tex_pipe).*(m_tex_pipe.m_cycle[cycle0]))(&userdata->m_texel0_color, &userdata->m_texel0_color, sss, sst, tilenum, 0, userdata, object/*, true*/);
-					}
-				}
-			}
-#endif
-
-			if(z_compare(zbcur, zhbcur, sz, dzpix, userdata, object))
-			{
-				get_dither_values(scanline, j, &cdith, &adith, object);
-
-				color_t blended_pixel;
-				bool rendered = ((&m_blender)->*(m_blender.blend2[(userdata->m_blend_enable << 2) | blend_index]))(blended_pixel, cdith, adith, partialreject, sel0, sel1, userdata, object/*, false*/);
-
-				if (rendered)
-				{
-#if DEBUG_RDP_PIXEL
-					if (x == 157 && scanline == 89 && s_debug_drawing)
-					{
-						printf("WRITE2: %08x\n", (uint32_t)blended_pixel.to_rgba());
-					}
-#endif
-					((this)->*(m_write_pixel[object.m_misc_state.m_fb_size]))(curpixel, blended_pixel, userdata, object);
-					if (object.m_other_modes.z_update_en)
-					{
-						z_store(object, zbcur, zhbcur, sz, userdata->m_dzpix_enc);
-					}
-				}
-			}
-			sss = userdata->m_precomp_s;
-			sst = userdata->m_precomp_t;
+			get_pixel(next, walk, n + 1, object);
+			get_texels_2cycle(next, walk, n + 1, object);
 		}
 
-		r.w += drinc;
-		g.w += dginc;
-		b.w += dbinc;
-		a.w += dainc;
-		s.w += dsinc;
-		t.w += dtinc;
-		w.w += dwinc;
-		z.w += dzinc;
-
-		x += xinc;
+		const bool visible = (n >= walk.first) && (n <= walk.last) && (pixel.m_cvg || uses.m_prev_memory);
+		color_t combined(0, 0, 0, 0);
+		rdp_key_t key;
+		if (visible || uses.m_combined)
+		{
+			userdata->m_combined_color = firsts[(n - begin) & 1];
+			userdata->m_shade_color = pixel.m_shade;
+			userdata->m_texel0_color = pixel.m_texel1;
+			userdata->m_texel1_color = next.m_texel0;
+			userdata->m_lod_fraction.set_all(pixel.m_lod_fraction);
+			userdata->m_noise_color.set_all(noise_color(pixel.m_noise, 1));
+			combine(1, combined, userdata, keyed ? &key : nullptr);
+		}
+		if (has_next)
+		{
+			first_cycle(next_first, next, combined);
+		}
+		if (visible)
+		{
+			finish_pixel(walk, n, pixel, combined, keyed ? &key : nullptr, &next_first, &next, userdata, object);
+		}
+		if ((n == end) && uses.m_combined)
+		{
+			m_previous_combined = next_first;
+		}
 	}
 }
 
+// Four pixels for each step of S and T, whatever the texture's size
 void n64_rdp::span_draw_copy(int32_t scanline, const extent_t &extent, const rdp_poly_state &object, int32_t threadid)
 {
-	const int32_t clipx1 = object.m_scissor.m_xh;
-	const int32_t clipx2 = object.m_scissor.m_xl;
-	const int32_t tilenum = object.tilenum;
-	const bool flip = object.flip;
-
-	rdp_span_aux* userdata = (rdp_span_aux*)extent.userdata;
-	const int32_t xstart = extent.startx;
-	const int32_t xend = userdata->m_unscissored_rx;
-	const int32_t xend_scissored = extent.stopx;
-	const int32_t xinc = flip ? 1 : -1;
-	const int32_t length = flip ? (xstart - xend) : (xend - xstart);
-
-	span_param_t s; s.w = extent.param[SPAN_S].start;
-	span_param_t t; t.w = extent.param[SPAN_T].start;
-
-	const int32_t ds = object.m_span_base.m_span_ds / 4;
-	const int32_t dt = object.m_span_base.m_span_dt / 4;
-	const int32_t dsinc = flip ? (ds) : -ds;
-	const int32_t dtinc = flip ? (dt) : -dt;
-
-	const int32_t fb_index = object.m_misc_state.m_fb_width * scanline;
-
-	int32_t x = xend;
-
-	for (int32_t j = 0; j <= length; j++)
+	const rdp_span_aux* const userdata = reinterpret_cast<const rdp_span_aux*>(extent.userdata);
+	if (!userdata->m_visible)
 	{
-		const bool valid_x = (flip) ? (x >= xend_scissored) : (x <= xend_scissored);
+		return;
+	}
 
-		if (x >= clipx1 && x < clipx2 && valid_x)
+	const span_walk walk(m_tex_pipe, scanline, extent, object);
+	const uint32_t fb_index = object.m_misc_state.m_fb_width * scanline;
+	const int32_t size = object.m_misc_state.m_fb_size;
+
+	uint16_t data[4];
+	for (int32_t n = walk.first; n <= walk.last; n++)
+	{
+		if ((n == walk.first) || !(n & 3))
 		{
-			int32_t sss = s.h.h;
-			int32_t sst = t.h.h;
-			m_tex_pipe.copy(&userdata->m_texel0_color, sss, sst, tilenum, object, userdata);
-
-			uint32_t curpixel = fb_index + x;
-			if (userdata->m_texel0_color.get_a() != 0 || !object.m_other_modes.alpha_compare_en || object.m_misc_state.m_fb_size == 1)
-			{
-				((this)->*(m_copy_pixel[object.m_misc_state.m_fb_size]))(curpixel, userdata->m_texel0_color, object);
-			}
+			m_tex_pipe.copy(data, walk.value(SPAN_S, n >> 2) >> 16, walk.value(SPAN_T, n >> 2) >> 16, object.tilenum, object);
 		}
 
-		s.w += dsinc;
-		t.w += dtinc;
-		x += xinc;
+		const uint16_t pixel = data[n & 3];
+		if (object.m_other_modes.alpha_compare_en)
+		{
+			// by the byte that is written in an 8-bit image, otherwise by the pixel's lowest bit
+			if ((size == PIXEL_SIZE_8BIT) ? ((pixel >> 8) < userdata->m_blend_color.get_a32()) : !(pixel & 1))
+			{
+				continue;
+			}
+		}
+		((this)->*(m_copy_pixel[size]))(fb_index + walk.x(n) + walk.move_x, pixel, object);
 	}
 }
 
+// All pixels that the shape touches, also the one at the right edge
 void n64_rdp::span_draw_fill(int32_t scanline, const extent_t &extent, const rdp_poly_state &object, int32_t threadid)
 {
 	assert(object.m_misc_state.m_fb_size < 4);
 
-	const bool flip = object.flip;
-
-	const int32_t clipx1 = object.m_scissor.m_xh;
-	const int32_t clipx2 = object.m_scissor.m_xl;
-
-	const int32_t xinc = flip ? 1 : -1;
-
-	const int32_t fb_index = object.m_misc_state.m_fb_width * scanline;
-
-	const int32_t xstart = extent.startx;
-	const int32_t xend_scissored = extent.stopx;
-
-	int32_t x = xend_scissored;
-
-	const int32_t length = flip ? (xstart - xend_scissored) : (xend_scissored - xstart);
-
-	for (int32_t j = 0; j <= length; j++)
+	const rdp_span_aux* const userdata = reinterpret_cast<const rdp_span_aux*>(extent.userdata);
+	if (!userdata->m_visible)
 	{
-		if (x >= clipx1 && x < clipx2)
-		{
-			((this)->*(m_fill_pixel[object.m_misc_state.m_fb_size]))(fb_index + x, object);
-		}
+		return;
+	}
 
-		x += xinc;
+	const uint32_t fb_index = object.m_misc_state.m_fb_width * scanline;
+	const int32_t last = std::max(extent.startx, extent.stopx);
+	for (int32_t x = std::min(extent.startx, extent.stopx); x <= last; x++)
+	{
+		((this)->*(m_fill_pixel[object.m_misc_state.m_fb_size]))(fb_index + x, object);
 	}
 }

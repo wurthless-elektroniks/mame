@@ -18,53 +18,38 @@
 
 #pragma once
 
-#include "n64_v.h"
+#include "n64types.h"
 
 class n64_blender_t
 {
-	public:
-		typedef bool (n64_blender_t::*blender1)(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		typedef bool (n64_blender_t::*blender2)(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
+public:
+	n64_blender_t();
 
-		n64_blender_t(running_machine &machine, n64_rdp &rdp);
+	// what the image gives to a cycle
+	struct memory_input
+	{
+		color_t color;
+		uint32_t cvg;           // 0-7
+		int32_t shift_a;        // how far the weights move apart, by the difference in delta Z
+		int32_t shift_b;
+	};
 
-		blender1            blend1[8];
-		blender2            blend2[8];
+	// pixel: the combiner's colour and alpha, or in the second of two cycles the first one's colour and the combiner's alpha
+	void first_cycle(color_t& out, const color_t& pixel, const memory_input& memory, int32_t shade_alpha, const rdp_span_aux& userdata, const other_modes_t& modes) const;
+	void last_cycle(color_t& out, const color_t& pixel, const memory_input& memory, int32_t shade_alpha, const rdp_span_aux& userdata, const other_modes_t& modes) const;
 
-		running_machine &machine() const { return m_machine; }
+	// dither: one number for each of red, green and blue, 0-7
+	void dither(color_t& color, const color_t& dither) const;
 
-	private:
-		running_machine&    m_machine;
+private:
+	struct weights { int32_t a, b; };
 
-		int32_t min(const int32_t x, const int32_t min);
-		bool alpha_reject(rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool test_for_reject(rdp_span_aux* userdata, const rdp_poly_state& object);
-		void blend_pipe(const int cycle, const int special, color_t& out, rdp_span_aux* userdata, const rdp_poly_state& object);
-		void blend_with_partial_reject(color_t& out, int32_t cycle, int32_t partialreject, int32_t select, rdp_span_aux* userdata, const rdp_poly_state& object);
+	static const color_t& color_input(int32_t select, const color_t& pixel, const memory_input& memory, const rdp_span_aux& userdata);
+	static weights get_weights(int32_t select_a, int32_t select_b, const color_t& pixel, const memory_input& memory, int32_t shade_alpha, const rdp_span_aux& userdata);
+	static void sum(color_t& out, const color_t& p, const color_t& m, const weights& w);
 
-		bool cycle1_noblend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle1_noblend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle1_noblend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle1_noblend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle1_blend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle1_blend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle1_blend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle1_blend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, rdp_span_aux* userdata, const rdp_poly_state& object);
-
-		bool cycle2_noblend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle2_noblend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle2_noblend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle2_noblend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle2_blend_noacvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle2_blend_noacvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle2_blend_acvg_nodither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-		bool cycle2_blend_acvg_dither(color_t& blended_pixel, int dith, int adseed, int partialreject, int sel0, int sel1, rdp_span_aux* userdata, const rdp_poly_state& object);
-
-		int32_t dither_alpha(int32_t alpha, int32_t dither);
-		int32_t dither_color(int32_t color, int32_t dither);
-
-		uint8_t               m_color_dither[256 * 8];
-		uint8_t               m_alpha_dither[256 * 8];
+	uint8_t m_color_dither[256 * 8];
+	uint8_t m_divider[16][0x800];
 };
 
 #endif // MAME_NINTENDO_RDPBLEND_H
