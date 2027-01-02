@@ -249,9 +249,10 @@ struct pipe_uses_t
 	bool m_combined;            // COMBINED before anything has been combined: the previous pixel's
 	bool m_prev_memory;         // the image in the first of two blender cycles: the previous pixel's
 	bool m_next;                // something of the next pixel
+	bool m_unpainted;           // 8-bit and 4-bit images: pixels that aren't painted leave something for the ninth bits
 
 	// these depend on the line before, so lines have to be drawn in order
-	bool ordered() const { return m_combined || m_prev_memory; }
+	bool ordered() const { return m_combined || m_prev_memory || m_unpainted; }
 };
 
 struct rdp_poly_state
@@ -299,6 +300,7 @@ struct rdp_span_aux
 {
 	bool                m_visible;              // the line has pixels inside the scissor
 	int32_t             m_start_x;              // the pixel at the major edge, where the line is started
+	bool                m_first_line;           // the first line of the shape that is visible
 	bool                m_has_next_line;
 	int32_t             m_next_line_stw[3];     // S, T and W at the start of the line below
 	uint16_t            m_cvg[RDP_CVG_SPAN_MAX];
@@ -327,6 +329,7 @@ struct rdp_span_aux
 	int32_t               m_shift_b;
 	int32_t               m_blend_enable;
 	bool                m_pre_wrap;
+	bool                m_painted;
 	int32_t               m_dzpix_enc;
 	int32_t               m_dzmem_enc;
 };

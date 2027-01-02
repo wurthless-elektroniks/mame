@@ -9,6 +9,7 @@
 #include "endianness.h"
 
 #include <algorithm>
+#include <utility>
 
 /*****************************************************************************/
 
@@ -93,9 +94,6 @@
 #define GETMEDCOL(x)    (((x) & 0x7c0) >> 3)
 #define GETHICOL(x)     (((x) & 0xf800) >> 8)
 
-#define HREADADDR8(in)          /*(((in) <= MEM8_LIMIT) ? */(m_hidden_bits[(in) ^ BYTE_ADDR_XOR])/* : 0)*/
-#define HWRITEADDR8(in, val)    /*{if ((in) <= MEM8_LIMIT) */m_hidden_bits[(in) ^ BYTE_ADDR_XOR] = val;/*}*/
-
 //sign-extension macros
 #define SIGN22(x)   ((((x) & 0x3fffff) ^ 0x200000) - 0x200000)
 #define SIGN17(x)   ((((x) & 0x1ffff) ^ 0x10000) - 0x10000)
@@ -171,6 +169,9 @@ public:
 	void        set_status(uint32_t val) { m_status = val; }
 	uint32_t    get_status() const { return m_status; }
 
+	// How long the commands since the last call take on a console, in clocks.  Here they are done at once.
+	uint32_t    take_clocks() { return std::exchange(m_clocks, 0); }
+
 	// Color Combiner
 	void        combine(int cycle, color_t& out, rdp_span_aux* userdata, rdp_key_t* key = nullptr);
 	void        set_suba_input_rgb(color_t** input, int32_t code, rdp_span_aux* userdata);
@@ -184,6 +185,12 @@ public:
 	uint8_t*      get_tmem8() { return m_tmem.get(); }
 	uint16_t*     get_tmem16() { return (uint16_t*)m_tmem.get(); }
 
+	// RDRAM has a ninth bit in each byte, which only the RDP can see.  A halfword is 18 bits here: the 16 that the CPU sees, and
+	// below them the upper byte's ninth bit and the lower byte's.
+	uint32_t    read_halfword(uint32_t index) const;
+	void        write_halfword(uint32_t index, uint16_t value, uint32_t hidden);
+	void        write_byte(uint32_t address, uint8_t value, uint32_t hidden);
+
 	// Span rasterization
 	void        span_draw_1cycle(int32_t scanline, const extent_t &extent, const rdp_poly_state &object, int32_t threadid);
 	void        span_draw_2cycle(int32_t scanline, const extent_t &extent, const rdp_poly_state &object, int32_t threadid);
@@ -196,12 +203,10 @@ public:
 	void            render_spans(int32_t start, int32_t end, int32_t tilenum, bool flip, extent_t* spans, bool rect, rdp_poly_state* object);
 	static int32_t    get_alpha_cvg(int32_t comb_alpha, int32_t adith, const int32_t* key_alpha, uint32_t& cvg, const other_modes_t& modes);
 
-	void            z_store(const rdp_poly_state &object, uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t z, uint32_t enc);
-	uint32_t          z_decompress(uint32_t zcurpixel);
-	uint32_t          dz_decompress(uint32_t zcurpixel, uint32_t dzcurpixel);
+	void            z_store(uint32_t zcurpixel, uint32_t z, uint32_t enc);
 	uint32_t          dz_compress(uint32_t value);
 	int32_t           normalize_dzpix(int32_t sum);
-	bool            z_compare(uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t sz, uint16_t dzpix, rdp_span_aux* userdata, const rdp_poly_state &object);
+	bool            z_compare(uint32_t zcurpixel, uint32_t sz, uint16_t dzpix, rdp_span_aux* userdata, const rdp_poly_state &object);
 
 	// Commands
 	void        cmd_noop(uint64_t *cmd_buf);
@@ -268,8 +273,6 @@ public:
 
 	n64_texture_pipe_t m_tex_pipe;
 
-	uint8_t m_hidden_bits[0x800000];
-
 	uint8_t m_replicated_rgba[32];
 
 	uint16_t m_dzpix_normalize[0x10000];
@@ -307,10 +310,10 @@ private:
 	void    read_pixel8(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object);
 	void    read_pixel16(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object);
 	void    read_pixel32(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object);
-	void    copy_pixel4(uint32_t curpixel, uint16_t data, const rdp_poly_state &object);
-	void    copy_pixel8(uint32_t curpixel, uint16_t data, const rdp_poly_state &object);
-	void    copy_pixel16(uint32_t curpixel, uint16_t data, const rdp_poly_state &object);
-	void    copy_pixel32(uint32_t curpixel, uint16_t data, const rdp_poly_state &object);
+	void    copy_pixel4(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object);
+	void    copy_pixel8(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object);
+	void    copy_pixel16(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object);
+	void    copy_pixel32(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object);
 	void    fill_pixel4(uint32_t curpixel, const rdp_poly_state &object);
 	void    fill_pixel8(uint32_t curpixel, const rdp_poly_state &object);
 	void    fill_pixel16(uint32_t curpixel, const rdp_poly_state &object);
@@ -319,11 +322,17 @@ private:
 	void    precalc_cvmask_derivatives(void);
 	void    z_build_com_table(void);
 
+	uint32_t memory_clocks(uint32_t bytes) const { return ((bytes * 14) + 31) / 32; }
+	uint32_t line_clocks(int32_t made, int32_t visible) const;
+
+	void    remember_read(uint32_t curpixel, const rdp_poly_state &object);
+	void    remember_written(int32_t first, int32_t last, const extent_t* extents, bool flip);
+
 	static uint32_t get_final_cvg(const rdp_span_aux* userdata, const other_modes_t& modes);
 
 	typedef void (n64_rdp::*write_pixel_t) (uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object);
 	typedef void (n64_rdp::*read_pixel_t) (uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object);
-	typedef void (n64_rdp::*copy_pixel_t) (uint32_t curpixel, uint16_t data, const rdp_poly_state &object);
+	typedef void (n64_rdp::*copy_pixel_t) (uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object);
 	typedef void (n64_rdp::*fill_pixel_t) (uint32_t curpixel, const rdp_poly_state &object);
 
 	write_pixel_t     m_write_pixel[4];
@@ -343,6 +352,19 @@ private:
 	n64_blender_t::memory_input m_previous_memory;
 	int32_t                     m_previous_dzmem_enc;
 
+	// The last 128 bits that were read from an image, and the halfword in them where the last 64 start.  Without image_read,
+	// this is what the blender gets.
+	uint16_t  m_last_read[8];
+	uint32_t  m_last_read_start;
+
+	// Drawing collects a line in a buffer for 16 bytes.  For 8-bit and 4-bit images, what is left of earlier lines matters.
+	uint8_t   m_line_hidden[8];     // the ninth bit for each halfword
+	uint8_t   m_line_red[8];        // the byte at the even address
+	uint32_t  m_line_painted;       // the address of the previous pixel of this line, if it was painted
+
+	// Each halfword as the RDP has written it last.  See read_halfword().
+	std::unique_ptr<uint32_t[]> m_written;
+
 	cv_mask_derivative_t cvarray[(1 << 8)];
 
 	uint16_t  m_z_com_table[0x40000]; //precalced table of compressed z values, 18b: 512 KB array!
@@ -356,6 +378,7 @@ private:
 	uint32_t  m_end;
 	uint32_t  m_current;
 	uint32_t  m_status;
+	uint32_t  m_clocks;
 
 	std::unique_ptr<uint8_t[]>  m_tmem;
 

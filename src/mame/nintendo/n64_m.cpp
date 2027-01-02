@@ -239,8 +239,9 @@ void n64_periphs::device_reset()
 	si_dma_dir = 0;
 	si_dma_timer->adjust(attotime::never);
 
-	dp_clock = 0;
-
+	dp_clock_start = machine().time();
+	dp_busy_until = attotime::zero;
+	dp_sync_times = std::queue<attotime>();
 	dp_delay_timer->adjust(attotime::never);
 
 	cic_status = 0;
@@ -713,12 +714,7 @@ uint32_t n64_periphs::sp_reg_r(offs_t offset)
 			return m_rdp->get_status();
 
 		case 0x30/4:        // DP_CMD_CLOCK
-			if(!(m_rdp->get_status() & DP_STATUS_FREEZE))
-			{
-				dp_clock += 13;
-				return dp_clock;
-			}
-			break;
+			return dp_clock_r();
 
 		case 0x40000/4:     // PC
 			return m_rsp->state_int(RSP_PC) & 0x00000fff;
@@ -913,15 +909,44 @@ void n64_periphs::sp_reg_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 
 // RDP Interface
 
+// The RDP draws everything at once, but the interrupt only comes when a console would be done.
+// TODO: DP_STATUS, DP_CURRENT and the busy counters don't show that it's still drawing.
+void n64_periphs::dp_add_busy_time()
+{
+	dp_busy_until = std::max(dp_busy_until, machine().time()) + attotime::from_ticks(m_rdp->take_clocks(), DP_CLOCK_RATE);
+}
+
 void n64_periphs::dp_full_sync()
 {
-	dp_delay_timer->adjust(attotime::from_hz(62500000 / 100));
+	dp_add_busy_time();
+
+	// another list can be drawn before the interrupt of the last one
+	const attotime done = std::max(dp_busy_until, machine().time() + attotime::from_ticks(100, DP_CLOCK_RATE));
+	dp_sync_times.push(done);
+	if (dp_sync_times.size() == 1)
+	{
+		dp_delay_timer->adjust(done - machine().time());
+	}
 }
 
 TIMER_CALLBACK_MEMBER(n64_periphs::dp_delay_callback)
 {
-	dp_delay_timer->adjust(attotime::never);
+	dp_sync_times.pop();
+	if (dp_sync_times.empty())
+	{
+		dp_delay_timer->adjust(attotime::never);
+	}
+	else
+	{
+		dp_delay_timer->adjust(std::max(dp_sync_times.front(), machine().time()) - machine().time());
+	}
 	signal_rcp_interrupt(DP_INTERRUPT);
+}
+
+// It always runs, whatever the RDP does
+uint32_t n64_periphs::dp_clock_r() const
+{
+	return (machine().time() - dp_clock_start).as_ticks(DP_CLOCK_RATE) & 0xffffff;
 }
 
 uint32_t n64_periphs::dp_reg_r(offs_t offset, uint32_t mem_mask)
@@ -941,12 +966,7 @@ uint32_t n64_periphs::dp_reg_r(offs_t offset, uint32_t mem_mask)
 			return m_rdp->get_status();
 
 		case 0x10/4:        // DP_CLOCK_REG
-			if(!(m_rdp->get_status() & DP_STATUS_FREEZE))
-			{
-				dp_clock += 13;
-				return dp_clock;
-			}
-			break;
+			return dp_clock_r();
 
 		default:
 			logerror("dp_reg_r: %08X, %08X at %08X\n", offset, mem_mask, m_vr4300->pc());
@@ -982,6 +1002,7 @@ void n64_periphs::dp_reg_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 				m_rdp->set_end(data & ~7);
 				auto profile = g_profiler.start(PROFILER_USER1);
 				m_rdp->process_command_list();
+				dp_add_busy_time();
 				break;
 			}
 			else
@@ -989,6 +1010,7 @@ void n64_periphs::dp_reg_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 				m_rdp->set_end(data & ~7);
 				auto profile = g_profiler.start(PROFILER_USER1);
 				m_rdp->process_command_list();
+				dp_add_busy_time();
 				break;
 			}
 
@@ -1001,7 +1023,7 @@ void n64_periphs::dp_reg_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 			//if (data & 0x00000008)  current_status |= DP_STATUS_FREEZE; // Temp: Do nothing for now
 			if (data & 0x00000010)  current_status &= ~DP_STATUS_FLUSH;
 			if (data & 0x00000020)  current_status |= DP_STATUS_FLUSH;
-			if (data & 0x00000200)  dp_clock = 0;
+			if (data & 0x00000200)  dp_clock_start = machine().time();
 			m_rdp->set_status(current_status);
 			break;
 		}

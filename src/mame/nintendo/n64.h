@@ -16,6 +16,8 @@
 
 #include "screen.h"
 
+#include <queue>
+
 /*----------- driver state -----------*/
 
 class n64_rdp;
@@ -131,6 +133,8 @@ public:
 	void check_interrupts();
 
 	void dp_full_sync();
+	void dp_add_busy_time();
+	uint32_t dp_clock_r() const;
 	void ai_timer_tick();
 	void pi_dma_tick();
 	void si_dma_tick();
@@ -174,8 +178,6 @@ public:
 
 	void poll_reset_button(bool button);
 
-	uint32_t dp_clock = 0;
-
 protected:
 	// device-level overrides
 	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
@@ -197,7 +199,12 @@ private:
 
 	bool reset_held = false;
 	emu_timer *reset_timer = nullptr;
+
+	static constexpr uint32_t DP_CLOCK_RATE = 62'500'000;
 	emu_timer *dp_delay_timer = nullptr;
+	attotime dp_clock_start;
+	attotime dp_busy_until;
+	std::queue<attotime> dp_sync_times;     // when the interrupts are due
 
 	uint8_t is64_buffer[0x10000]{};
 

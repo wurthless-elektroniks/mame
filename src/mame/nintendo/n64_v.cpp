@@ -332,7 +332,7 @@ void n64_periphs::video_line(rgb_t *dest, int32_t line, uint32_t width) const
 
 		// The dither filter takes back most of the RDP's ordered dither, where a pixel has full coverage: a channel gets 1/8
 		// of a step more for each of the eight neighbours that is brighter, and 1/8 less for each that is darker.
-		if (dither_filter && BIT(pix, 0) && ((m_rdp->m_hidden_bits[(address & 0x3fffff) ^ BYTE_ADDR_XOR] & 3) == 3))
+		if (dither_filter && BIT(pix, 0) && ((m_rdp->read_halfword(address & 0x3fffff) & 3) == 3))
 		{
 			for (uint32_t above : { address - vi_width, address, address + vi_width })
 			{
@@ -833,17 +833,41 @@ uint16_t n64_rdp::decompress_cvmask_frombyte(uint8_t x)
 	return y;
 }
 
-void n64_rdp::z_store(const rdp_poly_state &object, uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t z, uint32_t enc)
+// The CPU and DMA write to RDRAM without the RDP noticing, and a console then sets both ninth bits to the halfword's lowest bit.
+// Here that happens as soon as the halfword isn't what the RDP has written last.
+// TODO: this misses a write of the same value.  A cache line takes the other halfwords of its 16 bytes along, and an uncached
+// store of a byte sets only that byte's ninth bit.
+uint32_t n64_rdp::read_halfword(uint32_t index) const
 {
-	uint16_t zval = m_z_com_table[z & 0x3ffff]|(enc >> 2);
-	if(zcurpixel <= MEM16_LIMIT)
+	if (index > MEM16_LIMIT)
 	{
-		((uint16_t*)m_rdram)[zcurpixel ^ WORD_ADDR_XOR] = zval;
+		return 0;
 	}
-	if(dzcurpixel <= MEM8_LIMIT)
+	const uint32_t value = RREADIDX16(index);
+	const uint32_t written = m_written[index];
+	return ((written >> 2) == value) ? written : ((value << 2) | ((value & 1) * 3));
+}
+
+void n64_rdp::write_halfword(uint32_t index, uint16_t value, uint32_t hidden)
+{
+	if (index <= MEM16_LIMIT)
 	{
-		m_hidden_bits[dzcurpixel ^ BYTE_ADDR_XOR] = enc & 3;
+		RWRITEIDX16(index, value);
+		m_written[index] = (uint32_t(value) << 2) | hidden;
 	}
+}
+
+// hidden: one bit.  The halfword's other byte keeps its own.
+void n64_rdp::write_byte(uint32_t address, uint8_t value, uint32_t hidden)
+{
+	const uint32_t before = read_halfword(address >> 1);
+	const uint32_t after = (address & 1) ? ((before & ~0x3fd) | (value << 2) | hidden) : ((before & ~0x3fc02) | (value << 10) | (hidden << 1));
+	write_halfword(address >> 1, after >> 2, after & 3);
+}
+
+void n64_rdp::z_store(uint32_t zcurpixel, uint32_t z, uint32_t enc)
+{
+	write_halfword(zcurpixel, m_z_com_table[z & 0x3ffff] | (enc >> 2), enc & 3);
 }
 
 int32_t n64_rdp::normalize_dzpix(int32_t sum)
@@ -864,19 +888,6 @@ int32_t n64_rdp::normalize_dzpix(int32_t sum)
 		}
 	}
 	return 0;
-}
-
-uint32_t n64_rdp::z_decompress(uint32_t zcurpixel)
-{
-	return m_z_complete_dec_table[(RREADIDX16(zcurpixel) >> 2) & 0x3fff];
-}
-
-uint32_t n64_rdp::dz_decompress(uint32_t zcurpixel, uint32_t dzcurpixel)
-{
-	const uint16_t zval = RREADIDX16(zcurpixel);
-	const uint8_t dzval = (((dzcurpixel) <= 0x7fffff) ? (m_hidden_bits[(dzcurpixel) ^ BYTE_ADDR_XOR]) : 0);
-	const uint32_t dz_compressed = ((zval & 3) << 2) | (dzval & 3);
-	return (1 << dz_compressed);
 }
 
 uint32_t n64_rdp::dz_compress(uint32_t value)
@@ -942,7 +953,7 @@ int32_t CLAMP(int32_t in, int32_t min, int32_t max)
 	return in;
 }
 
-bool n64_rdp::z_compare(uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t sz, uint16_t dzpix, rdp_span_aux* userdata, const rdp_poly_state &object)
+bool n64_rdp::z_compare(uint32_t zcurpixel, uint32_t sz, uint16_t dzpix, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
 	bool force_coplanar = false;
 	sz &= 0x3ffff;
@@ -954,10 +965,12 @@ bool n64_rdp::z_compare(uint32_t zcurpixel, uint32_t dzcurpixel, uint32_t sz, ui
 
 	if (object.m_other_modes.z_compare_en)
 	{
-		oz = z_decompress(zcurpixel);
-		dzmem = dz_decompress(zcurpixel, dzcurpixel);
-		zval = RREADIDX16(zcurpixel);
-		rawdzmem = ((zval & 3) << 2) | ((((dzcurpixel) <= MEM8_LIMIT) ? (m_hidden_bits[(dzcurpixel) ^ BYTE_ADDR_XOR]) : 0) & 3);
+		// 14 bits of Z and four of delta Z
+		const uint32_t stored = read_halfword(zcurpixel);
+		oz = m_z_complete_dec_table[stored >> 4];
+		zval = stored >> 2;
+		rawdzmem = stored & 0xf;
+		dzmem = 1 << rawdzmem;
 	}
 	else
 	{
@@ -1573,6 +1586,7 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 
 	rdp_poly_state* object = nullptr;
 	rdp_span_aux* previous = nullptr;   // the line above, if it has pixels
+	bool first_line = true;
 	int32_t left[4];
 	int32_t right[4];
 	bool valid[4];
@@ -1696,6 +1710,8 @@ void n64_rdp::draw_triangle(uint64_t *cmd_buf, bool shade, bool texture, bool zb
 				userdata->m_has_next_line = false;
 				if (visible)
 				{
+					userdata->m_first_line = first_line;
+					first_line = false;
 					spans[spanidx].startx = flip ? last : first;
 					spans[spanidx].stopx = flip ? first : last;
 					std::fill(&userdata->m_cvg[first], &userdata->m_cvg[last] + 1, 0);
@@ -1845,6 +1861,7 @@ void n64_rdp::cmd_sync_load(uint64_t *cmd_buf)
 void n64_rdp::cmd_sync_pipe(uint64_t *cmd_buf)
 {
 	//wait("SyncPipe");
+	m_clocks += 50;
 }
 
 void n64_rdp::cmd_sync_tile(uint64_t *cmd_buf)
@@ -2027,6 +2044,16 @@ void n64_rdp::load_tmem(uint32_t tilenum, int32_t sl, int32_t tl, int32_t sh, in
 		}
 		return (U_RREADADDR8(address & MEM8_LIMIT) << 8) | U_RREADADDR8((address + 1) & MEM8_LIMIT);
 	};
+
+	// The next primitive's first pixel gets what has been read last from the image, but taken as a texel.  Only 16-bit ones
+	// have been tried on a console.
+	if (size == PIXEL_SIZE_16BIT)
+	{
+		const uint16_t word = m_last_read[m_last_read_start];
+		m_previous_memory.color.set(0, GETHICOL(word), GETMEDCOL(word), GETLOWCOL(word));
+	}
+
+	m_clocks += (last_row - first_row + 1) * memory_clocks(((count + texels - 1) / texels) * (tlut ? 2 : 8));
 
 	m_capture.data_begin();
 
@@ -2377,6 +2404,7 @@ n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 	m_end = 0;
 	m_current = 0;
 	m_status = 0x88;
+	m_clocks = 0;
 
 	m_one.set(0x100, 0x100, 0x100, 0x100); // the combiner's; the blender's is different
 	m_zero.set(0, 0, 0, 0);
@@ -2385,7 +2413,12 @@ n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 
 	m_n64_periphs = nullptr;
 
-	//memset(m_hidden_bits, 3, 8388608);
+	std::fill(std::begin(m_last_read), std::end(m_last_read), 0);
+	m_last_read_start = 0;
+	std::fill(std::begin(m_line_hidden), std::end(m_line_hidden), 0);
+	std::fill(std::begin(m_line_red), std::end(m_line_red), 0);
+	m_line_painted = ~uint32_t(0);
+	m_written = std::make_unique<uint32_t[]>(MEM16_LIMIT + 1);
 
 	m_prim_lod_fraction.set(0, 0, 0, 0);
 	z_build_com_table();
@@ -2433,7 +2466,7 @@ n64_rdp::n64_rdp(n64_state &state, uint32_t* rdram, uint32_t* dmem)
 }
 
 // Which inputs the modes make use of.  (A - B) * C can only matter if A and B differ and C isn't zero.
-static pipe_uses_t get_pipe_uses(const combine_modes_t& combine, const other_modes_t& modes)
+static pipe_uses_t get_pipe_uses(const combine_modes_t& combine, const other_modes_t& modes, int32_t fb_size)
 {
 	struct cycle_uses { bool combined, texel0, texel1, lod, noise; };
 	auto const get_cycle = [] (int32_t rgb_a, int32_t rgb_b, int32_t rgb_c, int32_t rgb_d, int32_t a_a, int32_t a_b, int32_t a_c, int32_t a_d, bool key)
@@ -2484,8 +2517,30 @@ static pipe_uses_t get_pipe_uses(const combine_modes_t& combine, const other_mod
 		uses.m_next = last.combined || last.texel1;
 	}
 	uses.m_lod = uses.m_lod || (modes.tex_lod_en && (uses.m_texel0 || uses.m_texel1));
+	uses.m_unpainted = fb_size < PIXEL_SIZE_16BIT;
 	uses.m_noise = uses.m_noise || (modes.rgb_dither_sel == 2) || (modes.alpha_dither_sel == 2) || (modes.alpha_compare_en && modes.dither_alpha_en);
 	return uses;
+}
+
+// How long a line takes, in the RDP's 62.5 MHz clocks.  made: the pixels from the major edge to the line's end, with those that the
+// scissor hides and the one at the end that isn't covered.  visible: those inside the scissor.
+//
+// The steps of the pipeline are measured on a console.  For the memory there is one measurement: writing 32 bytes of a 32-bit
+// image takes 14 clocks, which the pipeline only waits for if it is faster.
+// TODO: the other accesses are assumed to take as long, and the setup of a triangle to take no time.  Fill and copy mode have
+// the 64 bits a clock that Nintendo gives as their peak.
+uint32_t n64_rdp::line_clocks(int32_t made, int32_t visible) const
+{
+	const uint32_t pixel_size = 1 << std::max<int32_t>(m_misc_state.m_fb_size - 1, 0);
+	switch (m_other_modes.cycle_type)
+	{
+		case CYCLE_TYPE_FILL: return ((visible * pixel_size) + 7) / 8;
+		case CYCLE_TYPE_COPY: return (made + 3) / 4;
+	}
+
+	const uint32_t steps = (m_other_modes.cycle_type == CYCLE_TYPE_2) ? ((made * 2) + 1) : made;
+	const uint32_t bytes = (pixel_size * (m_other_modes.image_read_en ? 2 : 1)) + (m_other_modes.z_compare_en ? 2 : 0) + (m_other_modes.z_update_en ? 2 : 0);
+	return std::max({ steps, uint32_t(9), memory_clocks(visible * bytes) });
 }
 
 void n64_rdp::render_spans(int32_t start, int32_t end, int32_t tilenum, bool flip, extent_t* spans, bool rect, rdp_poly_state* object)
@@ -2501,10 +2556,22 @@ void n64_rdp::render_spans(int32_t start, int32_t end, int32_t tilenum, bool fli
 	}
 	const extent_t* const extents = spans + (first - start);
 
+	for (int32_t y = first; y <= last; y++)
+	{
+		const extent_t& extent = extents[y - first];
+		const rdp_span_aux* const userdata = reinterpret_cast<const rdp_span_aux*>(extent.userdata);
+		if (userdata->m_visible)
+		{
+			// X has 12 bits, and a line that starts past its end goes all the way round
+			const int32_t made = (((extent.startx - userdata->m_start_x) * (flip ? 1 : -1)) & 0xfff) + 1;
+			m_clocks += line_clocks(made, std::abs(extent.startx - extent.stopx) + 1);
+		}
+	}
+
 	object->m_rdp = this;
 	object->m_misc_state = m_misc_state;
 	object->m_other_modes = m_other_modes;
-	object->m_uses = get_pipe_uses(m_combine, m_other_modes);
+	object->m_uses = get_pipe_uses(m_combine, m_other_modes, m_misc_state.m_fb_size);
 	object->m_span_base = m_span_base;
 	object->m_scissor = m_scissor;
 	std::copy_n(m_convert, 4, object->m_convert);
@@ -2541,19 +2608,21 @@ void n64_rdp::render_spans(int32_t start, int32_t end, int32_t tilenum, bool fli
 				if (m_other_modes.z_compare_en)
 				{
 					const uint32_t zbcur = (object->m_misc_state.m_zb_address >> 1) + curpixel;
-					last_dzmem_enc = ((RREADIDX16(zbcur) & 3) << 2) | (HREADADDR8(zbcur) & 3);
+					last_dzmem_enc = read_halfword(zbcur) & 0xf;
 				}
+				remember_read(curpixel, *object);
 				break;
 			}
 		}
 	}
 
-	if (!(m_other_modes.cycle_type & 2) && object->m_uses.ordered())
+	if ((m_misc_state.m_fb_size < PIXEL_SIZE_16BIT) || (!(m_other_modes.cycle_type & 2) && object->m_uses.ordered()))
 	{
-		// Each line needs something of the one before, so they can't be drawn by several threads.  Nothing else is being
-		// drawn at this point.
+		// Each line needs something of the one before, so they can't be drawn by several threads.  In 8-bit images, two lines
+		// can also meet inside of a halfword.  Nothing else is being drawn at this point.
 		for (int32_t y = first; y <= last; y++)
 		{
+			m_line_painted = ~uint32_t(0);
 			(this->*draw)(y, extents[y - first], *object, 0);
 		}
 	}
@@ -2562,6 +2631,10 @@ void n64_rdp::render_spans(int32_t start, int32_t end, int32_t tilenum, bool fli
 		render_extents<8>(clip, render_delegate(draw, this), first, (last - first) + 1, extents);
 	}
 	wait("render spans"); // also gives back the object
+	if (!(m_other_modes.cycle_type & 2) && (m_misc_state.m_fb_size >= PIXEL_SIZE_16BIT))
+	{
+		remember_written(first, last, extents, flip);
+	}
 
 	m_previous_memory = last_memory;
 	m_previous_dzmem_enc = last_dzmem_enc;
@@ -2860,29 +2933,54 @@ uint32_t n64_rdp::get_final_cvg(const rdp_span_aux* userdata, const other_modes_
 	}
 }
 
+// A whole byte for each pixel, but nothing at odd addresses.  Those write the byte before them as well.
 void n64_rdp::write_pixel4(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
-	// a whole byte for each pixel, but nothing at odd addresses
 	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
-	if (!(fb & 1))
-	{
-		RWRITEADDR8(fb, color.get_r());
-	}
-}
-
-void n64_rdp::write_pixel8(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
-{
-	// red at even addresses, green at odd ones
-	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
+	const uint32_t place = (fb >> 1) & 7;
 	if (fb & 1)
 	{
-		RWRITEADDR8(fb, color.get_g());
-		HWRITEADDR8(fb >> 1, (color.get_g() & 1) * 3);
+		m_line_hidden[place] = color.get_g() & 1;
 	}
 	else
 	{
-		RWRITEADDR8(fb, color.get_r());
+		m_line_red[place] = color.get_r();
 	}
+
+	if (userdata->m_painted || ((m_line_painted ^ fb) == 1))
+	{
+		write_byte(fb & ~1, m_line_red[place], m_line_hidden[place]);
+	}
+	m_line_painted = userdata->m_painted ? fb : ~uint32_t(0);
+}
+
+// Red at even addresses, green at odd ones.  Green's lowest bit is the ninth bit of both, also if only red is painted.
+void n64_rdp::write_pixel8(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
+{
+	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
+	const uint32_t place = (fb >> 1) & 7;
+	if (fb & 1)
+	{
+		const uint8_t green = color.get_g();
+		m_line_hidden[place] = green & 1;
+		if (m_line_painted == (fb - 1))
+		{
+			write_byte(fb - 1, m_line_red[place], green & 1);
+		}
+		if (userdata->m_painted)
+		{
+			write_byte(fb, green, green & 1);
+		}
+	}
+	else
+	{
+		m_line_red[place] = color.get_r();
+		if (userdata->m_painted)
+		{
+			write_byte(fb, m_line_red[place], m_line_hidden[place]);
+		}
+	}
+	m_line_painted = userdata->m_painted ? fb : ~uint32_t(0);
 }
 
 void n64_rdp::write_pixel16(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
@@ -2892,23 +2990,69 @@ void n64_rdp::write_pixel16(uint32_t curpixel, const color_t& color, rdp_span_au
 	if (object.m_misc_state.m_fb_format == FORMAT_RGBA)
 	{
 		const uint16_t finalcolor = ((color.get_r() & 0xf8) << 8) | ((color.get_g() & 0xf8) << 3) | ((color.get_b() & 0xf8) >> 2);
-		RWRITEIDX16(fb, finalcolor | (finalcvg >> 2));
-		HWRITEADDR8(fb, finalcvg & 3);
+		write_halfword(fb, finalcolor | (finalcvg >> 2), finalcvg & 3);
 	}
 	else
 	{
-		RWRITEIDX16(fb, (color.get_r() << 8) | (finalcvg << 5));
-		HWRITEADDR8(fb, 0);
+		write_halfword(fb, (color.get_r() << 8) | (finalcvg << 5), 0);
 	}
 }
 
 void n64_rdp::write_pixel32(uint32_t curpixel, const color_t& color, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
-	const uint32_t fb = (object.m_misc_state.m_fb_address >> 2) + curpixel;
+	const uint32_t fb = ((object.m_misc_state.m_fb_address >> 2) + curpixel) << 1;
 	const uint32_t finalcvg = get_final_cvg(userdata, object.m_other_modes);
-	RWRITEIDX32(fb, (uint32_t(color.get_r()) << 24) | (color.get_g() << 16) | (color.get_b() << 8) | (finalcvg << 5));
-	HWRITEADDR8(fb << 1, (color.get_g() & 1) * 3);
-	HWRITEADDR8((fb << 1) + 1, 0);
+	write_halfword(fb, (color.get_r() << 8) | color.get_g(), (color.get_g() & 1) * 3);
+	write_halfword(fb + 1, (color.get_b() << 8) | (finalcvg << 5), 0);
+}
+
+// Keeps the 128 bits around the pixel that a primitive reads last.  They are read 64 bits at a time, and the half that the line
+// hasn't got to is the same again.
+void n64_rdp::remember_read(uint32_t curpixel, const rdp_poly_state &object)
+{
+	const uint32_t last = (object.m_misc_state.m_fb_address + ((curpixel << object.m_misc_state.m_fb_size) >> 1)) >> 1;
+	m_last_read_start = last & 4;
+	const bool both = (m_last_read_start != 0) == object.flip;
+	for (uint32_t i = 0; i < 8; i++)
+	{
+		m_last_read[i] = read_halfword((last & ~7) | (both ? i : ((i & 3) | m_last_read_start))) >> 2;
+	}
+}
+
+// Keeps what drawing in a 16-bit or 32-bit image leaves in the line buffer: the ninth bits of the last pixel for each place
+void n64_rdp::remember_written(int32_t first, int32_t last, const extent_t* extents, bool flip)
+{
+	const int32_t shift = m_misc_state.m_fb_size - PIXEL_SIZE_16BIT;
+	const uint32_t start = m_misc_state.m_fb_address >> 1;
+	uint32_t missing = 0xff;
+	for (int32_t y = last; (y >= first) && missing; y--)
+	{
+		const extent_t& extent = extents[y - first];
+		const rdp_span_aux* const userdata = reinterpret_cast<const rdp_span_aux*>(extent.userdata);
+		if (!userdata->m_visible)
+		{
+			continue;
+		}
+		const int32_t step = flip ? -1 : 1;
+		const int32_t count = std::min((extent.startx - extent.stopx) * -step, 8);
+		for (int32_t n = 0; (n <= count) && missing; n++)
+		{
+			const int32_t x = extent.startx + (n * step);
+			if (!userdata->m_cvg[x])
+			{
+				continue;
+			}
+			const uint32_t pixel = start + (((m_misc_state.m_fb_width * y) + x) << shift);
+			for (uint32_t index = pixel; index < (pixel + (1 << shift)); index++)
+			{
+				if (BIT(missing, index & 7))
+				{
+					missing &= ~(1 << (index & 7));
+					m_line_hidden[index & 7] = BIT(read_halfword(index), 1);
+				}
+			}
+		}
+	}
 }
 
 void n64_rdp::read_pixel4(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
@@ -2919,59 +3063,62 @@ void n64_rdp::read_pixel4(uint32_t curpixel, rdp_span_aux* userdata, const rdp_p
 void n64_rdp::read_pixel8(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
 	// all three colours are the same byte
-	userdata->m_memory_color.set_all(RREADADDR8(object.m_misc_state.m_fb_address + curpixel));
+	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
+	const uint32_t word = object.m_other_modes.image_read_en ? (read_halfword(fb >> 1) >> 2) : m_last_read[(fb >> 1) & 7];
+	userdata->m_memory_color.set_all((fb & 1) ? (word & 0xff) : (word >> 8));
 	userdata->m_current_mem_cvg = 7;
 }
 
 void n64_rdp::read_pixel16(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
 	const uint32_t fb = (object.m_misc_state.m_fb_address >> 1) + curpixel;
-	const uint16_t fword = RREADIDX16(fb);
+	const bool image_read = object.m_other_modes.image_read_en;
+	const uint32_t stored = image_read ? read_halfword(fb) : (m_last_read[fb & 7] << 2);
+	const uint32_t word = stored >> 2;
 
 	uint32_t cvg;
 	if (object.m_misc_state.m_fb_format == FORMAT_RGBA)
 	{
-		userdata->m_memory_color.set(0, GETHICOL(fword), GETMEDCOL(fword), GETLOWCOL(fword));
-		cvg = ((fword & 1) << 2) | (HREADADDR8(fb) & 3);
+		userdata->m_memory_color.set(0, GETHICOL(word), GETMEDCOL(word), GETLOWCOL(word));
+		cvg = stored & 7;
 	}
 	else
 	{
-		userdata->m_memory_color.set_all(fword >> 8);
-		cvg = (fword >> 5) & 7;
+		userdata->m_memory_color.set_all(word >> 8);
+		cvg = (word >> 5) & 7;
 	}
-	userdata->m_current_mem_cvg = object.m_other_modes.image_read_en ? cvg : 7;
+	userdata->m_current_mem_cvg = image_read ? cvg : 7;
 }
 
 void n64_rdp::read_pixel32(uint32_t curpixel, rdp_span_aux* userdata, const rdp_poly_state &object)
 {
-	const uint32_t mem = RREADIDX32((object.m_misc_state.m_fb_address >> 2) + curpixel);
+	const uint32_t fb = (object.m_misc_state.m_fb_address >> 2) + curpixel;
+	const bool image_read = object.m_other_modes.image_read_en;
+	const uint32_t place = (fb & 3) << 1;
+	const uint32_t mem = image_read ? ((fb <= MEM32_LIMIT) ? RREADIDX32(fb) : 0) : ((uint32_t(m_last_read[place]) << 16) | m_last_read[place + 1]);
 	userdata->m_memory_color.set(0, (mem >> 24) & 0xff, (mem >> 16) & 0xff, (mem >> 8) & 0xff);
-	userdata->m_current_mem_cvg = object.m_other_modes.image_read_en ? ((mem >> 5) & 7) : 7;
+	userdata->m_current_mem_cvg = image_read ? ((mem >> 5) & 7) : 7;
 }
 
-void n64_rdp::copy_pixel4(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
+void n64_rdp::copy_pixel4(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object)
 {
 	// Not yet implemented
 }
 
-void n64_rdp::copy_pixel8(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
+// next: the texel after this one, whether the line has it or not
+void n64_rdp::copy_pixel8(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object)
 {
 	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
-	RWRITEADDR8(fb, data >> 8);
-	if (fb & 1)
-	{
-		HWRITEADDR8(fb >> 1, BIT(data, 8) * 3);
-	}
+	write_byte(fb, data >> 8, BIT((fb & 1) ? data : next, 8));
 }
 
-void n64_rdp::copy_pixel16(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
+void n64_rdp::copy_pixel16(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object)
 {
 	const uint32_t fb = (object.m_misc_state.m_fb_address >> 1) + curpixel;
-	RWRITEIDX16(fb, data);
-	HWRITEADDR8(fb, (data & 1) * 3);
+	write_halfword(fb, data, (data & 1) * 3);
 }
 
-void n64_rdp::copy_pixel32(uint32_t curpixel, uint16_t data, const rdp_poly_state &object)
+void n64_rdp::copy_pixel32(uint32_t curpixel, uint16_t data, uint16_t next, const rdp_poly_state &object)
 {
 	// said to hang the RDP
 }
@@ -2985,24 +3132,21 @@ void n64_rdp::fill_pixel4(uint32_t curpixel, const rdp_poly_state &object)
 void n64_rdp::fill_pixel8(uint32_t curpixel, const rdp_poly_state &object)
 {
 	const uint32_t fb = object.m_misc_state.m_fb_address + curpixel;
-	RWRITEADDR8(fb, uint8_t(object.m_fill_color >> ((~fb & 3) << 3)));
-	HWRITEADDR8(fb >> 1, BIT(object.m_fill_color, (fb & 2) ? 0 : 16) * 3);
+	write_byte(fb, uint8_t(object.m_fill_color >> ((~fb & 3) << 3)), BIT(object.m_fill_color, (fb & 2) ? 0 : 16));
 }
 
 void n64_rdp::fill_pixel16(uint32_t curpixel, const rdp_poly_state &object)
 {
 	const uint32_t fb = (object.m_misc_state.m_fb_address >> 1) + curpixel;
 	const uint16_t val = object.m_fill_color >> ((fb & 1) ? 0 : 16);
-	RWRITEIDX16(fb, val);
-	HWRITEADDR8(fb, (val & 1) * 3);
+	write_halfword(fb, val, (val & 1) * 3);
 }
 
 void n64_rdp::fill_pixel32(uint32_t curpixel, const rdp_poly_state &object)
 {
-	const uint32_t fb = (object.m_misc_state.m_fb_address >> 2) + curpixel;
-	RWRITEIDX32(fb, object.m_fill_color);
-	HWRITEADDR8(fb << 1, BIT(object.m_fill_color, 16) * 3);
-	HWRITEADDR8((fb << 1) + 1, BIT(object.m_fill_color, 0) * 3);
+	const uint32_t fb = ((object.m_misc_state.m_fb_address >> 2) + curpixel) << 1;
+	write_halfword(fb, object.m_fill_color >> 16, BIT(object.m_fill_color, 16) * 3);
+	write_halfword(fb + 1, object.m_fill_color, BIT(object.m_fill_color, 0) * 3);
 }
 
 /*****************************************************************************/
@@ -3034,7 +3178,7 @@ void n64_rdp::finish_pixel(const span_walk& walk, int32_t n, const rdp_pixel_t& 
 	pixel_color.set_a(alpha);
 
 	((this)->*(m_read_pixel[object.m_misc_state.m_fb_size]))(curpixel, userdata, object);
-	const bool z_passes = z_compare(zbcur, zbcur, pixel.m_z, dzpix, userdata, object);
+	const bool z_passes = z_compare(zbcur, pixel.m_z, dzpix, userdata, object);
 
 	const n64_blender_t::memory_input memory{ userdata->m_memory_color, userdata->m_current_mem_cvg, userdata->m_shift_a, userdata->m_shift_b };
 	n64_blender_t::memory_input first_memory(memory);
@@ -3056,12 +3200,8 @@ void n64_rdp::finish_pixel(const span_walk& walk, int32_t n, const rdp_pixel_t& 
 		m_previous_dzmem_enc = userdata->m_dzmem_enc;
 	}
 
-	if (!z_passes || !pixel.m_cvg || (modes.antialias_en ? !userdata->m_current_pix_cvg : !pixel.m_cvg_bit))
-	{
-		return;
-	}
-
-	if (modes.alpha_compare_en)
+	userdata->m_painted = z_passes && pixel.m_cvg && (modes.antialias_en ? (userdata->m_current_pix_cvg != 0) : pixel.m_cvg_bit);
+	if (userdata->m_painted && modes.alpha_compare_en)
 	{
 		// in 2-cycle mode this is the next pixel's alpha, from the first cycle
 		int32_t compared = alpha;
@@ -3072,8 +3212,12 @@ void n64_rdp::finish_pixel(const span_walk& walk, int32_t n, const rdp_pixel_t& 
 		}
 		if (compared < (modes.dither_alpha_en ? noise_threshold(pixel.m_noise) : userdata->m_blend_color.get_a32()))
 		{
-			return;
+			userdata->m_painted = false;
 		}
+	}
+	if (!userdata->m_painted && !object.m_uses.m_unpainted)
+	{
+		return;
 	}
 
 	const int32_t shade_alpha = std::min(pixel.m_shade.get_a32() + adith, 0xff);
@@ -3094,9 +3238,9 @@ void n64_rdp::finish_pixel(const span_walk& walk, int32_t n, const rdp_pixel_t& 
 	}
 
 	((this)->*(m_write_pixel[object.m_misc_state.m_fb_size]))(curpixel, blended_pixel, userdata, object);
-	if (modes.z_update_en)
+	if (modes.z_update_en && userdata->m_painted)
 	{
-		z_store(object, zbcur, zbcur, pixel.m_z, userdata->m_dzpix_enc);
+		z_store(zbcur, pixel.m_z, userdata->m_dzpix_enc);
 	}
 }
 
@@ -3130,7 +3274,8 @@ void n64_rdp::span_draw_1cycle(int32_t scanline, const extent_t &extent, const r
 			get_pixel(next, walk, n + 1, object);
 			get_texels_1cycle(next, walk, n + 1, object);
 		}
-		if (!pixel.m_cvg && !uses.m_combined)
+		const bool visible = (n >= walk.first) && (n <= walk.last) && (pixel.m_cvg || uses.m_unpainted);
+		if (!visible && !uses.m_combined)
 		{
 			continue;
 		}
@@ -3149,7 +3294,7 @@ void n64_rdp::span_draw_1cycle(int32_t scanline, const extent_t &extent, const r
 		{
 			m_previous_combined = combined;
 		}
-		if (pixel.m_cvg)
+		if (visible)
 		{
 			finish_pixel(walk, n, pixel, combined, keyed ? &key : nullptr, nullptr, nullptr, userdata, object);
 		}
@@ -3203,7 +3348,7 @@ void n64_rdp::span_draw_2cycle(int32_t scanline, const extent_t &extent, const r
 			get_texels_2cycle(next, walk, n + 1, object);
 		}
 
-		const bool visible = (n >= walk.first) && (n <= walk.last) && (pixel.m_cvg || uses.m_prev_memory);
+		const bool visible = (n >= walk.first) && (n <= walk.last) && (pixel.m_cvg || uses.m_prev_memory || uses.m_unpainted);
 		color_t combined(0, 0, 0, 0);
 		rdp_key_t key;
 		if (visible || uses.m_combined)
@@ -3244,15 +3389,22 @@ void n64_rdp::span_draw_copy(int32_t scanline, const extent_t &extent, const rdp
 	const uint32_t fb_index = object.m_misc_state.m_fb_width * scanline;
 	const int32_t size = object.m_misc_state.m_fb_size;
 
-	uint16_t data[4];
+	auto const fetch = [this, &walk, &object] (uint16_t (&data)[4], int32_t step)
+	{
+		m_tex_pipe.copy(data, walk.value(SPAN_S, step) >> 16, walk.value(SPAN_T, step) >> 16, object.tilenum, object);
+	};
+
+	uint16_t data[2][4];
+	fetch(data[(walk.first >> 2) & 1], walk.first >> 2);
 	for (int32_t n = walk.first; n <= walk.last; n++)
 	{
-		if ((n == walk.first) || !(n & 3))
+		if (((n & 3) == 3) && ((n < walk.last) || (size == PIXEL_SIZE_8BIT)))
 		{
-			m_tex_pipe.copy(data, walk.value(SPAN_S, n >> 2) >> 16, walk.value(SPAN_T, n >> 2) >> 16, object.tilenum, object);
+			fetch(data[((n >> 2) + 1) & 1], (n >> 2) + 1);
 		}
 
-		const uint16_t pixel = data[n & 3];
+		const uint16_t pixel = data[(n >> 2) & 1][n & 3];
+		const uint16_t next = data[((n + 1) >> 2) & 1][(n + 1) & 3];
 		if (object.m_other_modes.alpha_compare_en)
 		{
 			// by the byte that is written in an 8-bit image, otherwise by the pixel's lowest bit
@@ -3261,7 +3413,7 @@ void n64_rdp::span_draw_copy(int32_t scanline, const extent_t &extent, const rdp
 				continue;
 			}
 		}
-		((this)->*(m_copy_pixel[size]))(fb_index + walk.x(n) + walk.move_x, pixel, object);
+		((this)->*(m_copy_pixel[size]))(fb_index + walk.x(n) + walk.move_x, pixel, next, object);
 	}
 }
 
@@ -3277,9 +3429,22 @@ void n64_rdp::span_draw_fill(int32_t scanline, const extent_t &extent, const rdp
 	}
 
 	const uint32_t fb_index = object.m_misc_state.m_fb_width * scanline;
-	const int32_t last = std::max(extent.startx, extent.stopx);
-	for (int32_t x = std::min(extent.startx, extent.stopx); x <= last; x++)
+	const int32_t size = object.m_misc_state.m_fb_size;
+	const int32_t first = std::min(extent.startx, extent.stopx);
+	int32_t last = std::max(extent.startx, extent.stopx);
+
+	// If the scissor hides 8 bytes or more on the left, the RDP loses the line's end and goes on to the end of the 64 bits.
+	// The lines after that can lose pixels as well, but not in a way that is known.
+	if (userdata->m_first_line && object.flip && ((((first - userdata->m_start_x) << size) >> 1) >= 8))
 	{
-		((this)->*(m_fill_pixel[object.m_misc_state.m_fb_size]))(fb_index + x, object);
+		while ((object.m_misc_state.m_fb_address + (((fb_index + last + 1) << size) >> 1)) & 7)
+		{
+			last++;
+		}
+	}
+
+	for (int32_t x = first; x <= last; x++)
+	{
+		((this)->*(m_fill_pixel[size]))(fb_index + x, object);
 	}
 }
