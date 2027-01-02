@@ -35,6 +35,7 @@ n64_periphs::n64_periphs(const machine_config &mconfig, const char *tag, device_
 	, m_sram(*this, finder_base::DUMMY_TAG)
 	, m_rdram(*this, finder_base::DUMMY_TAG)
 	, ai_dac(*this, "^dac%u", 1U)
+	, m_video_config(*this, "VIDEO")
 {
 	for (int32_t i = 0; i < 256; i++)
 	{
@@ -47,6 +48,18 @@ n64_periphs::n64_periphs(const machine_config &mconfig, const char *tag, device_
 		m_gamma_dither_table[i] = sqrt((float)i);
 		m_gamma_dither_table[i] <<= 1;
 	}
+}
+
+static INPUT_PORTS_START( n64_periphs )
+	PORT_START("VIDEO")
+	PORT_CONFNAME(0x01, 0x01, "Video Filter")
+	PORT_CONFSETTING(0x00, "Off (show framebuffer as drawn)")
+	PORT_CONFSETTING(0x01, DEF_STR( On ))
+INPUT_PORTS_END
+
+ioport_constructor n64_periphs::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(n64_periphs);
 }
 
 TIMER_CALLBACK_MEMBER(n64_periphs::reset_timer_callback)

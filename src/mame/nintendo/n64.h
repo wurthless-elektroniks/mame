@@ -178,6 +178,7 @@ public:
 
 protected:
 	// device-level overrides
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 
@@ -211,6 +212,8 @@ private:
 	bool ai_delayed_carry = false;
 
 	required_device_array<dmadac_sound_device, 2> ai_dac;
+
+	required_ioport m_video_config;
 	uint32_t ai_dram_addr = 0;
 	uint32_t ai_len = 0;
 	uint32_t ai_control = 0;

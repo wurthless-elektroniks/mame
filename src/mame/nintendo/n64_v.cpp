@@ -286,7 +286,7 @@ void n64_periphs::video_update16(bitmap_rgb32 &bitmap)
 
 		const uint32_t aa_control = (vi_control >> 8) & 3;
 		float v0 = 0.0f;
-		if (aa_control < 3) // Resample pixels
+		if ((aa_control < 3) && BIT(m_video_config->read(), 0)) // Resample pixels
 		{
 			for (int32_t j = 0; j < vdiff; j++, v0 += vcoeff)
 			{
@@ -405,7 +405,7 @@ void n64_periphs::video_update32(bitmap_rgb32 &bitmap)
 	{
 		const uint32_t aa_control = (vi_control >> 8) & 3;
 		float v0 = 0.0f;
-		if (aa_control < 3) // Resample pixels
+		if ((aa_control < 3) && BIT(m_video_config->read(), 0)) // Resample pixels
 		{
 			for (int32_t j = 0; j < vres; j++, v0 += 1.0f)
 			{
